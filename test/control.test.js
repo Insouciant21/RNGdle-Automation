@@ -8,7 +8,7 @@ async function setup() {
   const storage = new MemoryStorage();
   const sent = [];
   const service = new AutomationService(storage, {
-    ...configToEnv(fixtureConfig), CONTROL_PASSWORD: "control-test-password", CONTROL_PUBLIC_URL: "https://control.example.com", MIGRATION_TOKEN: "private-management-token",
+    ...configToEnv(fixtureConfig), CONTROL_PASSWORD: "control-test-password", CONTROL_PUBLIC_URL: "https://control.example.com", ADMIN_TOKEN: "private-admin-token",
   }, {
     sendRoll: async (_config, date, result) => { sent.push({ type: "result", date, number: result.number }); },
     sendAuthentication: async () => { sent.push({ type: "authentication" }); },
@@ -19,8 +19,8 @@ async function setup() {
     status: "success", emailSentAt: "2026-10-18T00:05:00Z",
     result: { number: 123456, earnedEp: 42, totalEp: 900, badges: [] },
   };
-  assert.equal((await request("/__migration/import", {
-    method: "POST", headers: { Authorization: "Bearer private-management-token" }, body: JSON.stringify(data),
+  assert.equal((await request("/__admin/import", {
+    method: "POST", headers: { Authorization: "Bearer private-admin-token" }, body: JSON.stringify(data),
   })).status, 200);
   const login = await request("/api/auth/login", { method: "POST", body: JSON.stringify({ password: "control-test-password" }) });
   const cookie = login.headers.get("set-cookie").split(";")[0];
@@ -38,7 +38,7 @@ test("Worker control APIs expose results and previews without exposing credentia
   assert.equal(overview.result.number, 123456);
   assert.equal(overview.result.rarity, "trash");
   assert.equal(overview.latest.emailSent, true);
-  assert.doesNotMatch(JSON.stringify(overview), /smtp-private|llm-private|private-management-token|control-test-password/);
+  assert.doesNotMatch(JSON.stringify(overview), /llm-private|private-admin-token|control-test-password/);
   const preview = await authorized("/preview/email?type=result");
   assert.equal(preview.status, 200);
   assert.match(preview.headers.get("content-security-policy"), /default-src 'none'/);

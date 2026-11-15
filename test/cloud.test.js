@@ -113,11 +113,11 @@ test("a stage retry after midnight cannot delay the next UTC day", () => {
 
 test("import requires a bearer token and empty storage, ignoring the old password and sessions", async () => {
   const { storage } = setup();
-  const service = new AutomationService(storage, { ...fixtureBindings(), MIGRATION_TOKEN: "migration-private", CONTROL_PUBLIC_URL: "https://control.example.com" });
+  const service = new AutomationService(storage, { ...fixtureBindings(), ADMIN_TOKEN: "admin-private", CONTROL_PUBLIC_URL: "https://control.example.com" });
   const data = await bundle();
   data.config = { ...data.config, timezone: "Asia/Shanghai", schedule: { ...data.config.schedule, time: "08:02" } };
   assert.equal((await service.fetch(request("/__migration/import", data))).status, 404);
-  const headers = { Authorization: "Bearer migration-private" };
+  const headers = { Authorization: "Bearer admin-private" };
   assert.equal((await service.fetch(request("/__migration/import", data, headers))).status, 200);
   assert.equal(await storage.get("auth"), undefined);
   assert.equal((await storage.get("meta")).paused, true);
@@ -135,9 +135,9 @@ test("import requires a bearer token and empty storage, ignoring the old passwor
 
 test("Control sessions, CSRF, and logs survive service recreation with config fixed to environment variables", async () => {
   const { storage } = setup();
-  const env = { ...fixtureBindings(), MIGRATION_TOKEN: "migration-private", CONTROL_PUBLIC_URL: "https://control.example.com" };
+  const env = { ...fixtureBindings(), ADMIN_TOKEN: "admin-private", CONTROL_PUBLIC_URL: "https://control.example.com" };
   let service = new AutomationService(storage, env);
-  await service.fetch(request("/__migration/import", await bundle(), { Authorization: "Bearer migration-private" }));
+  await service.fetch(request("/__admin/import", await bundle(), { Authorization: "Bearer admin-private" }));
   const login = await service.fetch(request("/api/auth/login", { password: "control-test-password" }));
   const cookie = login.headers.get("set-cookie").split(";")[0];
   const session = await login.json();
@@ -147,7 +147,7 @@ test("Control sessions, CSRF, and logs survive service recreation with config fi
   const removed = (path) => new Request(`https://control.example.com${path}`, { method: "PUT", headers: { Cookie: cookie, "Content-Type": "application/json", "x-csrf-token": session.csrfToken }, body: "{}" });
   assert.equal((await service.fetch(removed("/api/settings"))).status, 404);
   assert.equal((await service.fetch(removed("/api/auth/password"))).status, 404);
-  assert.equal((await service.fetch(request("/__migration/pause", {}, { Authorization: "Bearer migration-private" }))).status, 200);
+  assert.equal((await service.fetch(request("/__admin/pause", {}, { Authorization: "Bearer admin-private" }))).status, 200);
   service = new AutomationService(storage, env);
   const overview = await (await service.fetch(request("/api/overview", undefined, { Cookie: cookie }))).json();
   assert.equal(overview.schedule.time, fixtureConfig.schedule.time);
@@ -158,7 +158,7 @@ test("Control sessions, CSRF, and logs survive service recreation with config fi
 });
 
 test("backups restore return-like history and daily limits without resetting the baseline", async () => {
-  const env = { ...fixtureBindings(), MIGRATION_TOKEN: "migration-private", CONTROL_PUBLIC_URL: "https://control.example.com" };
+  const env = { ...fixtureBindings(), ADMIN_TOKEN: "admin-private", CONTROL_PUBLIC_URL: "https://control.example.com" };
   const storage = new MemoryStorage();
   const service = new AutomationService(storage, env);
   const data = await bundle();
@@ -168,7 +168,7 @@ test("backups restore return-like history and daily limits without resetting the
     processedIds: ["notification-already-liked"],
     actionsByDate: { "2026-10-18": 3 },
   };
-  const headers = { Authorization: "Bearer migration-private" };
+  const headers = { Authorization: "Bearer admin-private" };
   assert.equal((await service.fetch(request("/__migration/import", data, headers))).status, 200);
   const exported = await (await service.fetch(request("/__migration/export", undefined, headers))).json();
   assert.deepEqual(exported.social, data.social);
@@ -219,9 +219,9 @@ test("an alarm runs the return-like workflow without rerunning a completed daily
 
 test("failed login limits remain enforced after object restart", async () => {
   const { storage } = setup();
-  const env = { ...fixtureBindings(), MIGRATION_TOKEN: "migration-private", CONTROL_PUBLIC_URL: "https://control.example.com" };
+  const env = { ...fixtureBindings(), ADMIN_TOKEN: "admin-private", CONTROL_PUBLIC_URL: "https://control.example.com" };
   let service = new AutomationService(storage, env);
-  await service.fetch(request("/__migration/import", await bundle(), { Authorization: "Bearer migration-private" }));
+  await service.fetch(request("/__admin/import", await bundle(), { Authorization: "Bearer admin-private" }));
   for (let i = 0; i < 5; i++) assert.equal((await service.fetch(request("/api/auth/login", { password: "incorrect" }))).status, 401);
   service = new AutomationService(storage, env);
   assert.equal((await service.fetch(request("/api/auth/login", { password: "control-test-password" }))).status, 429);
@@ -275,13 +275,13 @@ test("an expired daily session prevents a return-like check in the same alarm", 
 
 test("a fresh Worker uses the password secret and can enable automation without importing a backup", async () => {
   const storage = new MemoryStorage();
-  const env = { ...configToEnv(fixtureConfig), CONTROL_PUBLIC_URL: "https://control.example.com", MIGRATION_TOKEN: "private-management-token" };
+  const env = { ...configToEnv(fixtureConfig), CONTROL_PUBLIC_URL: "https://control.example.com", ADMIN_TOKEN: "private-admin-token" };
   let service = new AutomationService(storage, env);
-  const headers = { Authorization: "Bearer private-management-token" };
-  assert.equal((await service.fetch(request("/__migration/resume", {}, headers))).status, 409);
+  const headers = { Authorization: "Bearer private-admin-token" };
+  assert.equal((await service.fetch(request("/__admin/resume", {}, headers))).status, 409);
   service = new AutomationService(storage, { ...env, CONTROL_PASSWORD: "control-test-password" });
   assert.equal((await service.fetch(request("/api/auth/login", { password: "control-test-password" }))).status, 200);
-  assert.equal((await service.fetch(request("/__migration/resume", {}, headers))).status, 200);
+  assert.equal((await service.fetch(request("/__admin/resume", {}, headers))).status, 200);
   assert.equal((await service.status()).state, "authenticated");
   assert.ok(await storage.getAlarm());
   assert.equal((await storage.get("meta")).importedAt, undefined);

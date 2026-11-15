@@ -1,10 +1,11 @@
 # Local workerd configuration. Other defaults are in wrangler.jsonc.
-# Use Worker secrets for email addresses, credentials and MIGRATION_TOKEN.
+# Use Worker secrets for email addresses and ADMIN_TOKEN.
+# The Cloudflare EMAIL binding is simulated by `wrangler dev`.
 RNGDLE_EMAIL=player@example.com
 MAIL_FROM=rngdle-automation@notify.moeblue.top
 MAIL_TO=receiver@example.com
 CONTROL_PASSWORD=replace-with-control-password
-MIGRATION_TOKEN=replace-with-a-random-32-byte-hex-string
+ADMIN_TOKEN=replace-with-a-random-32-byte-hex-string
 CONTROL_PUBLIC_URL=http://localhost:4321
 
 # Optional features; their other parameters already have defaults.

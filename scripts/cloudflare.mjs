@@ -9,7 +9,14 @@ import { workerConfig, configToEnv, splitWorkerBindings } from "../src/cloud/con
 import { isControlPasswordConfigured } from "../src/control-auth.js";
 
 const [command, ...args] = process.argv.slice(2);
-const credentialsPath = process.env.MIGRATION_CREDENTIALS ?? "data/cloudflare-migration.json";
+async function exists(file) {
+  try { await fs.access(file); return true; }
+  catch { return false; }
+}
+const credentialsPath = process.env.ADMIN_CREDENTIALS ?? process.env.MIGRATION_CREDENTIALS ??
+  (await exists("data/cloudflare-admin.json") || !(await exists("data/cloudflare-migration.json"))
+    ? "data/cloudflare-admin.json"
+    : "data/cloudflare-migration.json");
 async function privateFile(file, value) {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   await fs.writeFile(file, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
@@ -43,9 +50,9 @@ async function cf(resource, options = {}) {
 }
 async function endpoint(action, method = "GET", payload) {
   const credentials = await read(credentialsPath);
-  const origin = process.env.MIGRATION_ORIGIN ?? credentials.origin;
-  if (!origin) throw new Error("Set MIGRATION_ORIGIN to the deployed Worker URL");
-  const response = await fetch(new URL(`/__migration/${action}`, origin), {
+  const origin = process.env.ADMIN_ORIGIN ?? process.env.MIGRATION_ORIGIN ?? credentials.origin;
+  if (!origin) throw new Error("Set ADMIN_ORIGIN to the deployed Worker URL");
+  const response = await fetch(new URL(`/__admin/${action}`, origin), {
     method,
     headers: { Authorization: `Bearer ${credentials.token}`, "Content-Type": "application/json" },
     body: payload ? JSON.stringify(payload) : undefined,
@@ -65,11 +72,11 @@ if (command === "init") {
   delete config.storage;
   let credentials;
   try { credentials = await read(credentialsPath); }
-  catch (error) { if (error.code !== "ENOENT") throw error; credentials = { token: variables.MIGRATION_TOKEN || crypto.randomBytes(32).toString("hex") }; }
+  catch (error) { if (error.code !== "ENOENT") throw error; credentials = { token: variables.ADMIN_TOKEN || crypto.randomBytes(32).toString("hex") }; }
   credentials.origin = config.control.publicUrl;
   await privateFile("data/cloudflare-config.json", config);
   await privateFile(credentialsPath, credentials);
-  await privateFile("data/cloudflare-secrets.json", { ...configToEnv(config), CONTROL_PASSWORD: variables.CONTROL_PASSWORD, MIGRATION_TOKEN: credentials.token });
+  await privateFile("data/cloudflare-secrets.json", { ...configToEnv(config), CONTROL_PASSWORD: variables.CONTROL_PASSWORD, ADMIN_TOKEN: credentials.token });
   console.log(JSON.stringify({ config: "data/cloudflare-config.json", secrets: "data/cloudflare-secrets.json", controlUrl: config.control.publicUrl }, null, 2));
 } else if (command === "secrets") {
   const source = await read(args.find((arg) => !arg.startsWith("--")) ?? "data/cloudflare-config.json");
@@ -86,7 +93,7 @@ if (command === "init") {
   catch (error) { if (error.code !== "ENOENT") throw error; credentials = { token: crypto.randomBytes(32).toString("hex") }; }
   credentials.origin ??= config.control.publicUrl;
   await privateFile(credentialsPath, credentials);
-  const bindings = { ...configToEnv(config), MIGRATION_TOKEN: credentials.token };
+  const bindings = { ...configToEnv(config), ADMIN_TOKEN: credentials.token };
   if (password !== undefined) bindings.CONTROL_PASSWORD = password;
   await privateFile("data/cloudflare-secrets.json", bindings);
   if (args.includes("--local")) {

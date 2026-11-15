@@ -129,13 +129,13 @@ export class AutomationService {
   async fetch(request) {
     try {
       const url = new URL(request.url);
-      if (url.pathname.startsWith("/__migration/")) {
-        const expected = this.env.MIGRATION_TOKEN;
+      if (url.pathname.startsWith("/__admin/") || url.pathname.startsWith("/__migration/")) {
+        const expected = this.env.ADMIN_TOKEN ?? this.env.MIGRATION_TOKEN;
         const supplied = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
         if (!expected || supplied.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(expected))) {
           return json({ message: "Not found" }, 404);
         }
-        return await this.exclusive(() => this.migration(request, url));
+        return await this.exclusive(() => this.admin(request, url));
       }
       if (request.method === "GET" && url.pathname === "/api/status") return json(await this.status());
       const run = () => this.api(request, url);
@@ -241,8 +241,9 @@ export class AutomationService {
     return date ? state.days[date]?.result ? { date, day: state.days[date] } : null : newestDay(state, (day) => Boolean(day.result));
   }
 
-  async migration(request, url) {
-    const action = url.pathname.slice("/__migration/".length);
+  async admin(request, url) {
+    const prefix = url.pathname.startsWith("/__admin/") ? "/__admin/" : "/__migration/";
+    const action = url.pathname.slice(prefix.length);
     if (request.method === "GET" && action === "status") {
       const state = await this.state();
       const latest = newestDay(state);

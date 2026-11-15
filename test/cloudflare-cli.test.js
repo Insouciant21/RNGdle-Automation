@@ -14,7 +14,7 @@ test("Worker initialization uses .dev.vars, keeps credentials private, and ignor
   await fs.copyFile(new URL("../.dev.vars.example", import.meta.url), path.join(directory, ".dev.vars"));
   await fs.writeFile(path.join(directory, ".env"), "SMTP_PASSWORD=unused-legacy-password\n");
   const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
-  const env = { PATH: process.env.PATH, MIGRATION_CREDENTIALS: path.join(directory, "credentials.json") };
+  const env = { PATH: process.env.PATH, ADMIN_CREDENTIALS: path.join(directory, "credentials.json") };
   const run = (...args) => spawnSync(process.execPath, [script, ...args], { cwd: directory, env, encoding: "utf8" });
   const result = run("init", "https://control.example.com");
   assert.equal(result.status, 0, result.stderr);
@@ -37,7 +37,7 @@ test("Worker initialization uses .dev.vars, keeps credentials private, and ignor
   assert.equal(local.status, 0, local.stderr);
   const variables = parseEnv(await fs.readFile(path.join(directory, ".dev.vars"), "utf8"));
   assert.equal(variables.CONTROL_PUBLIC_URL, "https://control.example.com");
-  assert.equal(variables.MIGRATION_TOKEN, credentials.token);
+  assert.equal(variables.ADMIN_TOKEN, credentials.token);
   assert.equal(variables.CONFIG_JSON, undefined);
   assert.equal(variables.CONTROL_PASSWORD, "replace-with-control-password");
 });

@@ -10,9 +10,10 @@ export class Automation {
 export default {
   async fetch(request, env, ctx) {
     const { pathname } = new URL(request.url);
-    if (pathname.startsWith("/api/") || pathname.startsWith("/preview/") || pathname.startsWith("/__migration/")) {
+    if (pathname.startsWith("/api/") || pathname.startsWith("/preview/") ||
+        pathname.startsWith("/__admin/") || pathname.startsWith("/__migration/")) {
       if (request.body) {
-        const maximum = pathname === "/__migration/import" ? 2 * 1024 * 1024 : 32768;
+        const maximum = pathname.endsWith("/import") ? 2 * 1024 * 1024 : 32768;
         const chunks = [];
         let size = 0;
         for await (const chunk of request.body) {

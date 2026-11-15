@@ -5,7 +5,7 @@ test.beforeAll(async ({ request }) => {
   const data = await bundle();
   data.state.days["2026-10-18"] = { status: "success", emailSentAt: "2026-10-18T00:05:00Z", attempts: 1,
     result: { number: 123456, earnedEp: 100, totalEp: 200, badges: [], poem: "mountains rise" } };
-  const response = await request.post("/__migration/import", { headers: { Authorization: "Bearer e2e-migration-token" }, data });
+  const response = await request.post("/__admin/import", { headers: { Authorization: "Bearer e2e-admin-token" }, data });
   expect(response.status()).toBe(200);
 });
 
@@ -67,7 +67,7 @@ test("Workers rejects missing CSRF and removed endpoints, keeping deployment sec
   const setupPage = await request.get("/setup");
   expect(setupPage.status()).toBe(404);
   expect((await overview.json()).schedule).toMatchObject({ time: "00:00", timezone: "UTC" });
-  const duplicate = await request.post("/__migration/import", { headers: { Authorization: "Bearer e2e-migration-token" }, data: await bundle() });
+  const duplicate = await request.post("/__admin/import", { headers: { Authorization: "Bearer e2e-admin-token" }, data: await bundle() });
   expect(duplicate.status()).toBe(409);
   const oversized = await request.post("/api/auth/login", { data: { password: "x".repeat(40000) } });
   expect(oversized.status()).toBe(413);

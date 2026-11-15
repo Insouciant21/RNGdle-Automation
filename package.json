@@ -45,7 +45,7 @@
       "MAIL_TO": {
         "description": "Comma-separated result email recipients. Store as a Worker secret."
       },
-      "MIGRATION_TOKEN": {
+      "ADMIN_TOKEN": {
         "description": "Random management token used by the `pnpm cloudflare` commands. Generate it with `openssl rand -hex 32`."
       },
       "CONTROL_PUBLIC_URL": {

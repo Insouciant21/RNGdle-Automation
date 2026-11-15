@@ -12,12 +12,12 @@ import { fixtureConfig } from "./helpers/cloud-fixture.js";
 const source = JSON.parse(await fs.readFile(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
 
 test("build variables and bulk secrets keep credentials and personal addresses separate", () => {
-  const env = { ...configToEnv(fixtureConfig), CONTROL_PASSWORD: " private-control-password ", MIGRATION_TOKEN: "private-management-token", CLOUDFLARE_API_TOKEN: "private-build-token" };
+  const env = { ...configToEnv(fixtureConfig), CONTROL_PASSWORD: " private-control-password ", ADMIN_TOKEN: "private-admin-token", CLOUDFLARE_API_TOKEN: "private-build-token" };
   const { vars, secrets } = splitWorkerBindings(env);
   assert.equal(vars.SCHEDULE_TIME, undefined);
   assert.equal(vars.TZ, undefined);
   assert.equal(vars.RETURN_LIKES_POLL_MINUTES, "60");
-  for (const name of ["RNGDLE_EMAIL", "SMTP_USER", "SMTP_PASSWORD", "MAIL_FROM", "MAIL_TO", "LLM_API_KEY", "MIGRATION_TOKEN", "CONTROL_PASSWORD"]) {
+  for (const name of ["RNGDLE_EMAIL", "MAIL_FROM", "MAIL_TO", "LLM_API_KEY", "ADMIN_TOKEN", "CONTROL_PASSWORD"]) {
     assert.equal(vars[name], undefined);
     assert.equal(secrets[name], env[name]);
   }

@@ -51,7 +51,7 @@ mise run build
 
 ## 管理与备份
 
-管理工具通过 `/__migration/*` 和独立 Bearer Token 访问。Token 保存在被忽略的 `data/cloudflare-migration.json`，可用 `MIGRATION_CREDENTIALS` 指定其他路径，`MIGRATION_ORIGIN` 临时覆盖目标地址。
+管理工具通过 `/__admin/*` 和独立 Bearer Token 访问。Token 保存在被忽略的 `data/cloudflare-admin.json`，可用 `ADMIN_CREDENTIALS` 指定其他路径，`ADMIN_ORIGIN` 临时覆盖目标地址。旧版 `/__migration/*`、`MIGRATION_TOKEN`、`MIGRATION_CREDENTIALS` 和 `MIGRATION_ORIGIN` 仍作为兼容回退保留。
 
 ```bash
 mise run cloudflare status
@@ -64,7 +64,7 @@ mise run cloudflare backup backups/workers.json
 
 ## 配置与安全
 
-项目仅支持 Cloudflare Workers。配置示例 `.dev.vars.example` 只列必填项与常用功能开关；重试、回赞和 LLM 参数已有默认值，可通过 `wrangler.jsonc` 或 Workers Builds 变量覆盖。每日任务固定在 UTC `00:00`，HTTP 超时固定为 45 秒，LLM 请求超时固定为 60 秒。凭证和个人邮箱使用 Secret，构建脚本会过滤这些值。`MIGRATION_TOKEN` 是管理工具密钥，不是 Control 密码；邮件绑定、LLM 和管理凭证不会发送到前端。
+项目仅支持 Cloudflare Workers。配置示例 `.dev.vars.example` 只列必填项与常用功能开关；重试、回赞和 LLM 参数已有默认值，可通过 `wrangler.jsonc` 或 Workers Builds 变量覆盖。每日任务固定在 UTC `00:00`，HTTP 超时固定为 45 秒，LLM 请求超时固定为 60 秒。凭证和个人邮箱使用 Secret，构建脚本会过滤这些值。`ADMIN_TOKEN` 是管理工具密钥，不是 Control 密码；邮件绑定、LLM 和管理凭证不会发送到前端。
 
 | 变量 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
@@ -79,7 +79,7 @@ mise run cloudflare backup backups/workers.json
 | `CONTROL_PUBLIC_URL` | var | 必填 | 控制台公网地址 |
 | `CONTROL_SESSION_DAYS` | var | `7` | 登录会话天数 |
 | `CONTROL_PASSWORD` | Secret | 必填 | 控制台密码，8–512 个字符；修改后旧会话失效 |
-| `MIGRATION_TOKEN` | Secret | 必填 | 管理与备份接口密钥 |
+| `ADMIN_TOKEN` | Secret | 必填 | 管理与备份接口密钥 |
 
 邮件使用 `wrangler.jsonc` 中名为 `EMAIL` 的 `send_email` 绑定。任意收件人发送需要 Workers Paid 套餐，并先在 Cloudflare `Email Service > Email Sending` 中 onboard 发信域名。当前部署使用 `notify.moeblue.top`，发件地址为 `rngdle-automation@notify.moeblue.top`；Cloudflare 会自动配置发信所需的 SPF、DKIM、DMARC 和 `cf-bounce` 退信记录。拥有 `Email Sending: Edit` 权限的 Token 也可运行 `mise run wrangler email sending enable notify.moeblue.top --zone-id <ZONE_ID>`。
 
