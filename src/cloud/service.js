@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { createControlAuth, isControlPasswordConfigured, parseCookies, sessionCookie, expiredSessionCookie } from "../control-auth.js";
 import { overviewPayload, newestDay } from "../control-data.js";
-import { buildAuthenticationRequiredMessage, buildRollMessage, sendAuthenticationRequiredEmail, sendRollEmail, verifyMailTransport } from "../mail.js";
+import { buildAuthenticationRequiredMessage, buildRollMessage, sendAuthenticationRequiredEmail, sendRollEmail, verifyEmailBinding } from "../mail.js";
 import { createRngdleSession, isRngdleUrl } from "../rngdle-http.js";
 import { fetchHome, followAuthenticationLink } from "../rngdle.js";
 import { inspectPoem } from "../poem-http.js";
@@ -287,7 +287,10 @@ export class AutomationService {
     if (action === "verify") {
       const { type } = await readJson(request);
       const config = await this.config();
-      if (type === "smtp") { await verifyMailTransport(config); return json({ smtp: true }); }
+      if (type === "smtp" || type === "email-binding") {
+        await verifyEmailBinding(config);
+        return json({ email: true });
+      }
       if (type === "rngdle") {
         try {
           const home = await fetchHome(await createRngdleSession(config));

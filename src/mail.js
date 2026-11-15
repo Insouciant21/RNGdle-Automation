@@ -1,6 +1,3 @@
-import nodemailer from "nodemailer";
-import tls from "node:tls";
-import net from "node:net";
 import { badgeRarity, cardRarity, rarityLabel, rarityPalette } from "./rarity.js";
 
 // Keep the sent message attractive on clients that do not load project fonts.
@@ -16,67 +13,20 @@ function escapeHtml(value) {
     .replaceAll("'", "&#039;");
 }
 
-function transport(config) {
-  const connectionTimeout = config.http?.timeoutMs ?? 45_000;
-  const auth =
-    config.smtp.authMode === "oauth2"
-      ? {
-          type: "OAuth2",
-          user: config.smtp.username,
-          clientId: config.smtp.oauth.clientId,
-          clientSecret: config.smtp.oauth.clientSecret,
-          refreshToken: config.smtp.oauth.refreshToken,
-          ...(config.smtp.oauth.accessUrl ? { accessUrl: config.smtp.oauth.accessUrl } : {}),
-        }
-      : {
-          user: config.smtp.username,
-          pass: config.smtp.password,
-        };
-  return nodemailer.createTransport({
-    host: config.smtp.host,
-    port: config.smtp.port,
-    secure: config.smtp.secure,
-    requireTLS: config.smtp.requireTls,
-    connectionTimeout,
-    greetingTimeout: connectionTimeout,
-    socketTimeout: connectionTimeout,
-    // Nodemailer resolves SMTP hostnames to IPs before calling tls.connect().
-    // Workers rejects TLS connections to those IP literals, but accepts the
-    // hostname. Hand Nodemailer an already-secured, hostname-based socket.
-    ...(config.smtp.secure ? { getSocket(options, callback) {
-      const socket = tls.connect({
-        host: options.host,
-        port: options.port,
-        servername: net.isIP(options.host) ? undefined : options.host,
-      });
-      let settled = false;
-      const timer = setTimeout(() => {
-        socket.destroy();
-        finish(new Error("SMTP TLS connection timed out"));
-      }, connectionTimeout);
-      function finish(error, result) {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        socket.off("error", onError);
-        callback(error, result);
-      }
-      function onError(error) { finish(error); }
-      socket.once("error", onError);
-      socket.once("secureConnect", () => finish(null, { connection: socket, secured: true }));
-    } } : {}),
-    auth,
-  });
+function mailer(config) {
+  if (typeof config.mail?.send !== "function") {
+    throw new Error("EMAIL send_email binding is required");
+  }
+  return config.mail;
 }
 
-export async function verifyMailTransport(config) {
-  const client = transport(config);
-  try { return await client.verify(); }
-  finally { client.close(); }
+export async function verifyEmailBinding(config) {
+  mailer(config);
+  return { email: true };
 }
 
 function fromAddress(config) {
-  return { name: config.mail.fromName ?? "RNGdle Today", address: config.smtp.from };
+  return { name: config.mail.fromName ?? "RNGdle Today", email: config.mail.from };
 }
 
 function emailShell({ preheader, headerMeta, content }) {
@@ -159,7 +109,7 @@ export function buildRollMessage(config, date, result) {
 
   return {
     from: fromAddress(config),
-    to: config.smtp.to,
+    to: config.mail.to,
     subject: `${config.mail.subjectPrefix} ${date}: ${result.number} (+${result.earnedEp} EP)`,
     text: [
       `RNGdle result for ${date}`,
@@ -200,7 +150,7 @@ export function buildAuthenticationRequiredMessage(config) {
 
   return {
     from: fromAddress(config),
-    to: config.smtp.to,
+    to: config.mail.to,
     subject: `${config.mail.subjectPrefix} Login required`,
     text: `The saved RNGdle login has expired. Open ${config.control.publicUrl} and complete the email magic-link login. The pending daily run will continue automatically.`,
     html: emailShell({ preheader: "RNGdle authentication is required", headerMeta: "Control", content }),
@@ -208,9 +158,9 @@ export function buildAuthenticationRequiredMessage(config) {
 }
 
 export async function sendRollEmail(config, date, result) {
-  return transport(config).sendMail(buildRollMessage(config, date, result));
+  return mailer(config).send(buildRollMessage(config, date, result));
 }
 
 export async function sendAuthenticationRequiredEmail(config) {
-  return transport(config).sendMail(buildAuthenticationRequiredMessage(config));
+  return mailer(config).send(buildAuthenticationRequiredMessage(config));
 }

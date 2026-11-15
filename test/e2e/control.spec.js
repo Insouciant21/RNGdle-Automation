@@ -60,7 +60,6 @@ test("Workers rejects missing CSRF and removed endpoints, keeping deployment sec
   }
   const overview = await request.get("/api/overview");
   const overviewText = await overview.text();
-  expect(overviewText).not.toContain("smtp-private");
   expect(overviewText).not.toContain("llm-private");
   expect(overviewText).not.toContain("control-test-password");
   const setup = await request.post("/api/auth/setup", { headers: { "X-CSRF-Token": csrfToken }, data: {} });

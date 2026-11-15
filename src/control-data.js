@@ -24,7 +24,7 @@ export function overviewPayload(config, status, state) {
       poemEnabled: config.poem?.enabled ?? false,
     },
     rngdle: { email: config.rngdle.email, baseUrl: config.rngdle.baseUrl },
-    mail: { from: config.smtp.from, to: [...config.smtp.to] },
+    mail: { from: config.mail.from, to: [...config.mail.to] },
     latest: latest
       ? {
           date: latest.date,

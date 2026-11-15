@@ -140,6 +140,6 @@ if (command === "init") {
     subdomain: subdomain.subdomain, subscriptionAccess, dnsAccess, existingRoutes: routes,
     plans: subscriptions.map((entry) => ({ name: entry.rate_plan?.public_name ?? entry.rate_plan?.id, status: entry.state })) }, null, 2));
 } else {
-  console.log("Commands: init <url>, secrets [config-or-backup.json] [--local|--staging], origin <url>, import <backup.json>, status, pause, resume, verify <smtp|rngdle|poem|email>, backup [file], preflight");
+  console.log("Commands: init <url>, secrets [config-or-backup.json] [--local|--staging], origin <url>, import <backup.json>, status, pause, resume, verify <email-binding|rngdle|poem|email>, backup [file], preflight");
   process.exitCode = command ? 1 : 0;
 }

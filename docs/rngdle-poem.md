@@ -66,7 +66,7 @@ Next-Action: 409a75baa9c4fca99f605d7ddc6021fe422e0cea7f
 `src/poem.js` 生成两条消息：
 
 - system：英文微诗的目标、最多 10 块、ID 不重复、只用白名单变形、标点与小写规则，以及 JSON 输出格式。
-- user：当天 roll 数字、完整 `wordBank`、规则和 `wordsFromBadges`（徽章名称、含义及其词块 ID）。账号邮箱、Cookie 和 SMTP 凭据不会进入 prompt。
+- user：当天 roll 数字、完整 `wordBank`、规则和 `wordsFromBadges`（徽章名称、含义及其词块 ID）。账号邮箱、Cookie 和邮件绑定凭据不会进入 prompt。
 
 创作优先级为：句意清楚、英语自然，其次是鲜明意象，最后才是数字关联。仍从数字特征和徽章寻找灵感，但词库受限时可以省略数字关联，不为此拼接无意义词语。不要求凑满十块，短而完整的名词短语也可以。不能添加词库之外的数字、数词或解释。
 

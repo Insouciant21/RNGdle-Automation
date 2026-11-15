@@ -26,36 +26,20 @@ function optionalString(value) {
 
 // Validates and defaults the configuration built from Worker variables.
 export function normalizeConfig(raw) {
-  const configuredRecipients = raw.smtp?.to;
+  const configuredRecipients = raw.mail?.to;
   const recipients = Array.isArray(configuredRecipients)
     ? configuredRecipients
     : typeof configuredRecipients === "string"
       ? configuredRecipients.split(",")
       : [];
   if (recipients.length === 0) {
-    throw new Error("Configuration field smtp.to must contain at least one recipient");
+    throw new Error("Configuration field mail.to must contain at least one recipient");
   }
 
   const controlPublicUrl = requiredString(raw.control?.publicUrl, "control.publicUrl").replace(
     /\/$/,
     "",
   );
-  const smtpUsername = requiredString(raw.smtp?.username, "smtp.username");
-  const smtpAuthMode = requiredString(raw.smtp?.authMode ?? "password", "smtp.authMode").toLowerCase();
-  if (!new Set(["password", "oauth2"]).has(smtpAuthMode)) {
-    throw new Error("Configuration field smtp.authMode must be password or oauth2");
-  }
-  const smtpPassword = optionalString(raw.smtp?.password);
-  const oauthClientId = optionalString(raw.smtp?.oauth?.clientId);
-  const oauthClientSecret = optionalString(raw.smtp?.oauth?.clientSecret);
-  const oauthRefreshToken = optionalString(raw.smtp?.oauth?.refreshToken);
-  const oauthAccessUrl = optionalString(raw.smtp?.oauth?.accessUrl);
-  if (smtpAuthMode === "password" && !smtpPassword) {
-    throw new Error("Configuration field smtp.password is required for password authentication");
-  }
-  if (smtpAuthMode === "oauth2" && (!oauthClientId || !oauthClientSecret || !oauthRefreshToken || !oauthAccessUrl)) {
-    throw new Error("smtp.oauth.clientId, clientSecret, refreshToken, and accessUrl are required for OAuth2 authentication");
-  }
   const config = {
     timezone: "UTC",
     schedule: {
@@ -74,26 +58,11 @@ export function normalizeConfig(raw) {
       publicUrl: controlPublicUrl,
       sessionDays: positiveInteger(raw.control?.sessionDays ?? 7, "control.sessionDays"),
     },
-    smtp: {
-      host: requiredString(raw.smtp?.host, "smtp.host"),
-      port: positiveInteger(raw.smtp?.port ?? 587, "smtp.port"),
-      secure: booleanValue(raw.smtp?.secure ?? false, "smtp.secure"),
-      requireTls: booleanValue(raw.smtp?.requireTls ?? true, "smtp.requireTls"),
-      username: smtpUsername,
-      authMode: smtpAuthMode,
-      password: smtpPassword,
-      oauth: {
-        clientId: oauthClientId,
-        clientSecret: oauthClientSecret,
-        refreshToken: oauthRefreshToken,
-        accessUrl: oauthAccessUrl,
-      },
-      from: optionalString(raw.smtp?.from) ?? smtpUsername,
-      to: recipients.map((recipient, index) => requiredString(recipient, `smtp.to[${index}]`)),
-    },
     mail: {
       fromName: "RNGdle Today",
+      from: requiredString(raw.mail?.from, "mail.from"),
       subjectPrefix: "[RNGdle]",
+      to: recipients.map((recipient, index) => requiredString(recipient, `mail.to[${index}]`)),
     },
     poem: {
       enabled: booleanValue(raw.poem?.enabled ?? false, "poem.enabled"),

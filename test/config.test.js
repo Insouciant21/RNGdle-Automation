@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { configToEnv, splitWorkerBindings, workerConfig } from "../src/cloud/config.js";
+import { sendRollEmail } from "../src/mail.js";
 import { MemoryStorage } from "./helpers/cloud-fixture.js";
 
 const required = {
   CONTROL_PUBLIC_URL: "https://control.example.com",
   RNGDLE_EMAIL: "player@example.com",
-  SMTP_HOST: "smtp.example.com",
-  SMTP_USER: "sender@example.com",
-  SMTP_PASSWORD: "smtp-password",
+  MAIL_FROM: "rngdle-automation@notify.moeblue.top",
   MAIL_TO: "receiver@example.com",
 };
 
@@ -25,19 +24,18 @@ test("minimal Worker bindings use defaults and Durable Object storage", async ()
   assert.deepEqual(config.storage, { adapter: storage });
   assert.equal(config.http.timeoutMs, 45_000);
   assert.equal(config.llm.timeoutMs, 60_000);
-  assert.equal(config.smtp.port, 587);
-  assert.equal(config.smtp.secure, false);
-  assert.equal(config.smtp.requireTls, true);
-  assert.equal(config.smtp.from, required.SMTP_USER);
-  assert.deepEqual(config.smtp.to, [required.MAIL_TO]);
+  assert.equal(config.mail.from, required.MAIL_FROM);
+  assert.deepEqual(config.mail.to, [required.MAIL_TO]);
+  assert.equal(configToEnv(config).MAIL_FROM, required.MAIL_FROM);
+  assert.equal(configToEnv(config).MAIL_TO, required.MAIL_TO);
   assert.deepEqual(config.likes, { enabled: false, pollMinutes: 60, maxPerDay: 10, lookbackDays: 7 });
   assert.equal(config.poem.enabled, false);
 });
 
 test("mail sender overrides and multiple recipients are normalized", async () => {
   const config = await workerConfig({ ...required, MAIL_FROM: "other@example.com", MAIL_TO: "a@example.com, b@example.com", CONTROL_PUBLIC_URL: "https://control.example.com/" });
-  assert.equal(config.smtp.from, "other@example.com");
-  assert.deepEqual(config.smtp.to, ["a@example.com", "b@example.com"]);
+  assert.equal(config.mail.from, "other@example.com");
+  assert.deepEqual(config.mail.to, ["a@example.com", "b@example.com"]);
   assert.equal(config.control.publicUrl, required.CONTROL_PUBLIC_URL);
 });
 
@@ -49,7 +47,7 @@ test("missing required Worker bindings fail before a workflow can run", async ()
 
 test("deployment variables validate types and URLs", async () => {
   for (const extra of [
-    { RETURN_LIKES_POLL_MINUTES: "0" }, { POEM_ENABLED: "yes" }, { SMTP_PORT: "invalid" },
+    { RETURN_LIKES_POLL_MINUTES: "0" }, { POEM_ENABLED: "yes" },
     { CONTROL_PUBLIC_URL: "invalid" },
   ]) await assert.rejects(workerConfig({ ...required, ...extra }));
 });
@@ -63,11 +61,17 @@ test("retired bindings no longer affect Worker configuration", async () => {
   const config = await workerConfig({
     ...required, ...retired, BROWSER_TIMEOUT_MS: "90000", MAIL_RETRY_MINUTES: "10", llm_model: "old-model",
     POLL_SECONDS: "1", CONTROL_PORT: "9000", CONTROL_COOKIE_SECURE: "false",
+    SMTP_HOST: "old.example.com", SMTP_USER: "old@example.com", SMTP_PASSWORD: "old-password",
   });
   assert.equal(config.rngdle.baseUrl, "https://www.rngdle.com");
   assert.equal(config.timezone, "UTC");
   assert.equal(config.schedule.time, "00:00");
-  assert.deepEqual(config.mail, { fromName: "RNGdle Today", subjectPrefix: "[RNGdle]" });
+  assert.deepEqual(config.mail, {
+    fromName: "RNGdle Today",
+    from: required.MAIL_FROM,
+    subjectPrefix: "[RNGdle]",
+    to: [required.MAIL_TO],
+  });
   assert.deepEqual(splitWorkerBindings(retired), { vars: {}, secrets: {} });
   assert.equal(config.http.timeoutMs, 45_000);
   assert.equal(config.llm.timeoutMs, 60_000);
@@ -75,20 +79,32 @@ test("retired bindings no longer affect Worker configuration", async () => {
   assert.equal(config.llm.model, "deepseek-flash");
   assert.equal(config.schedule.pollSeconds, undefined);
   assert.deepEqual(Object.keys(config.control).sort(), ["publicUrl", "sessionDays"]);
-  await assert.rejects(workerConfig({ ...required, SMTP_PASSWORD: "", SMTP_APP_PASSWORD: "legacy" }), /smtp.password is required/);
+  assert.equal(splitWorkerBindings({ SMTP_PASSWORD: "old-password" }).secrets.SMTP_PASSWORD, undefined);
 });
 
-test("OAuth remains optional and does not require a password", async () => {
-  const env = {
-    ...required, SMTP_AUTH_MODE: "oauth2", SMTP_PASSWORD: "",
-    SMTP_OAUTH_CLIENT_ID: "client", SMTP_OAUTH_CLIENT_SECRET: "secret",
-    SMTP_OAUTH_REFRESH_TOKEN: "refresh", SMTP_OAUTH_ACCESS_URL: "https://auth.example.com/token",
+test("Cloudflare EMAIL binding sends messages without appearing in serialized config", async () => {
+  const sent = [];
+  const EMAIL = {
+    send: async (message) => {
+      sent.push(message);
+      return { messageId: "cloudflare-message-id" };
+    },
   };
-  const config = await workerConfig(env);
-  assert.equal(config.smtp.authMode, "oauth2");
-  assert.equal(config.smtp.password, null);
-  assert.equal(config.smtp.oauth.refreshToken, "refresh");
-  await assert.rejects(workerConfig({ ...env, SMTP_OAUTH_CLIENT_SECRET: "" }), /required for OAuth2/);
+  const config = await workerConfig({ ...required, EMAIL }, new MemoryStorage());
+  assert.equal(Object.keys(config.mail).includes("send"), false);
+  assert.doesNotMatch(JSON.stringify(config), /cloudflare-message-id|function/);
+  const result = await sendRollEmail(config, "2026-11-15", {
+    number: 123456, earnedEp: 100, totalEp: 200, badges: [],
+  });
+  assert.equal(result.messageId, "cloudflare-message-id");
+  assert.deepEqual(sent[0].from, { name: "RNGdle Today", email: required.MAIL_FROM });
+  assert.deepEqual(sent[0].to, [required.MAIL_TO]);
+
+  const unbound = await workerConfig(required, new MemoryStorage());
+  await assert.rejects(
+    sendRollEmail(unbound, "2026-11-15", { number: 1, earnedEp: 1, totalEp: 1, badges: [] }),
+    /EMAIL send_email binding is required/,
+  );
 });
 
 test("poetry uses uppercase LLM bindings and requires a secret when enabled", async () => {

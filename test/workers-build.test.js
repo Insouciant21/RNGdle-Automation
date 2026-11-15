@@ -24,7 +24,7 @@ test("build variables and bulk secrets keep credentials and personal addresses s
   assert.equal(secrets.SCHEDULE_TIME, undefined);
   assert.equal(secrets.CLOUDFLARE_API_TOKEN, undefined);
   assert.equal(vars.CLOUDFLARE_API_TOKEN, undefined);
-  assert.equal(workerBuildConfig(source, env).vars.SMTP_PASSWORD, undefined);
+  assert.deepEqual(workerBuildConfig(source, env).send_email, source.send_email);
 });
 
 test("build overrides update the deployment target without changing the public template", () => {
@@ -56,7 +56,7 @@ test("invalid deployment overrides and secrets embedded in plain vars are reject
     { CUSTOM_DOMAIN: "control.example.com" },
     { CUSTOM_DOMAIN: "https://control.example.com/", ZONE_NAME: "example.com" },
   ]) assert.throws(() => workerBuildConfig(source, env));
-  for (const name of ["SMTP_PASSWORD", "RNGDLE_EMAIL", "CONFIG_JSON", "CONTROL_PASSWORD"]) {
+  for (const name of ["MAIL_FROM", "RNGDLE_EMAIL", "CONFIG_JSON", "CONTROL_PASSWORD"]) {
     assert.throws(() => workerBuildConfig({ ...source, vars: { ...source.vars, [name]: "private" } }), /Use Worker secrets/);
   }
 });
@@ -96,11 +96,11 @@ if (args[0] === "build") {
   assert.equal(commands[0].config.name, "production-worker");
   assert.equal(commands[0].config.vars.CONTROL_PUBLIC_URL, "https://control.example.com");
   assert.equal(commands[0].config.vars.CONTROL_PASSWORD, undefined);
-  assert.equal(commands[0].config.vars.SMTP_PORT, "465");
-  assert.equal(commands[0].config.vars.SMTP_PASSWORD, undefined);
+  assert.deepEqual(commands[0].config.send_email, source.send_email);
+  assert.equal(commands[0].config.vars.MAIL_FROM, undefined);
   assert.deepEqual(commands[0].config.routes, production.routes);
   assert.equal(commands[1].config.main, "entry.mjs");
-  assert.equal(commands[1].config.vars.SMTP_PORT, "465");
+  assert.deepEqual(commands[1].config.send_email, source.send_email);
   assert.deepEqual(commands[1].config.routes, production.routes);
 
   assert.equal(run({ FAIL_BUILD: "true" }).status, 17);

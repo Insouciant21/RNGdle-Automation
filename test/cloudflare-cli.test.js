@@ -18,11 +18,11 @@ test("Worker initialization uses .dev.vars, keeps credentials private, and ignor
   const run = (...args) => spawnSync(process.execPath, [script, ...args], { cwd: directory, env, encoding: "utf8" });
   const result = run("init", "https://control.example.com");
   assert.equal(result.status, 0, result.stderr);
-  assert.doesNotMatch(result.stdout, /replace-with-smtp-password|unused-legacy-password|replace-with-control-password/);
+  assert.doesNotMatch(result.stdout, /unused-legacy-password|replace-with-control-password/);
   const read = async (file) => JSON.parse(await fs.readFile(path.join(directory, file), "utf8"));
   const config = await read("data/cloudflare-config.json");
-  assert.equal(config.smtp.password, "replace-with-smtp-password");
-  assert.equal(config.smtp.from, config.smtp.username);
+  assert.equal(config.mail.from, "rngdle-automation@notify.moeblue.top");
+  assert.deepEqual(config.mail.to, ["receiver@example.com"]);
   assert.equal(config.likes.pollMinutes, 60);
   assert.equal(config.storage, undefined);
   assert.deepEqual(Object.keys(config.control).sort(), ["publicUrl", "sessionDays"]);

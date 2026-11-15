@@ -6,19 +6,8 @@ const ENV_FIELDS = [
   ["EMAIL_RETRY_MINUTES", ["schedule", "emailRetryMinutes"]],
   ["RNGDLE_EMAIL", ["rngdle", "email"], true],
   ["CONTROL_SESSION_DAYS", ["control", "sessionDays"]],
-  ["SMTP_HOST", ["smtp", "host"]],
-  ["SMTP_PORT", ["smtp", "port"]],
-  ["SMTP_SECURE", ["smtp", "secure"]],
-  ["SMTP_REQUIRE_TLS", ["smtp", "requireTls"]],
-  ["SMTP_AUTH_MODE", ["smtp", "authMode"]],
-  ["SMTP_USER", ["smtp", "username"], true],
-  ["SMTP_PASSWORD", ["smtp", "password"], true],
-  ["SMTP_OAUTH_CLIENT_ID", ["smtp", "oauth", "clientId"], true],
-  ["SMTP_OAUTH_CLIENT_SECRET", ["smtp", "oauth", "clientSecret"], true],
-  ["SMTP_OAUTH_REFRESH_TOKEN", ["smtp", "oauth", "refreshToken"], true],
-  ["SMTP_OAUTH_ACCESS_URL", ["smtp", "oauth", "accessUrl"], true],
-  ["MAIL_FROM", ["smtp", "from"], true],
-  ["MAIL_TO", ["smtp", "to"], true],
+  ["MAIL_FROM", ["mail", "from"], true],
+  ["MAIL_TO", ["mail", "to"], true],
   ["POEM_ENABLED", ["poem", "enabled"]],
   ["POEM_RETRY_MINUTES", ["poem", "retryMinutes"]],
   ["RETURN_LIKES_ENABLED", ["likes", "enabled"]],
@@ -84,6 +73,12 @@ export async function workerConfig(env, storage) {
   } catch (error) {
     throw new Error(`Worker configuration error: ${error.message}`);
   }
+  if (env.EMAIL && typeof env.EMAIL.send === "function") {
+    Object.defineProperty(config.mail, "send", {
+      value: (message) => env.EMAIL.send(message),
+      enumerable: false,
+    });
+  }
   config.storage = { adapter: storage };
   return config;
 }
@@ -98,6 +93,6 @@ export function configToEnv(config) {
     const value = valueAt(config, path);
     if (value !== undefined && value !== null) vars[name] = String(value);
   }
-  if (Array.isArray(config.smtp?.to)) vars.MAIL_TO = config.smtp.to.join(",");
+  if (Array.isArray(config.mail?.to)) vars.MAIL_TO = config.mail.to.join(",");
   return vars;
 }

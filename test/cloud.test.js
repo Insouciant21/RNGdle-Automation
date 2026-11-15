@@ -151,11 +151,10 @@ test("Control sessions, CSRF, and logs survive service recreation with config fi
   service = new AutomationService(storage, env);
   const overview = await (await service.fetch(request("/api/overview", undefined, { Cookie: cookie }))).json();
   assert.equal(overview.schedule.time, fixtureConfig.schedule.time);
-  assert.equal(JSON.stringify(overview).includes("smtp-private"), false);
   assert.equal(JSON.stringify(overview).includes("llm-private"), false);
   const logs = await (await service.fetch(request("/api/logs", undefined, { Cookie: cookie }))).json();
   assert.ok(logs.logs.some((entry) => entry.message === "Automation paused"));
-  assert.equal((await service.config()).smtp.password, "smtp-private");
+  assert.equal((await service.config()).mail.from, fixtureConfig.mail.from);
 });
 
 test("backups restore return-like history and daily limits without resetting the baseline", async () => {
@@ -245,18 +244,16 @@ test("individual environment variables round-trip through the config and missing
   assert.equal(config.timezone, fixtureConfig.timezone);
   assert.equal(config.schedule.retryMinutes, fixtureConfig.schedule.retryMinutes);
   assert.equal(config.schedule.emailRetryMinutes, fixtureConfig.schedule.emailRetryMinutes);
-  assert.equal(config.smtp.secure, fixtureConfig.smtp.secure);
-  assert.equal(config.smtp.requireTls, fixtureConfig.smtp.requireTls);
-  assert.equal(config.smtp.password, fixtureConfig.smtp.password);
   assert.equal(config.llm.apiKey, fixtureConfig.llm.apiKey);
-  assert.deepEqual(config.smtp.to, fixtureConfig.smtp.to);
+  assert.equal(config.mail.from, fixtureConfig.mail.from);
+  assert.deepEqual(config.mail.to, fixtureConfig.mail.to);
   assert.equal(config.likes.pollMinutes, fixtureConfig.likes.pollMinutes);
   assert.equal(config.control.publicUrl, "https://control.example.com");
   assert.deepEqual(Object.keys(config.control).sort(), ["publicUrl", "sessionDays"]);
 
   const partial = new AutomationService(storage, { CONTROL_PUBLIC_URL: "https://control.example.com" });
   assert.equal(await partial.hasConfig(), false);
-  await assert.rejects(() => partial.config(), /smtp\.to must contain at least one recipient/);
+  await assert.rejects(() => partial.config(), /mail\.to must contain at least one recipient/);
   await assert.rejects(() => new AutomationService(storage, configToEnv(fixtureConfig)).config(), /CONTROL_PUBLIC_URL is required/);
   await assert.rejects(() => new AutomationService(storage, { ...env, CONTROL_PUBLIC_URL: "invalid" }).config(), /Invalid URL/);
 });

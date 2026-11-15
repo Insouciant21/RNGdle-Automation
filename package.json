@@ -27,7 +27,6 @@
     "@fontsource/space-mono": "5.3.0",
     "acorn": "^8.19.0",
     "astro": "^7.4.2",
-    "nodemailer": "10.2.1",
     "openai": "^7.43.0",
     "perfect-scrollbar": "1.5.6"
   },
@@ -40,14 +39,8 @@
       "RNGDLE_EMAIL": {
         "description": "RNGdle account email. Store as a Worker secret."
       },
-      "SMTP_HOST": {
-        "description": "SMTP server hostname. Set as a Workers Builds variable."
-      },
-      "SMTP_USER": {
-        "description": "SMTP login account. Store as a Worker secret."
-      },
-      "SMTP_PASSWORD": {
-        "description": "SMTP credential for password authentication. Store as a Worker secret."
+      "MAIL_FROM": {
+        "description": "Sender address on a domain onboarded to Cloudflare Email Sending. Store as a Worker secret."
       },
       "MAIL_TO": {
         "description": "Comma-separated result email recipients. Store as a Worker secret."
