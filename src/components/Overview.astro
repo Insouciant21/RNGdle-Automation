@@ -4,7 +4,7 @@ import {
   formatLocalTooltip,
   formatRelativeHint,
   formatUtcTimestamp,
-  nextUtcMidnightIso,
+  nextScheduledUtcIso,
   pipelineStages,
   rarityLabel,
   resolveBadgeRarity,
@@ -28,7 +28,7 @@ const stages = pipelineStages(latest, schedule);
 const stepSymbol = (state) => (state === 'done' ? '✓' : state === 'active' ? '●' : state === 'failed' || state === 'waiting' ? '!' : state === 'disabled' ? '–' : '○');
 const tryUnit = (count) => (count === 1 ? 'try' : 'tries');
 const nextRunTarget = status?.state === 'authenticated'
-  ? (latest?.nextRetryAt ?? nextUtcMidnightIso())
+  ? (latest?.nextRetryAt ?? nextScheduledUtcIso(schedule?.time))
   : null;
 const scheduleHint = status?.state === 'idle'
   ? 'Paused'

@@ -40,7 +40,7 @@ test("Astro serves SSR data on routed views with transitions and no settings pag
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.locator("#roll-number")).toHaveText("123456");
   await expect(page.locator("#poem-text")).toHaveText("mountains rise");
-  await expect(page.locator("#schedule-meta")).toHaveText("00:00 UTC");
+  await expect(page.locator("#schedule-meta")).toHaveText("01:00 UTC");
   await expect(page.locator("#history-reset")).toBeHidden();
   await expect(page.locator("#likes-meter")).toBeHidden();
   const html = await (await page.context().request.get("/")).text();
@@ -116,7 +116,7 @@ test("Workers rejects missing CSRF and removed endpoints, keeping deployment sec
   expect(setup.status()).toBe(404);
   const setupPage = await request.get("/setup");
   expect(setupPage.status()).toBe(404);
-  expect((await overview.json()).schedule).toMatchObject({ time: "00:00", timezone: "UTC" });
+  expect((await overview.json()).schedule).toMatchObject({ time: "01:00", timezone: "UTC" });
   const duplicate = await request.post("/__admin/import", { headers: { Authorization: "Bearer e2e-admin-token" }, data: await bundle() });
   expect(duplicate.status()).toBe(409);
   const oversized = await request.post("/api/auth/login", { data: { password: "x".repeat(40000) } });

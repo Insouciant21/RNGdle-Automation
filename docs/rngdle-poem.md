@@ -89,17 +89,17 @@ Next-Action: 409a75baa9c4fca99f605d7ddc6021fe422e0cea7f
 
 使用 [OpenAI 官方 JavaScript SDK](https://developers.openai.com/api/docs/libraries)，调用 DeepSeek 的 OpenAI 兼容 Chat Completions。
 
-根据 [DeepSeek JSON Output 文档](https://api-docs.deepseek.com/guides/json_mode/)，默认模型使用 `deepseek-flash`，base URL 使用 `https://api.deepseek.com`，请求开启 `response_format: {"type":"json_object"}`。根据 [Thinking Mode 文档](https://api-docs.deepseek.com/guides/thinking_mode/)，本任务默认传入 `thinking: {"type":"disabled"}`。
+根据 [DeepSeek JSON Output 文档](https://api-docs.deepseek.com/guides/json_mode/)，默认模型使用 `deepseek-flash`，base URL 使用 `https://api.deepseek.com`，请求开启 `response_format: {"type":"json_object"}`。根据 [Thinking Mode 文档](https://api-docs.deepseek.com/guides/thinking_mode/)，本任务默认开启思考模式并传入 `reasoning_effort: "max"`（`thinking: {"type":"enabled"}`），输出上限设为 `16384` 以兼顾推理与最终 JSON 输出。
 
 ```dotenv
 POEM_ENABLED=true
-POEM_RETRY_MINUTES=5
+POEM_RETRY_MINUTES=10
 LLM_ENDPOINT=https://api.deepseek.com
 LLM_API_KEY=填写自己的密钥
 LLM_MODEL=deepseek-flash
-LLM_MAX_TOKENS=2048
+LLM_MAX_TOKENS=16384
 LLM_MAX_ATTEMPTS=3
-LLM_THINKING=disabled
+LLM_THINKING=max
 ```
 
 配置使用上述大写 Workers 变量。endpoint 是 API base URL，不是完整 `/chat/completions` 地址。自动作诗默认关闭；开启时必须将 `LLM_API_KEY` 配为 Worker Secret，其他参数使用普通 vars，修改后重新部署。

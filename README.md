@@ -1,6 +1,6 @@
 # RNGdle Automation
 
-Astro 控制台与 Cloudflare Workers 每日自动化服务。每天在 UTC `00:00` 执行 RNGdle roll，可选生成并提交诗歌，再通过 Cloudflare Email Service 发送结果邮件。
+Astro 控制台与 Cloudflare Workers 每日自动化服务。每天在 UTC `01:00` 执行 RNGdle roll，可选生成并提交诗歌，再通过 Cloudflare Email Service 发送结果邮件。
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Insouciant21/RNGdle-Automation)
 
@@ -40,8 +40,8 @@ mise run build
 
 ## 运行行为
 
-- 每日任务固定在 UTC `00:00`（北京时间 `08:00`）执行，任务日期按 UTC 计算
-- RNGdle 失败默认 30 分钟重试，诗歌 5 分钟，邮件 1 分钟
+- 每日任务固定在 UTC `01:00`（北京时间 `09:00`）执行，任务日期按 UTC 计算
+- RNGdle 失败默认 30 分钟重试（生产覆盖为 10 分钟），诗歌 10 分钟，邮件 1 分钟
 - 邮件发件人名称固定为 `RNGdle Today`，标题前缀固定为 `[RNGdle]`
 - 已完成日期直接跳过；已有 roll 或诗歌会复用，不重复生成或提交
 - 回赞默认每 60 分钟检查一次，每天最多 10 次；同一用户的多个通知只回赞一次，已有自己的心或 roll 过旧时跳过
@@ -64,7 +64,7 @@ mise run cloudflare backup backups/workers.json
 
 ## 配置与安全
 
-项目仅支持 Cloudflare Workers。配置示例 `.dev.vars.example` 只列必填项与常用功能开关；重试、回赞和 LLM 参数已有默认值，可通过 `wrangler.jsonc` 或 Workers Builds 变量覆盖。每日任务固定在 UTC `00:00`，HTTP 超时固定为 45 秒，LLM 请求超时固定为 60 秒。凭证和个人邮箱使用 Secret，构建脚本会过滤这些值。`ADMIN_TOKEN` 是管理工具密钥，不是 Control 密码；邮件绑定、LLM 和管理凭证不会发送到前端。
+项目仅支持 Cloudflare Workers。配置示例 `.dev.vars.example` 只列必填项与常用功能开关；重试、回赞和 LLM 参数已有默认值，可通过 `wrangler.jsonc` 或 Workers Builds 变量覆盖。每日任务固定在 UTC `01:00`，HTTP 超时固定为 45 秒，LLM 请求超时固定为 60 秒。凭证和个人邮箱使用 Secret，构建脚本会过滤这些值。`ADMIN_TOKEN` 是管理工具密钥，不是 Control 密码；邮件绑定、LLM 和管理凭证不会发送到前端。
 
 | 变量 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
@@ -72,7 +72,7 @@ mise run cloudflare backup backups/workers.json
 | `RNGDLE_EMAIL` | Secret | 必填 | RNGdle 账号邮箱 |
 | `MAIL_FROM` | Secret | 必填 | Cloudflare Email Sending 已 onboard 域名下的发件地址 |
 | `MAIL_TO` | Secret | 必填 | 结果邮件收件人，可用逗号分隔多个地址 |
-| `POEM_ENABLED`、`POEM_RETRY_MINUTES` | var | `false` / `5` | 诗歌开关 |
+| `POEM_ENABLED`、`POEM_RETRY_MINUTES` | var | `false` / `10` | 诗歌开关 |
 | `LLM_ENDPOINT`、`LLM_MODEL`、`LLM_MAX_TOKENS`、`LLM_MAX_ATTEMPTS`、`LLM_THINKING` | var | 见 wrangler.jsonc | 作诗模型参数 |
 | `LLM_API_KEY` | Secret | 开启诗歌时必填 | 作诗模型密钥 |
 | `RETURN_LIKES_*` 四项 | var | 关 / `60`/`10`/`7` | 回赞参数 |

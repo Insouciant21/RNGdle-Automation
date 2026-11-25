@@ -108,11 +108,11 @@ export class AutomationService {
       const meta = await this.meta();
       if (meta.paused || meta.authenticated === false) return;
       const config = await this.config();
-      const now = new Date();
+      const now = this.dependencies.now?.() ?? new Date();
       const date = utcDate(now);
       const state = await this.state();
       try {
-        if (isWorkflowDue({ now, dayState: state.days[date] })) {
+        if (isWorkflowDue({ now, dayState: state.days[date], scheduleTime: config.schedule.time })) {
           // Arm recovery before I/O; an eviction must never erase the next wake.
           await this.storage.setAlarm(Date.now() + 10 * 60000);
           await advanceWorkflow(config, state, date, this.dependencies);

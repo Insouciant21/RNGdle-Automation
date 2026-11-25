@@ -1,5 +1,11 @@
+export const DAILY_RUN_TIME = "01:00";
+
 export function utcDate(now) {
   return now.toISOString().slice(0, 10);
+}
+
+export function scheduledRunAt(date, scheduleTime = DAILY_RUN_TIME) {
+  return Date.parse(`${date}T${scheduleTime}:00Z`);
 }
 
 export function workflowRetryAt(dayState) {
@@ -10,8 +16,11 @@ export function workflowRetryAt(dayState) {
     : dayState?.nextRngdleRetryAt ?? dayState?.nextRetryAt;
 }
 
-export function isWorkflowDue({ now, dayState }) {
+export function isWorkflowDue({ now, dayState, scheduleTime = DAILY_RUN_TIME }) {
   if (dayState?.status === "success" || dayState?.status === "auth_required") {
+    return false;
+  }
+  if (now.getTime() < scheduledRunAt(utcDate(now), scheduleTime)) {
     return false;
   }
   if (!dayState?.lastAttemptAt) {

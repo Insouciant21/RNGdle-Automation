@@ -16,16 +16,16 @@
     "EMAIL_RETRY_MINUTES": "1",
     "CONTROL_SESSION_DAYS": "7",
     "POEM_ENABLED": "false",
-    "POEM_RETRY_MINUTES": "5",
+    "POEM_RETRY_MINUTES": "10",
     "RETURN_LIKES_ENABLED": "false",
     "RETURN_LIKES_POLL_MINUTES": "60",
     "RETURN_LIKES_MAX_PER_DAY": "10",
     "RETURN_LIKES_LOOKBACK_DAYS": "7",
     "LLM_ENDPOINT": "https://api.deepseek.com",
     "LLM_MODEL": "deepseek-flash",
-    "LLM_MAX_TOKENS": "2048",
+    "LLM_MAX_TOKENS": "16384",
     "LLM_MAX_ATTEMPTS": "3",
-    "LLM_THINKING": "disabled"
+    "LLM_THINKING": "max"
   },
   "durable_objects": {
     "bindings": [{ "name": "AUTOMATION", "class_name": "Automation" }]

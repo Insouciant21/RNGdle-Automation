@@ -19,11 +19,13 @@ test("minimal Worker bindings use defaults and Durable Object storage", async ()
   for (const name of ["TZ", "SCHEDULE_TIME", "RNGDLE_BASE_URL", "HTTP_TIMEOUT_MS", "LLM_TIMEOUT_MS", "MAIL_FROM_NAME", "MAIL_SUBJECT_PREFIX"]) {
     assert.equal(name in configToEnv(config), false);
   }
-  assert.deepEqual(config.schedule, { time: "00:00", retryMinutes: 30, emailRetryMinutes: 1 });
+  assert.deepEqual(config.schedule, { time: "01:00", retryMinutes: 30, emailRetryMinutes: 1 });
   assert.deepEqual(config.control, { publicUrl: required.CONTROL_PUBLIC_URL, sessionDays: 7 });
   assert.deepEqual(config.storage, { adapter: storage });
   assert.equal(config.http.timeoutMs, 45_000);
   assert.equal(config.llm.timeoutMs, 60_000);
+  assert.equal(config.llm.maxTokens, 16_384);
+  assert.equal(config.llm.thinking, "max");
   assert.equal(config.mail.from, required.MAIL_FROM);
   assert.deepEqual(config.mail.to, [required.MAIL_TO]);
   assert.equal(configToEnv(config).MAIL_FROM, required.MAIL_FROM);
@@ -65,7 +67,7 @@ test("retired bindings no longer affect Worker configuration", async () => {
   });
   assert.equal(config.rngdle.baseUrl, "https://www.rngdle.com");
   assert.equal(config.timezone, "UTC");
-  assert.equal(config.schedule.time, "00:00");
+  assert.equal(config.schedule.time, "01:00");
   assert.deepEqual(config.mail, {
     fromName: "RNGdle Today",
     from: required.MAIL_FROM,

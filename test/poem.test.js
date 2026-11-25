@@ -52,6 +52,15 @@ test("OpenAI SDK sends configurable auth, JSON mode and DeepSeek settings over H
   assert.equal(captured.body.model, "deepseek-flash");
   assert.deepEqual(captured.body.response_format, { type: "json_object" });
   assert.deepEqual(captured.body.thinking, { type: "disabled" });
+  assert.equal(captured.body.reasoning_effort, undefined);
+
+  const maxResult = await generatePoem({
+    llm: { ...config.llm, endpoint: `http://127.0.0.1:${server.address().port}/v1`, maxTokens: 16384, thinking: "max" },
+  }, bank);
+  assert.equal(maxResult.text, "mountains rise");
+  assert.equal(captured.body.max_tokens, 16384);
+  assert.deepEqual(captured.body.thinking, { type: "enabled" });
+  assert.equal(captured.body.reasoning_effort, "max");
 });
 
 test("invalid model output is repaired within a bounded number of attempts", async () => {
@@ -128,8 +137,9 @@ test("review transport failure stops generation without accepting the candidate"
 test("readable words map to official IDs with exact forms and distinct tile allocation", () => {
   const tiles = selectPoemWords({ words: ["mountains", "rise", "!"] }, wordBank);
   assert.equal(renderPoem(tiles, wordBank), "mountains rise!");
+  assert.equal(renderPoem(selectPoemWords({ words: ["Mountain", "Rise"] }, wordBank), wordBank), "mountain rise");
   assert.equal(selectPoemWords({ words: ["mountain", "mountain"] }, wordBank).length, 2);
-  for (const words of [[], ["invented"], ["rise", "rise"], ["Mountain"], ["mountain rise"], [null], Array(11).fill("mountain")]) {
+  for (const words of [[], ["  "], ["invented"], ["rise", "rise"], ["mountain rise"], [null], Array(11).fill("mountain")]) {
     assert.throws(() => selectPoemWords({ words }, wordBank));
   }
   const overlapping = [

@@ -14,7 +14,7 @@ export class MemoryStorage {
 
 export const fixtureConfig = {
   timezone: "UTC",
-  schedule: { time: "00:00", retryMinutes: 30, emailRetryMinutes: 1 },
+  schedule: { time: "01:00", retryMinutes: 30, emailRetryMinutes: 1 },
   rngdle: { baseUrl: "https://www.rngdle.com", email: "player@example.com" },
   http: { timeoutMs: 45000 },
   control: { sessionDays: 7, publicUrl: "https://control.example.com" },
@@ -26,7 +26,7 @@ export const fixtureConfig = {
   },
   poem: { enabled: true, retryMinutes: 5 },
   likes: { enabled: false, pollMinutes: 60, maxPerDay: 10, lookbackDays: 7 },
-  llm: { endpoint: "https://api.deepseek.com", apiKey: "llm-private", model: "deepseek-flash", maxAttempts: 1, maxTokens: 2048, timeoutMs: 60000, thinking: "disabled" },
+  llm: { endpoint: "https://api.deepseek.com", apiKey: "llm-private", model: "deepseek-flash", maxAttempts: 1, maxTokens: 16384, timeoutMs: 60000, thinking: "max" },
 };
 
 export async function bundle() {

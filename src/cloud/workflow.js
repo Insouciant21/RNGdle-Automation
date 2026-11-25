@@ -63,7 +63,9 @@ export async function advanceWorkflow(config, state, date, dependencies = {}) {
     }
     clearRetry();
     await persist();
-    log("info", "RNGdle workflow stage completed", { date, stage, status: current.status });
+    log("info", "RNGdle workflow stage completed", {
+      date, stage, attempt: current[attemptField], status: current.status,
+    });
   } catch (error) {
     clearRetry();
     current.lastError = errorSummary(error);
@@ -82,6 +84,8 @@ export async function advanceWorkflow(config, state, date, dependencies = {}) {
       current.nextRetryAt = current[retryField] = nextRetryAt(now(), retryMinutes);
       await persist();
     }
-    log("error", "RNGdle workflow stage failed", { date, stage, error: current.lastError });
+    log("error", "RNGdle workflow stage failed", {
+      date, stage, attempt: current[attemptField], nextRetryAt: current.nextRetryAt ?? null, error: current.lastError,
+    });
   }
 }

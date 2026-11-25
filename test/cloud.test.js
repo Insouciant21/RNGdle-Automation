@@ -77,19 +77,20 @@ test("authentication failure pauses the stage and sends one notification", async
   assert.equal(state.days["2026-10-18"].nextRetryAt, null);
 });
 
-test("alarms run at UTC midnight, recover unfinished work, and respect stage retry deadlines", () => {
+test("alarms run at 01:00 UTC, recover unfinished work, and respect stage retry deadlines", () => {
   const { config } = setup();
   const state = empty();
   state.days["2026-10-17"] = { status: "success" };
-  assert.equal(nextWake(config, state, new Date("2026-10-17T23:59:59.999Z")), Date.parse("2026-10-18T00:00:00Z"));
-  assert.equal(nextWake(config, state, new Date("2026-10-18T00:00:00Z")), Date.parse("2026-10-18T00:00:01Z"));
-  assert.equal(nextWake(config, state, new Date("2026-10-18T00:01:00Z")), Date.parse("2026-10-18T00:01:01Z"));
+  assert.equal(nextWake(config, state, new Date("2026-10-17T23:59:59.999Z")), Date.parse("2026-10-18T01:00:00Z"));
+  assert.equal(nextWake(config, state, new Date("2026-10-18T00:30:00Z")), Date.parse("2026-10-18T01:00:00Z"));
+  assert.equal(nextWake(config, state, new Date("2026-10-18T01:00:00Z")), Date.parse("2026-10-18T01:00:01Z"));
+  assert.equal(nextWake(config, state, new Date("2026-10-18T01:01:00Z")), Date.parse("2026-10-18T01:01:01Z"));
   state.days["2026-10-18"] = { status: "success" };
-  assert.equal(nextWake(config, state, new Date("2026-10-18T00:03:00Z")), Date.parse("2026-10-19T00:00:00Z"));
-  state.days["2026-10-18"] = { status: "email_pending", lastAttemptAt: "2026-10-18T00:02:00Z", nextEmailRetryAt: "2026-10-18T00:04:23Z", nextRetryAt: "2026-10-18T00:04:23Z" };
-  assert.equal(nextWake(config, state, new Date("2026-10-18T00:03:00Z")), Date.parse("2026-10-18T00:04:23Z"));
+  assert.equal(nextWake(config, state, new Date("2026-10-18T01:03:00Z")), Date.parse("2026-10-19T01:00:00Z"));
+  state.days["2026-10-18"] = { status: "email_pending", lastAttemptAt: "2026-10-18T01:02:00Z", nextEmailRetryAt: "2026-10-18T01:04:23Z", nextRetryAt: "2026-10-18T01:04:23Z" };
+  assert.equal(nextWake(config, state, new Date("2026-10-18T01:03:00Z")), Date.parse("2026-10-18T01:04:23Z"));
   state.days["2026-10-18"].nextRetryAt = null;
-  assert.equal(nextWake(config, state, new Date("2026-10-18T00:03:00Z")), Date.parse("2026-10-18T00:04:23Z"));
+  assert.equal(nextWake(config, state, new Date("2026-10-18T01:03:00Z")), Date.parse("2026-10-18T01:04:23Z"));
 });
 
 test("return-like polling chooses an independent short alarm and resets after the enabled baseline", () => {
@@ -108,7 +109,7 @@ test("a stage retry after midnight cannot delay the next UTC day", () => {
   const state = { version: 1, days: { "2026-10-18": {
     status: "failed", lastAttemptAt: "2026-10-18T23:50:00Z", nextRngdleRetryAt: "2026-10-19T00:20:00Z",
   } } };
-  assert.equal(nextWake(config, state, new Date("2026-10-18T23:59:00Z")), Date.parse("2026-10-19T00:00:00Z"));
+  assert.equal(nextWake(config, state, new Date("2026-10-18T23:59:00Z")), Date.parse("2026-10-19T01:00:00Z"));
 });
 
 test("import requires a bearer token and empty storage, ignoring the old password and sessions", async () => {
@@ -128,7 +129,7 @@ test("import requires a bearer token and empty storage, ignoring the old passwor
   assert.equal("password" in await storage.get("auth"), false);
   const backup = await (await service.fetch(request("/__migration/export", undefined, headers))).json();
   assert.equal(backup.config.timezone, "UTC");
-  assert.equal(backup.config.schedule.time, "00:00");
+  assert.equal(backup.config.schedule.time, "01:00");
   assert.equal("auth" in backup, false);
   assert.doesNotMatch(JSON.stringify(backup), /control-test-password/);
 });
@@ -187,12 +188,14 @@ test("concurrent alarms serialize and never generate a second roll", async () =>
   const config = structuredClone(fixtureConfig); config.poem.enabled = false;
   await storage.put("meta", { paused: false, importedAt: new Date().toISOString() });
   let rolls = 0;
+  const fixedNow = new Date("2026-10-18T02:00:00Z");
   const service = new AutomationService(storage, { ...fixtureBindings(config), CONTROL_PUBLIC_URL: "https://control.example.com" }, {
+    now: () => new Date(fixedNow),
     getRoll: async () => { rolls++; await new Promise((resolve) => setTimeout(resolve, 15)); return { ...roll }; }, sendRoll: async () => ({ messageId: "concurrent" }),
   });
   await Promise.all([service.tick(), service.tick(), service.tick()]);
   assert.equal(rolls, 1);
-  assert.equal((await storage.get("state")).days[utcDate(new Date())].status, "success");
+  assert.equal((await storage.get("state")).days["2026-10-18"].status, "success");
   assert.ok(await storage.getAlarm());
 });
 
@@ -264,6 +267,7 @@ test("an expired daily session prevents a return-like check in the same alarm", 
   config.likes.enabled = true;
   await storage.put("meta", { paused: false, importedAt: new Date().toISOString() });
   const service = new AutomationService(storage, { ...configToEnv(config), CONTROL_PUBLIC_URL: "https://control.example.com" }, {
+    now: () => new Date("2026-10-18T02:00:00Z"),
     getRoll: async () => { throw new AuthenticationRequiredError(); },
     sendAuthentication: async () => {},
     processReturnLikes: () => assert.fail("must wait for a new session"),

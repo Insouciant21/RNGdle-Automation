@@ -73,18 +73,24 @@ export function validatePoemSelection(value, wordBank) {
   });
 }
 
+function matchTileForm(tile, normalizedWord) {
+  if (tile.word.toLowerCase() === normalizedWord) return tile.word;
+  return tile.variants.find((variant) => variant.toLowerCase() === normalizedWord) ?? null;
+}
+
 export function selectPoemWords(value, wordBank) {
   if (!value || !Array.isArray(value.words) || value.words.length < 1 || value.words.length > POEM_RULES.maxTiles ||
-      value.words.some(word => typeof word !== "string")) {
+      value.words.some((word) => typeof word !== "string" || word.trim() === "")) {
     throw new Error("Poem must provide 1–10 exact words in a words array (including punctuation)");
   }
+  const normalizedWords = value.words.map((word) => word.trim().toLowerCase());
   // Bipartite matching allows duplicate words only when distinct official tiles supply them.
   // Reassign earlier matches when overlapping variant lists would otherwise hide a valid selection.
   const owners = new Map();
   const assign = (index, visited) => {
-    const word = value.words[index];
+    const word = normalizedWords[index];
     for (const tile of wordBank) {
-      if (visited.has(tile.id) || (tile.word !== word && !tile.variants.includes(word))) continue;
+      if (visited.has(tile.id) || !matchTileForm(tile, word)) continue;
       visited.add(tile.id);
       if (!owners.has(tile.id) || assign(owners.get(tile.id), visited)) {
         owners.set(tile.id, index);
@@ -93,14 +99,15 @@ export function selectPoemWords(value, wordBank) {
     }
     return false;
   };
-  for (let i = 0; i < value.words.length; i++) {
+  for (let i = 0; i < normalizedWords.length; i++) {
     if (!assign(i, new Set())) throw new Error("Poem uses an unavailable word, variant, or more copies than the tiles permit");
   }
-  const tiles = new Array(value.words.length);
+  const tiles = new Array(normalizedWords.length);
   for (const tile of wordBank) {
     if (!owners.has(tile.id)) continue;
     const index = owners.get(tile.id);
-    tiles[index] = { id: tile.id, ...(value.words[index] !== tile.word ? { variant: value.words[index] } : {}) };
+    const matched = matchTileForm(tile, normalizedWords[index]);
+    tiles[index] = { id: tile.id, ...(matched !== tile.word ? { variant: matched } : {}) };
   }
   return validatePoemSelection({ tiles }, wordBank);
 }
@@ -128,6 +135,21 @@ function buildReviewMessages(text) {
   ];
 }
 
+function deepSeekThinkingOptions(config) {
+  if (!config.llm.model.startsWith("deepseek-")) return {};
+  const thinking = config.llm.thinking ?? "max";
+  if (thinking === "disabled" || thinking === "none") {
+    return { thinking: { type: "disabled" } };
+  }
+  if (thinking === "enabled") {
+    return { thinking: { type: "enabled" } };
+  }
+  return {
+    thinking: { type: "enabled" },
+    reasoning_effort: thinking,
+  };
+}
+
 async function requestJson(sdk, config, messages) {
   let response;
   try {
@@ -136,7 +158,7 @@ async function requestJson(sdk, config, messages) {
       messages,
       response_format: { type: "json_object" },
       max_tokens: config.llm.maxTokens,
-      ...(config.llm.model.startsWith("deepseek-") ? { thinking: { type: config.llm.thinking } } : {}),
+      ...deepSeekThinkingOptions(config),
     });
   } catch (error) {
     const status = Number.isInteger(error?.status) ? ` (HTTP ${error.status})` : "";

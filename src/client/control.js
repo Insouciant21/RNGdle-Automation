@@ -3,7 +3,7 @@ import {
   formatLocalTooltip,
   formatRelativeHint,
   formatUtcTimestamp,
-  nextUtcMidnightIso,
+  nextScheduledUtcIso,
   pipelineStages,
   rarityLabel,
   resolveBadgeRarity,
@@ -244,7 +244,7 @@ function renderOverview(data) {
 
   setText("schedule-meta", `${data.schedule.time} ${data.schedule.timezone}`);
   const nextRunTarget = state === "authenticated"
-    ? (data.latest?.nextRetryAt ?? nextUtcMidnightIso())
+    ? (data.latest?.nextRetryAt ?? nextScheduledUtcIso(data.schedule.time))
     : null;
   const scheduleHint = state === "idle"
     ? "Paused"

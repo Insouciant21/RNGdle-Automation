@@ -63,9 +63,14 @@ export function formatRelativeHint(value, nowMs = Date.now()) {
   return hours < 48 ? `${hours}h ago` : `${Math.floor(hours / 24)}d ago`;
 }
 
-export function nextUtcMidnightIso(nowMs = Date.now()) {
-  const now = new Date(nowMs);
-  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0)).toISOString();
+export function nextScheduledUtcIso(scheduleTime = "01:00", nowMs = Date.now()) {
+  const date = new Date(nowMs).toISOString().slice(0, 10);
+  const todayTarget = Date.parse(`${date}T${scheduleTime}:00Z`);
+  if (Number.isFinite(todayTarget) && nowMs < todayTarget) {
+    return new Date(todayTarget).toISOString();
+  }
+  const tomorrowDate = new Date(Date.parse(date) + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  return `${tomorrowDate}T${scheduleTime}:00.000Z`;
 }
 
 export function runStatusInfo(status) {
@@ -78,9 +83,10 @@ export function runStatusInfo(status) {
  */
 export function pipelineStages(latest, schedule) {
   const poemEnabled = Boolean(schedule?.poemEnabled);
+  const scheduleLabel = `${schedule?.time ?? "01:00"} ${schedule?.timezone ?? "UTC"}`;
   if (!latest) {
     return {
-      roll: { state: "pending", note: "Awaiting UTC midnight" },
+      roll: { state: "pending", note: `Awaiting ${scheduleLabel}` },
       poem: { state: poemEnabled ? "pending" : "disabled", note: poemEnabled ? "Queued after roll" : "Disabled" },
       email: { state: "pending", note: "Queued after roll" },
     };

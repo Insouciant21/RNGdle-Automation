@@ -43,7 +43,7 @@ export function normalizeConfig(raw) {
   const config = {
     timezone: "UTC",
     schedule: {
-      time: "00:00",
+      time: "01:00",
       retryMinutes: positiveInteger(raw.schedule?.retryMinutes ?? 30, "schedule.retryMinutes"),
       emailRetryMinutes: positiveInteger(raw.schedule?.emailRetryMinutes ?? 1, "schedule.emailRetryMinutes"),
     },
@@ -79,9 +79,9 @@ export function normalizeConfig(raw) {
       apiKey: optionalString(raw.llm?.apiKey),
       model: requiredString(raw.llm?.model ?? "deepseek-flash", "llm.model"),
       timeoutMs: 60_000,
-      maxTokens: positiveInteger(raw.llm?.maxTokens ?? 2_048, "llm.maxTokens"),
+      maxTokens: positiveInteger(raw.llm?.maxTokens ?? 16_384, "llm.maxTokens"),
       maxAttempts: positiveInteger(raw.llm?.maxAttempts ?? 3, "llm.maxAttempts"),
-      thinking: requiredString(raw.llm?.thinking ?? "disabled", "llm.thinking"),
+      thinking: requiredString(raw.llm?.thinking ?? "max", "llm.thinking"),
     },
   };
 
@@ -89,7 +89,9 @@ export function normalizeConfig(raw) {
   if (!["http:", "https:"].includes(llmUrl.protocol) || llmUrl.username || llmUrl.password || llmUrl.search || llmUrl.hash) {
     throw new Error("llm.endpoint must be an HTTP(S) API base URL without credentials, query, or fragment");
   }
-  if (!new Set(["enabled", "disabled"]).has(config.llm.thinking)) throw new Error("llm.thinking must be enabled or disabled");
+  if (!new Set(["disabled", "enabled", "none", "low", "high", "max"]).has(config.llm.thinking)) {
+    throw new Error("llm.thinking must be disabled, enabled, none, low, high, or max");
+  }
   if (config.llm.maxAttempts > 5) throw new Error("llm.maxAttempts must be at most 5");
   if (config.poem.enabled && !config.llm.apiKey) throw new Error("LLM_API_KEY is required when POEM_ENABLED=true");
 

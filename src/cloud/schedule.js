@@ -1,13 +1,19 @@
-import { utcDate, isWorkflowDue, workflowRetryAt } from "../schedule.js";
+import { DAILY_RUN_TIME, utcDate, isWorkflowDue, scheduledRunAt, workflowRetryAt } from "../schedule.js";
 
-function nextWorkflowWake(state, now) {
+function nextWorkflowWake(config, state, now) {
   const date = utcDate(now);
+  const scheduleTime = config?.schedule?.time ?? DAILY_RUN_TIME;
   const day = state.days[date];
-  if (isWorkflowDue({ now, dayState: day })) return now.getTime() + 1000;
-  const midnight = Date.parse(date) + 24 * 60 * 60 * 1000;
+  if (isWorkflowDue({ now, dayState: day, scheduleTime })) return now.getTime() + 1000;
+  const todayRun = scheduledRunAt(date, scheduleTime);
+  const tomorrowRun = todayRun + 24 * 60 * 60 * 1000;
+  const dayEnd = Date.parse(date) + 24 * 60 * 60 * 1000;
+  const finished = day?.status === "success" || day?.status === "auth_required";
+  const nextScheduled = !finished && now.getTime() < todayRun ? todayRun : tomorrowRun;
   const retry = Date.parse(workflowRetryAt(day));
-  return day?.status !== "success" && day?.status !== "auth_required" && Number.isFinite(retry)
-    ? Math.min(retry, midnight) : midnight;
+  return !finished && Number.isFinite(retry) && retry < dayEnd
+    ? Math.min(retry, nextScheduled)
+    : nextScheduled;
 }
 
 export function nextReturnLikeWake(config, social, now = new Date()) {
@@ -19,5 +25,5 @@ export function nextReturnLikeWake(config, social, now = new Date()) {
 }
 
 export function nextWake(config, state, now = new Date(), social = null) {
-  return Math.min(nextWorkflowWake(state, now), nextReturnLikeWake(config, social, now));
+  return Math.min(nextWorkflowWake(config, state, now), nextReturnLikeWake(config, social, now));
 }
