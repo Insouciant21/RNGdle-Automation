@@ -1,21 +1,69 @@
 ---
+import { formatLocalTooltip, formatUtcTimestamp } from '../ui-format.js';
+
 const { logs } = Astro.props;
-const dateTime = (value) => new Date(value).toLocaleString('en-US', { timeZone: 'UTC' }) + ' UTC';
+const errorCount = Array.isArray(logs) ? logs.filter((entry) => entry.level === 'error').length : 0;
+
+function fieldSummary(fields) {
+  if (!fields || typeof fields !== 'object') return '';
+  const entries = Object.entries(fields);
+  if (!entries.length) return '';
+  return entries
+    .slice(0, 3)
+    .map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`)
+    .join(' · ') + (entries.length > 3 ? ` (+${entries.length - 3})` : '');
+}
 ---
 <section id="view-logs" class="view">
-      <h1 class="view-title">Logs</h1><p class="view-kicker">Recent automation activity</p>
-      <div class="toolbar">
-        <div class="toolbar-group"><select id="log-level" class="select" aria-label="Log level"><option value="all">All levels</option><option value="info">Info</option><option value="error">Errors</option></select><label class="check"><input id="log-auto" type="checkbox" checked>Auto refresh</label></div>
-        <button id="log-refresh" class="button quiet" type="button">Refresh</button>
+  <div class="view-header">
+    <div>
+      <h1 class="view-title">Logs</h1>
+      <p class="view-kicker">Recent Durable Object activity (latest 250 entries)</p>
+    </div>
+    <div class="log-stats">
+      <span id="log-count" class="tag">{logs ? `${logs.length} ${logs.length === 1 ? 'entry' : 'entries'}` : 'Loading'}</span>
+      <span id="log-error-count" class="tag danger" hidden={!errorCount}>{errorCount} error{errorCount === 1 ? '' : 's'}</span>
+    </div>
+  </div>
+
+  <div class="toolbar">
+    <div class="toolbar-group">
+      <select id="log-level" class="select" aria-label="Log level">
+        <option value="all">All levels</option>
+        <option value="info">Info</option>
+        <option value="error">Errors</option>
+      </select>
+      <div class="log-search-wrap">
+        <input id="log-search" class="input log-search" type="search" placeholder="Filter message or fields…" aria-label="Filter logs" />
+        <button id="log-search-clear" class="log-search-clear" type="button" aria-label="Clear filter" hidden>×</button>
       </div>
-      <div id="log-panel" class="log-panel" tabindex="0" aria-live="polite">
-        {logs?.length ? logs.map((entry) => (
-          <div class="log-row">
-            <time class="log-time">{dateTime(entry.timestamp)}</time>
-            <span class={`log-level ${entry.level}`}>{entry.level}</span>
+    </div>
+    <div class="toolbar-group">
+      <label class="check"><input id="log-auto" type="checkbox" checked />Auto refresh</label>
+      <button id="log-refresh" class="button quiet compact" type="button">Refresh</button>
+    </div>
+  </div>
+
+  <div id="log-panel" class="log-panel" tabindex="0" aria-live="polite">
+    {logs?.length ? logs.map((entry) => {
+      const hasFields = Boolean(entry.fields && Object.keys(entry.fields).length > 0);
+      return (
+        <div class={`log-row ${entry.level === 'error' ? 'is-error' : ''}`}>
+          <time class="log-time" title={formatLocalTooltip(entry.timestamp)}>
+            {formatUtcTimestamp(entry.timestamp, { seconds: true })}
+          </time>
+          <span class={`log-level ${entry.level}`}>{entry.level}</span>
+          <div class="log-body">
             <span class="log-message">{entry.message}</span>
-            {entry.fields && Object.keys(entry.fields).length > 0 && <pre class="log-fields">{JSON.stringify(entry.fields, null, 2)}</pre>}
+            {hasFields && (
+              <details class="log-details">
+                <summary>{fieldSummary(entry.fields)}</summary>
+                <pre class="log-fields">{JSON.stringify(entry.fields, null, 2)}</pre>
+              </details>
+            )}
           </div>
-        )) : <div class="log-empty">{logs ? 'No matching logs' : 'Loading logs'}</div>}
-      </div>
-    </section>
+        </div>
+      );
+    }) : <div class="log-empty">{logs ? 'No matching logs' : 'Loading logs'}</div>}
+  </div>
+</section>

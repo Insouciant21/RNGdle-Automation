@@ -179,7 +179,8 @@ export class AutomationService {
       case "POST /api/auth/logout":
         await auth.logout(token);
         return json({ authenticated: false }, 200, { "Set-Cookie": expiredSessionCookie() });
-      case "GET /api/overview": return json(overviewPayload(config, await this.status(), await this.state()));
+      case "GET /api/overview":
+        return json(overviewPayload(config, await this.status(), await this.state(), await this.storage.get("social")));
       case "GET /api/logs": {
         const level = url.searchParams.get("level") ?? "all";
         if (!["all", "info", "error"].includes(level)) fail("Invalid log level");

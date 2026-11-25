@@ -1,83 +1,327 @@
 ---
+import {
+  formatCount,
+  formatLocalTooltip,
+  formatRelativeHint,
+  formatUtcTimestamp,
+  nextUtcMidnightIso,
+  pipelineStages,
+  rarityLabel,
+  resolveBadgeRarity,
+  resolveRarity,
+  runStatusInfo,
+} from '../ui-format.js';
+
 const { overview } = Astro.props;
 const status = overview?.status ?? null;
 const schedule = overview?.schedule ?? null;
 const result = overview?.result ?? null;
 const latest = overview?.latest ?? null;
 const mail = overview?.mail ?? null;
-const rarityKeys = ['trash','common','uncommon','rare','epic','anomaly','mythic'];
-const rarityLabels = { trash:'Trash', common:'Common', uncommon:'Uncommon', rare:'Rare', epic:'Epic', anomaly:'Anomaly', mythic:'Mythic', unknown:'Rarity unavailable' };
-const rarity = result && rarityKeys.includes(result.rarity) ? result.rarity : 'unknown';
+const history = Array.isArray(overview?.history) ? overview.history : [];
+const likes = overview?.likes ?? null;
+
+const rarity = result ? resolveRarity(result.rarity) : 'unknown';
 const badges = Array.isArray(result?.badges) ? result.badges : null;
-const count = (value) => value === null || value === undefined ? '-' : Number(value).toLocaleString('en-US');
-const dateTime = (value) => value ? new Date(value).toLocaleString('en-US', { timeZone: 'UTC' }) + ' UTC' : '-';
-const badgeRarityFromScore = (score) => { const value = Number(score); if (!Number.isFinite(value) || value < 0) return 'unknown'; if (value < 1000) return 'common'; if (value < 10000) return 'uncommon'; if (value < 100000) return 'rare'; if (value < 1000000) return 'epic'; if (value < 10000000) return 'anomaly'; return 'mythic'; };
-const badgeRarity = (badge) => rarityKeys.includes(badge.rarity) ? badge.rarity : badgeRarityFromScore(badge.score);
+const statusMeta = runStatusInfo(latest?.status);
+const stages = pipelineStages(latest, schedule);
+const stepSymbol = (state) => (state === 'done' ? '✓' : state === 'active' ? '●' : state === 'failed' || state === 'waiting' ? '!' : state === 'disabled' ? '–' : '○');
+const tryUnit = (count) => (count === 1 ? 'try' : 'tries');
+const nextRunTarget = status?.state === 'authenticated'
+  ? (latest?.nextRetryAt ?? nextUtcMidnightIso())
+  : null;
+const scheduleHint = status?.state === 'idle'
+  ? 'Paused'
+  : status?.state === 'waiting'
+    ? 'Paused for login'
+    : nextRunTarget
+      ? `Next ${formatRelativeHint(nextRunTarget)}`
+      : '';
+const likesPct = likes?.maxPerDay ? Math.min(100, Math.round(((likes.todayCount ?? 0) / likes.maxPerDay) * 100)) : 0;
 ---
 <section id="view-overview" class="view">
-      <div class="status-hero">
-        <div class="status-row">
-          <span class="status-chip"><span id="state-tag" class={`tag ${status?.state ?? 'connecting'}`} aria-hidden="true"></span><strong id="status" class="status-copy" aria-live="polite">{status?.label ?? 'Loading'}</strong></span>
-          <span class="meta"><span id="schedule-meta">{schedule ? `${schedule.time} ${schedule.timezone}` : 'Loading schedule'}</span></span>
+  <div id="alert-banner" class="alert-banner" hidden={status?.state !== 'waiting'}>
+    <div class="alert-copy">
+      <strong>RNGdle session expired</strong>
+      <span>Daily rolls and return-likes are paused until you submit a new sign-in magic link.</span>
+    </div>
+    <a class="button danger" href="/auth">Re-authenticate →</a>
+  </div>
+
+  <div class="telemetry-strip">
+    <div class="telemetry-cell">
+      <span class="status-chip">
+        <span id="state-tag" class={`tag ${status?.state ?? 'connecting'}`} aria-hidden="true"></span>
+        <strong id="status" class="status-copy" aria-live="polite">{status?.label ?? 'Loading'}</strong>
+      </span>
+    </div>
+
+    <div class="telemetry-cell schedule-cell">
+      <span class="cell-label">Daily schedule</span>
+      <span id="schedule-meta" class="schedule-primary">{schedule ? `${schedule.time} ${schedule.timezone}` : 'Loading schedule'}</span>
+      <span id="schedule-next" class="schedule-sub">{scheduleHint}</span>
+    </div>
+
+    <div class="feature-pills">
+      <span id="poem-feature-pill" class={`mini-pill ${schedule?.poemEnabled ? 'on' : ''}`}>
+        {schedule ? (schedule.poemEnabled ? 'Poem: On' : 'Poem: Off') : 'Poem: -'}
+      </span>
+      <span id="likes-feature-pill" class={`mini-pill ${likes?.enabled ? 'on' : ''}`}>
+        {likes ? (likes.enabled ? `Return likes: ${likes.todayCount}/${likes.maxPerDay}` : 'Return likes: Off') : 'Return likes: -'}
+      </span>
+    </div>
+  </div>
+
+  <div class="overview-grid">
+    <div class="primary-col">
+      <section class="section">
+        <div class="section-heading">
+          <div class="section-heading-left">
+            <h2 id="result-title">Latest roll</h2>
+            <button id="history-reset" class="button quiet compact" type="button" hidden>Back to latest</button>
+          </div>
+          <span id="result-date" class="section-meta">{result?.date ?? 'No result'}</span>
         </div>
-      </div>
-      <div class="overview-grid">
-        <div>
-          <section class="section">
-            <div class="section-heading"><h2>Latest roll</h2><span id="result-date" class="section-meta">{result?.date ?? 'No result'}</span></div>
-            <div class="panel">
-              <div class="result-summary"><span id="roll-number" class={`roll-number rarity-${rarity}`}>{result ? result.number : '------'}</span><div id="roll-rarity" class={`roll-rarity rarity-${rarity}`}><span id="roll-rarity-icon" class="roll-rarity-icon">●</span><span id="roll-rarity-label">{rarityLabels[rarity]}</span></div></div>
-              <div class="stats">
-                <div class="stat stat-ep"><span id="earned-ep" class="stat-value">{result ? count(result.earnedEp) : '-'}</span><span class="stat-label">Earned EP</span></div>
-                <div class="stat stat-ep"><span id="total-ep" class="stat-value">{result ? count(result.totalEp) : '-'}</span><span class="stat-label">Lifetime EP</span></div>
-                <div class="stat"><span id="badge-count" class="stat-value">{result ? (badges ? badges.length : result.badges) : '-'}</span><span class="stat-label">Badges</span></div>
-                <div class="stat stat-mail"><span id="mail-state" class="stat-value">{latest ? (latest.emailSent ? 'Sent' : 'Pending') : '-'}</span><span class="stat-label">Email</span></div>
-              </div>
-              <div id="poem-section" class="poem-block" hidden={!result?.poem}><strong class="section-meta">Poem</strong><p id="poem-text">{result?.poem}</p></div>
-              <div class="badge-breakdown"><div class="badge-breakdown-heading"><span>Badge breakdown</span><span id="badge-count-label" class="section-meta">{badges ? `${badges.length} badge${badges.length === 1 ? '' : 's'}` : '-'}</span></div><div id="badge-list" class="badge-list">
-                {badges?.length ? badges.map((badge) => (
-                  <div class={`badge-item rarity-${badgeRarity(badge)}`}>
+
+        <div id="roll-card" class={`panel roll-card rarity-${rarity}`}>
+          <div class="result-summary">
+            <span id="roll-number" class={`roll-number rarity-${rarity}`}>{result ? result.number : '------'}</span>
+            <div id="roll-rarity" class={`roll-rarity rarity-${rarity}`}>
+              <span id="roll-rarity-icon" class="roll-rarity-icon">●</span>
+              <span id="roll-rarity-label">{rarityLabel(rarity)}</span>
+            </div>
+          </div>
+
+          <div class="stats">
+            <div class="stat stat-ep">
+              <span id="earned-ep" class="stat-value">{result ? formatCount(result.earnedEp) : '-'}</span>
+              <span class="stat-label">Earned EP</span>
+            </div>
+            <div class="stat stat-ep">
+              <span id="total-ep" class="stat-value">{result ? formatCount(result.totalEp) : '-'}</span>
+              <span class="stat-label">Lifetime EP</span>
+            </div>
+            <div class="stat">
+              <span id="badge-count" class="stat-value">{result ? (badges ? badges.length : result.badges) : '-'}</span>
+              <span class="stat-label">Badges</span>
+            </div>
+            <div id="mail-stat-box" class={`stat stat-mail ${latest ? (latest.emailSent ? 'is-sent' : 'is-pending') : ''}`}>
+              <span id="mail-state" class="stat-value">{latest ? (latest.emailSent ? 'Sent' : 'Pending') : '-'}</span>
+              <span class="stat-label">Email</span>
+            </div>
+          </div>
+
+          <div id="poem-section" class="poem-block" hidden={!result?.poem}>
+            <div class="poem-header">
+              <strong class="section-meta">Micro-poem</strong>
+              <span id="poem-model-badge" class="poem-model-badge" hidden={!result?.poemModel}>{result?.poemModel ?? ''}</span>
+            </div>
+            <p id="poem-text">{result?.poem}</p>
+          </div>
+
+          <div class="badge-breakdown">
+            <div class="badge-breakdown-heading">
+              <span>Badge breakdown</span>
+              <span id="badge-count-label" class="section-meta">{badges ? `${badges.length} badge${badges.length === 1 ? '' : 's'}` : '-'}</span>
+            </div>
+            <div id="badge-list" class="badge-list">
+              {badges?.length ? badges.map((badge) => {
+                const badgeTier = resolveBadgeRarity(badge);
+                return (
+                  <div class={`badge-item rarity-${badgeTier}`}>
                     <span class="badge-emoji">{badge.emoji || '✨'}</span>
                     <div class="badge-copy">
-                      <div class="badge-name">{badge.label || badge.id || 'Unknown badge'}{badge.isNew && <span class="badge-new">NEW</span>}</div>
+                      <div class="badge-name">
+                        {badge.label || badge.id || 'Unknown badge'}
+                        {badge.isNew && <span class="badge-new">NEW</span>}
+                      </div>
                       {badge.description && <div class="badge-description">{badge.description}</div>}
                     </div>
-                    <div class="badge-meta"><span class="badge-rarity">{rarityLabels[badgeRarity(badge)]}</span><span class="badge-score">+{count(badge.score)} EP</span></div>
+                    <div class="badge-meta">
+                      <span class="badge-rarity">{rarityLabel(badgeTier)}</span>
+                      <span class="badge-score">+{formatCount(badge.score)} EP</span>
+                    </div>
                   </div>
-                )) : <div class="badge-empty">{result ? 'No badges earned' : 'No badge data'}</div>}
-              </div></div>
+                );
+              }) : <div class="badge-empty">{result ? 'No badges earned' : 'No badge data'}</div>}
             </div>
-          </section>
+          </div>
         </div>
-        <aside>
-          <section class="section">
-            <div class="section-heading"><h2>Run state</h2><span id="run-date" class="section-meta">{latest?.date ?? 'Today'}</span></div>
-            <div class="panel">
-              <div class="detail-row"><span class="detail-label">Status</span><strong id="run-status" class="detail-value">{latest?.status ?? '-'}</strong></div>
-              <div class="detail-row"><span class="detail-label">RNGdle attempts</span><strong id="run-attempts" class="detail-value">{latest?.attempts ?? '-'}</strong></div>
-              <div class="detail-row"><span class="detail-label">RNGdle next retry</span><strong id="next-rngdle-retry" class="detail-value">{latest ? dateTime(latest.nextRngdleRetryAt) : '-'}</strong></div>
-              <div class="detail-row"><span class="detail-label">Poem automation</span><strong id="poem-enabled" class="detail-value">{schedule ? (schedule.poemEnabled ? 'Enabled' : 'Disabled') : '-'}</strong></div>
-              <div class="detail-row"><span class="detail-label">Poem attempts</span><strong id="poem-attempts" class="detail-value">{latest?.poemAttempts ?? '-'}</strong></div>
-              <div class="detail-row"><span class="detail-label">Poem next retry</span><strong id="next-poem-retry" class="detail-value">{latest ? dateTime(latest.nextPoemRetryAt) : '-'}</strong></div>
-              <div class="detail-row"><span class="detail-label">Email attempts</span><strong id="email-attempts" class="detail-value">{latest?.emailAttempts ?? '-'}</strong></div>
-              <div class="detail-row"><span class="detail-label">Email next retry</span><strong id="next-email-retry" class="detail-value">{latest ? dateTime(latest.nextEmailRetryAt) : '-'}</strong></div>
-              <div class="detail-row"><span class="detail-label">Recipients</span><strong id="mail-recipients" class="detail-value">{mail ? mail.to.join(', ') : '-'}</strong></div>
-            </div>
-          </section>
-          <section class="section">
-            <div class="section-heading"><h2>Email</h2><span class="section-meta">Result delivery</span></div>
-            <div class="panel">
-              <div class="sidebar-actions">
-                <button id="email-send" class="button" type="button">Send email</button>
-                <a id="preview-open" class="button quiet" href="/preview/email?type=result" target="_blank">Open preview</a>
-                <div id="email-message" class="feedback email-feedback" role="status"></div>
+      </section>
+
+      <section class="section">
+        <div class="section-heading">
+          <h2>Recent runs</h2>
+          <span id="history-count" class="section-meta">{history.length ? `${history.length} day${history.length === 1 ? '' : 's'}` : 'No history'}</span>
+        </div>
+        <div id="history-list" class="panel history-list">
+          {history.length ? history.map((day) => {
+            const dayStatus = runStatusInfo(day.status);
+            const dayTier = day.result ? resolveRarity(day.result.rarity) : 'unknown';
+            const isSelected = Boolean(day.result && result?.date === day.date);
+            return (
+              <button
+                type="button"
+                class="history-row"
+                data-date={day.date}
+                disabled={!day.result}
+                aria-pressed={isSelected ? 'true' : 'false'}
+              >
+                <span class="history-date">{day.date}</span>
+                <span class="history-main">
+                  <span class="history-num rarity-${dayTier}">{day.result ? day.result.number : '------'}</span>
+                  {day.result && <span class="section-meta">+{formatCount(day.result.earnedEp)} EP</span>}
+                  {day.result?.poem && <span class="history-poem">{day.result.poem}</span>}
+                </span>
+                <span class="history-meta">
+                  <span class={`tag ${dayStatus.tone}`}>{dayStatus.label}</span>
+                </span>
+              </button>
+            );
+          }) : <div class="history-empty">No daily runs recorded yet</div>}
+        </div>
+      </section>
+    </div>
+
+    <aside class="side-col">
+      <section class="section">
+        <div class="section-heading">
+          <div class="section-heading-left">
+            <h2>Run state</h2>
+            <span id="run-status" class={`tag ${statusMeta.tone}`}>{latest ? statusMeta.label : 'No runs'}</span>
+          </div>
+          <span id="run-date" class="section-meta">{latest?.date ?? 'Today'}</span>
+        </div>
+
+        <div class="panel">
+          <div class="pipeline">
+            <div id="pipe-roll" class="pipe-step" data-state={stages.roll.state}>
+              <span id="pipe-roll-icon" class="pipe-icon" aria-hidden="true">{stepSymbol(stages.roll.state)}</span>
+              <div class="pipe-body">
+                <div class="pipe-head">
+                  <span class="pipe-title">Daily roll</span>
+                  <span class="pipe-badge"><span id="run-attempts">{latest?.attempts ?? '-'}</span> <span id="run-attempts-unit">{tryUnit(latest?.attempts)}</span></span>
+                </div>
+                <div class="pipe-sub">
+                  <span id="pipe-roll-note" class="pipe-note">{stages.roll.note}</span>
+                  <span class="pipe-retry" data-empty={latest?.nextRngdleRetryAt ? 'false' : 'true'}>
+                    Next: <span id="next-rngdle-retry" title={formatLocalTooltip(latest?.nextRngdleRetryAt)}>{latest ? formatUtcTimestamp(latest.nextRngdleRetryAt) : '-'}</span>
+                  </span>
+                </div>
               </div>
             </div>
-          </section>
-          <section id="error-section" class="section" hidden={!latest?.lastError}>
-            <div class="section-heading"><h2>Last error</h2></div>
-            <div class="panel"><div class="detail-row"><span id="last-error" class="detail-value" style="text-align:left">{latest?.lastError ?? ''}</span></div></div>
-          </section>
-        </aside>
-      </div>
-    </section>
+
+            <div id="pipe-poem" class="pipe-step" data-state={stages.poem.state}>
+              <span id="pipe-poem-icon" class="pipe-icon" aria-hidden="true">{stepSymbol(stages.poem.state)}</span>
+              <div class="pipe-body">
+                <div class="pipe-head">
+                  <span class="pipe-title">AI poem</span>
+                  <span class="pipe-badge">
+                    <span id="poem-enabled">{schedule ? (schedule.poemEnabled ? 'Enabled' : 'Disabled') : '-'}</span>
+                    {' · '}
+                    <span id="poem-attempts">{latest?.poemAttempts ?? '-'}</span> <span id="poem-attempts-unit">{tryUnit(latest?.poemAttempts)}</span>
+                  </span>
+                </div>
+                <div class="pipe-sub">
+                  <span id="pipe-poem-note" class="pipe-note">{stages.poem.note}</span>
+                  <span class="pipe-retry" data-empty={latest?.nextPoemRetryAt ? 'false' : 'true'}>
+                    Next: <span id="next-poem-retry" title={formatLocalTooltip(latest?.nextPoemRetryAt)}>{latest ? formatUtcTimestamp(latest.nextPoemRetryAt) : '-'}</span>
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div id="pipe-email" class="pipe-step" data-state={stages.email.state}>
+              <span id="pipe-email-icon" class="pipe-icon" aria-hidden="true">{stepSymbol(stages.email.state)}</span>
+              <div class="pipe-body">
+                <div class="pipe-head">
+                  <span class="pipe-title">Result email</span>
+                  <span class="pipe-badge"><span id="email-attempts">{latest?.emailAttempts ?? '-'}</span> <span id="email-attempts-unit">{tryUnit(latest?.emailAttempts)}</span></span>
+                </div>
+                <div class="pipe-sub">
+                  <span id="pipe-email-note" class="pipe-note">{stages.email.note}</span>
+                  <span class="pipe-retry" data-empty={latest?.nextEmailRetryAt ? 'false' : 'true'}>
+                    Next: <span id="next-email-retry" title={formatLocalTooltip(latest?.nextEmailRetryAt)}>{latest ? formatUtcTimestamp(latest.nextEmailRetryAt) : '-'}</span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="detail-row">
+            <span class="detail-label">Recipients</span>
+            <strong id="mail-recipients" class="detail-value">{mail ? mail.to.join(', ') : '-'}</strong>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-heading">
+          <h2>Email</h2>
+          <span id="email-target-label" class="section-meta">{result ? result.date : 'Result delivery'}</span>
+        </div>
+        <div class="panel">
+          <div class="sidebar-actions">
+            <div class="action-row">
+              <button id="email-send" class="button" type="button" disabled={!result}>Send email</button>
+              <a id="preview-open" class="button secondary" href="/preview/email?type=result" target="_blank">Open preview</a>
+            </div>
+            <button id="preview-toggle" class="button quiet block" type="button" aria-expanded="false" disabled={!result}>
+              Show inline preview
+            </button>
+            <div id="email-confirm" class="email-confirm" hidden>
+              <p id="email-confirm-copy" class="email-confirm-copy">Send result email now?</p>
+              <div class="email-confirm-actions">
+                <button id="email-confirm-send" class="button" type="button">Confirm send</button>
+                <button id="email-confirm-cancel" class="button quiet" type="button">Cancel</button>
+              </div>
+            </div>
+            <div id="email-message" class="feedback email-feedback" role="status"></div>
+            <div id="preview-drawer" class="preview-drawer" hidden>
+              <iframe id="preview-frame" class="preview-frame" title="Result email preview" sandbox="allow-same-origin"></iframe>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-heading">
+          <h2>Return likes</h2>
+          <span id="likes-status-tag" class={`tag ${likes?.enabled ? (likes.lastError ? 'warning' : 'success') : 'neutral'}`}>
+            {likes ? (likes.enabled ? (likes.baselineCompleted ? 'Active' : 'Baseline') : 'Disabled') : '-'}
+          </span>
+        </div>
+        <div class="panel">
+          <div id="likes-meter" class="likes-card" hidden={!likes?.enabled}>
+            <div class="likes-meter-head">
+              <span>Daily quota</span>
+              <span id="likes-quota">{likes ? `${likes.todayCount} / ${likes.maxPerDay} today` : '-'}</span>
+            </div>
+            <div class="likes-track"><div id="likes-fill" class="likes-fill" style={`width:${likesPct}%`}></div></div>
+          </div>
+          <div class="detail-row">
+            <span class="detail-label">Last checked</span>
+            <strong id="likes-last-checked" class="detail-value" title={formatLocalTooltip(likes?.lastCheckedAt)}>
+              {likes?.lastCheckedAt ? formatUtcTimestamp(likes.lastCheckedAt) : (likes?.enabled ? 'Not yet' : 'Disabled')}
+            </strong>
+          </div>
+          <div class="detail-row" hidden={!likes?.lastActor}>
+            <span class="detail-label">Last liked</span>
+            <strong id="likes-last-actor" class="detail-value">{likes?.lastActor ?? '-'}</strong>
+          </div>
+        </div>
+      </section>
+
+      <section id="error-section" class="section" hidden={!latest?.lastError}>
+        <div class="section-heading">
+          <h2>Last error</h2>
+        </div>
+        <div class="panel error-panel">
+          <div class="detail-row">
+            <span id="last-error" class="detail-value">{latest?.lastError ?? ''}</span>
+          </div>
+        </div>
+      </section>
+    </aside>
+  </div>
+</section>

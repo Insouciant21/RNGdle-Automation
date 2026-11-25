@@ -38,6 +38,9 @@ test("Worker control APIs expose results and previews without exposing credentia
   assert.equal(overview.result.number, 123456);
   assert.equal(overview.result.rarity, "trash");
   assert.equal(overview.latest.emailSent, true);
+  assert.equal(overview.history.length, 1);
+  assert.equal(overview.history[0].date, "2026-10-18");
+  assert.equal(overview.likes.enabled, false);
   assert.doesNotMatch(JSON.stringify(overview), /llm-private|private-admin-token|control-test-password/);
   const preview = await authorized("/preview/email?type=result");
   assert.equal(preview.status, 200);

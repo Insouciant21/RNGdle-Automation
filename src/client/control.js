@@ -1,138 +1,671 @@
-import PerfectScrollbar from 'perfect-scrollbar';
+import {
+  formatCount,
+  formatLocalTooltip,
+  formatRelativeHint,
+  formatUtcTimestamp,
+  nextUtcMidnightIso,
+  pipelineStages,
+  rarityLabel,
+  resolveBadgeRarity,
+  resolveRarity,
+  runStatusInfo,
+} from "../ui-format.js";
 
-    const byId = (id) => document.getElementById(id);
-    const createScrollbar = (element, options) => new PerfectScrollbar(element, options);
-    let mainScrollbar = null;
-    let logScrollbar = null;
-    let mailRecipients = [];
-    let csrfToken = null;
-    let pollTimer = null;
+const byId = (id) => document.getElementById(id);
 
-    async function request(url, options) {
-      const method=(options?.method||'GET').toUpperCase();
-      const headers={...(options?.headers||{})};
-      if (!['GET','HEAD','OPTIONS'].includes(method) && csrfToken) headers['X-CSRF-Token']=csrfToken;
-      const response = await fetch(url, { cache:'no-store', credentials:'same-origin', ...options, headers });
-      const data = await response.json();
-      if (response.status === 401) { window.location.href='/login'; throw new Error(data.message || 'Authentication required'); }
-      if (!response.ok) throw new Error(data.message || ('HTTP ' + response.status));
-      return data;
+let mailRecipients = [];
+let csrfToken = null;
+let pollTimer = null;
+let latestOverview = null;
+let selectedDate = null;
+let cachedLogs = [];
+let hasLoadedLogs = false;
+const expandedLogIds = new Set();
+
+function stepSymbol(state) {
+  if (state === "done") return "✓";
+  if (state === "active") return "●";
+  if (state === "failed" || state === "waiting") return "!";
+  if (state === "disabled") return "–";
+  return "○";
+}
+
+function setText(id, value, fallback = "-") {
+  const element = byId(id);
+  if (element) element.textContent = value === null || value === undefined || value === "" ? fallback : String(value);
+}
+
+function setTitle(id, value) {
+  const element = byId(id);
+  if (element) element.title = value || "";
+}
+
+function setClass(id, className) {
+  const element = byId(id);
+  if (element) element.className = className;
+}
+
+function setHidden(id, hidden) {
+  const element = byId(id);
+  if (element) element.hidden = Boolean(hidden);
+}
+
+function setHref(id, value) {
+  const element = byId(id);
+  if (element && value) element.href = value;
+}
+
+async function request(url, options) {
+  const method = (options?.method || "GET").toUpperCase();
+  const headers = { ...(options?.headers || {}) };
+  if (!["GET", "HEAD", "OPTIONS"].includes(method) && csrfToken) {
+    headers["X-CSRF-Token"] = csrfToken;
+  }
+  const response = await fetch(url, { cache: "no-store", credentials: "same-origin", ...options, headers });
+  const data = await response.json();
+  if (response.status === 401) {
+    window.location.href = "/login";
+    throw new Error(data.message || "Authentication required");
+  }
+  if (!response.ok) throw new Error(data.message || `HTTP ${response.status}`);
+  return data;
+}
+
+function renderBadges(result) {
+  const list = byId("badge-list");
+  if (!list) return;
+  const badges = Array.isArray(result?.badges) ? result.badges : [];
+  setText("badge-count-label", `${badges.length} badge${badges.length === 1 ? "" : "s"}`);
+  list.replaceChildren();
+  if (!badges.length) {
+    const empty = document.createElement("div");
+    empty.className = "badge-empty";
+    empty.textContent = result ? "No badges earned" : "No badge data";
+    list.append(empty);
+    return;
+  }
+  for (const badge of badges) {
+    const tier = resolveBadgeRarity(badge);
+    const item = document.createElement("div");
+    item.className = `badge-item rarity-${tier}`;
+
+    const emoji = document.createElement("span");
+    emoji.className = "badge-emoji";
+    emoji.textContent = badge.emoji || "✨";
+
+    const copy = document.createElement("div");
+    copy.className = "badge-copy";
+    const name = document.createElement("div");
+    name.className = "badge-name";
+    name.textContent = badge.label || badge.id || "Unknown badge";
+    if (badge.isNew) {
+      const fresh = document.createElement("span");
+      fresh.className = "badge-new";
+      fresh.textContent = "NEW";
+      name.append(fresh);
+    }
+    copy.append(name);
+    if (badge.description) {
+      const desc = document.createElement("div");
+      desc.className = "badge-description";
+      desc.textContent = badge.description;
+      copy.append(desc);
     }
 
-    // Views are separate routes now: every helper tolerates the elements of
-    // the other pages being absent from the current document.
-    function text(id, value, fallback = '-') { const element = byId(id); if (element) element.textContent = value === null || value === undefined || value === '' ? fallback : String(value); }
-    function setClass(id, className) { const element = byId(id); if (element) element.className = className; }
-    function setHidden(id, hidden) { const element = byId(id); if (element) element.hidden = hidden; }
-    function setHref(id, value) { const element = byId(id); if (element && value) element.href = value; }
-    function number(value) { return value === null || value === undefined ? '-' : Number(value).toLocaleString('en-US'); }
-    function dateTime(value) { return value ? new Date(value).toLocaleString() : '-'; }
-    const rarityLabels = { trash:'Trash', common:'Common', uncommon:'Uncommon', rare:'Rare', epic:'Epic', anomaly:'Anomaly', mythic:'Mythic', unknown:'Rarity unavailable' };
-    const rarityIcons = { trash:'●', common:'●', uncommon:'●', rare:'●', epic:'●', anomaly:'●', mythic:'●', unknown:'●' };
-    const badgeRarityFromScore = (score) => { const value=Number(score); if (!Number.isFinite(value)||value<0) return 'unknown'; if(value<1000)return 'common'; if(value<10000)return 'uncommon'; if(value<100000)return 'rare'; if(value<1000000)return 'epic'; if(value<10000000)return 'anomaly'; return 'mythic'; };
-    function renderBadges(result) {
-      const list=byId('badge-list'); if (!list) return;
-      const badges=Array.isArray(result.badges)?result.badges:[];
-      text('badge-count-label', badges.length+' badge'+(badges.length===1?'':'s'));
-      list.replaceChildren();
-      if (!badges.length) { const empty=document.createElement('div'); empty.className='badge-empty'; empty.textContent='No badges earned'; list.append(empty); return; }
-      badges.forEach((badge)=>{
-        const rarity=rarityLabels[badge.rarity] ? badge.rarity : badgeRarityFromScore(badge.score);
-        const item=document.createElement('div'); item.className='badge-item rarity-'+rarity;
-        const emoji=document.createElement('span'); emoji.className='badge-emoji'; emoji.textContent=badge.emoji||'✨';
-        const copy=document.createElement('div'); copy.className='badge-copy';
-        const name=document.createElement('div'); name.className='badge-name'; name.textContent=badge.label||badge.id||'Unknown badge';
-        if (badge.isNew) { const fresh=document.createElement('span'); fresh.className='badge-new'; fresh.textContent='NEW'; name.append(fresh); }
-        copy.append(name);
-        if (badge.description) { const description=document.createElement('div'); description.className='badge-description'; description.textContent=badge.description; copy.append(description); }
-        const meta=document.createElement('div'); meta.className='badge-meta'; const label=document.createElement('span'); label.className='badge-rarity'; label.textContent=rarityLabels[rarity]; const score=document.createElement('span'); score.className='badge-score'; score.textContent='+'+number(badge.score)+' EP'; meta.append(label,score); item.append(emoji,copy,meta); list.append(item);
-      });
-    }
+    const meta = document.createElement("div");
+    meta.className = "badge-meta";
+    const label = document.createElement("span");
+    label.className = "badge-rarity";
+    label.textContent = rarityLabel(tier);
+    const score = document.createElement("span");
+    score.className = "badge-score";
+    score.textContent = `+${formatCount(badge.score)} EP`;
+    meta.append(label, score);
 
-    async function refreshOverview() {
-      try {
-        const data = await request('/api/overview');
-        const state = data.status.state;
-        text('status', data.status.label);
-        text('header-status', data.status.label);
-        setClass('header-dot', 'dot ' + state);
-        setClass('state-tag', 'tag ' + state);
-        text('schedule-meta', data.schedule.time + ' ' + data.schedule.timezone);
-        text('poem-enabled', data.schedule.poemEnabled ? 'Enabled' : 'Disabled');
-        setHidden('poem-section', !data.result?.poem);
-        text('poem-text', data.result?.poem);
-        text('rngdle-account', data.rngdle.email);
-        setHref('rngdle-link', data.rngdle.baseUrl);
-        setHref('brand-link', data.rngdle.baseUrl);
-        const submit = byId('auth-submit'); if (submit) submit.disabled = state !== 'waiting';
-        mailRecipients = data.mail.to;
-        text('mail-recipients', mailRecipients.join(', '));
-        if (data.result) {
-          text('result-date', data.result.date);
-          text('roll-number', data.result.number);
-          text('earned-ep', number(data.result.earnedEp));
-          text('total-ep', number(data.result.totalEp));
-          text('badge-count', Array.isArray(data.result.badges) ? data.result.badges.length : data.result.badges);
-          const rarity=data.result.rarity && rarityLabels[data.result.rarity] ? data.result.rarity : 'unknown';
-          setClass('roll-number','roll-number rarity-'+rarity);
-          setClass('roll-rarity','roll-rarity rarity-'+rarity);
-          text('roll-rarity-icon',rarityIcons[rarity]); text('roll-rarity-label',rarityLabels[rarity]);
-          renderBadges(data.result);
-        }
-        if (data.latest) {
-          text('run-date', data.latest.date);
-          text('run-status', data.latest.status);
-          text('run-attempts', data.latest.attempts);
-          text('next-rngdle-retry', dateTime(data.latest.nextRngdleRetryAt));
-          text('email-attempts', data.latest.emailAttempts);
-          text('poem-attempts', data.latest.poemAttempts);
-          text('next-poem-retry', dateTime(data.latest.nextPoemRetryAt));
-          text('next-email-retry', dateTime(data.latest.nextEmailRetryAt));
-          text('mail-state', data.latest.emailSent ? 'Sent' : 'Pending');
-          setHidden('error-section', !data.latest.lastError);
-          text('last-error', data.latest.lastError);
-        }
-        mainScrollbar?.update();
-      } catch (error) {
-        text('status', 'Unavailable'); text('header-status', 'Offline');
-        setClass('header-dot', 'dot error');
+    item.append(emoji, copy, meta);
+    list.append(item);
+  }
+}
+
+function emailPreviewUrl(date) {
+  return date ? `/preview/email?type=result&date=${encodeURIComponent(date)}` : "/preview/email?type=result";
+}
+
+function activeResultEntry(data) {
+  const history = Array.isArray(data?.history) ? data.history : [];
+  if (selectedDate) {
+    const matched = history.find((item) => item.date === selectedDate && item.result);
+    if (matched) {
+      return {
+        date: matched.date,
+        result: { ...matched.result, poemModel: matched.poemModel ?? null },
+        emailSent: matched.emailSent,
+        isLatest: matched.date === data.result?.date,
+      };
+    }
+    selectedDate = null;
+  }
+  return {
+    date: data?.result?.date ?? null,
+    result: data?.result ?? null,
+    emailSent: data?.latest?.date === data?.result?.date ? Boolean(data?.latest?.emailSent) : null,
+    isLatest: true,
+  };
+}
+
+function renderHistory(data, activeDate) {
+  const list = byId("history-list");
+  if (!list) return;
+  const history = Array.isArray(data?.history) ? data.history : [];
+  setText("history-count", history.length ? `${history.length} day${history.length === 1 ? "" : "s"}` : "No history");
+  list.replaceChildren();
+  if (!history.length) {
+    const empty = document.createElement("div");
+    empty.className = "history-empty";
+    empty.textContent = "No daily runs recorded yet";
+    list.append(empty);
+    return;
+  }
+  for (const day of history) {
+    const dayStatus = runStatusInfo(day.status);
+    const dayTier = day.result ? resolveRarity(day.result.rarity) : "unknown";
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "history-row";
+    row.dataset.date = day.date;
+    row.disabled = !day.result;
+    row.setAttribute("aria-pressed", Boolean(day.result && activeDate === day.date) ? "true" : "false");
+
+    const dateSpan = document.createElement("span");
+    dateSpan.className = "history-date";
+    dateSpan.textContent = day.date;
+
+    const mainSpan = document.createElement("span");
+    mainSpan.className = "history-main";
+    const numSpan = document.createElement("span");
+    numSpan.className = `history-num rarity-${dayTier}`;
+    numSpan.textContent = day.result ? String(day.result.number) : "------";
+    mainSpan.append(numSpan);
+    if (day.result) {
+      const epSpan = document.createElement("span");
+      epSpan.className = "section-meta";
+      epSpan.textContent = `+${formatCount(day.result.earnedEp)} EP`;
+      mainSpan.append(epSpan);
+      if (day.result.poem) {
+        const poemSpan = document.createElement("span");
+        poemSpan.className = "history-poem";
+        poemSpan.textContent = day.result.poem;
+        mainSpan.append(poemSpan);
       }
     }
 
-    async function loadLogs() {
-      const panel = byId('log-panel');
-      if (!panel) return;
-      try {
-        const data = await request('/api/logs?limit=200&level=' + encodeURIComponent(byId('log-level').value));
-        panel.replaceChildren();
-        if (!data.logs.length) { const empty=document.createElement('div'); empty.className='log-empty'; empty.textContent='No matching logs'; panel.append(empty); logScrollbar?.update(); return; }
-        data.logs.forEach((entry) => {
-          const row=document.createElement('div'); row.className='log-row';
-          const time=document.createElement('time'); time.className='log-time'; time.textContent=new Date(entry.timestamp).toLocaleString();
-          const level=document.createElement('span'); level.className='log-level ' + entry.level; level.textContent=entry.level;
-          const message=document.createElement('span'); message.className='log-message'; message.textContent=entry.message;
-          row.append(time,level,message);
-          if (entry.fields && Object.keys(entry.fields).length) { const fields=document.createElement('pre'); fields.className='log-fields'; fields.textContent=JSON.stringify(entry.fields,null,2); row.append(fields); }
-          panel.append(row);
-        });
-        logScrollbar?.update(); panel.scrollTop=panel.scrollHeight; logScrollbar?.update();
-      } catch (error) { panel.textContent=error.message; }
+    const metaSpan = document.createElement("span");
+    metaSpan.className = "history-meta";
+    const tag = document.createElement("span");
+    tag.className = `tag ${dayStatus.tone}`;
+    tag.textContent = dayStatus.label;
+    metaSpan.append(tag);
+
+    row.append(dateSpan, mainSpan, metaSpan);
+    if (day.result) {
+      row.addEventListener("click", () => {
+        selectedDate = day.date === data.result?.date ? null : day.date;
+        renderOverview(latestOverview);
+      });
+    }
+    list.append(row);
+  }
+}
+
+function renderStage(prefix, stageInfo, retryAt, retryId) {
+  const step = byId(`pipe-${prefix}`);
+  if (step) step.dataset.state = stageInfo.state;
+  setText(`pipe-${prefix}-icon`, stepSymbol(stageInfo.state), "○");
+  setText(`pipe-${prefix}-note`, stageInfo.note);
+  const retryEl = byId(retryId);
+  if (retryEl) {
+    retryEl.textContent = retryAt ? formatUtcTimestamp(retryAt) : "-";
+    retryEl.title = formatLocalTooltip(retryAt);
+    const parent = retryEl.closest(".pipe-retry");
+    if (parent) parent.dataset.empty = retryAt ? "false" : "true";
+  }
+}
+
+function renderOverview(data) {
+  if (!data) return;
+  const state = data.status.state;
+
+  setText("status", data.status.label);
+  setText("header-status", data.status.label);
+  setTitle("header-status", data.status.label);
+  setClass("header-dot", `dot ${state}`);
+  setClass("state-tag", `tag ${state}`);
+  setHidden("alert-banner", state !== "waiting");
+
+  setText("schedule-meta", `${data.schedule.time} ${data.schedule.timezone}`);
+  const nextRunTarget = state === "authenticated"
+    ? (data.latest?.nextRetryAt ?? nextUtcMidnightIso())
+    : null;
+  const scheduleHint = state === "idle"
+    ? "Paused"
+    : state === "waiting"
+      ? "Paused for login"
+      : nextRunTarget
+        ? `Next ${formatRelativeHint(nextRunTarget)}`
+        : "";
+  setText("schedule-next", scheduleHint, "");
+
+  setClass("poem-feature-pill", `mini-pill ${data.schedule.poemEnabled ? "on" : ""}`);
+  setText("poem-feature-pill", data.schedule.poemEnabled ? "Poem: On" : "Poem: Off");
+  setClass("likes-feature-pill", `mini-pill ${data.likes?.enabled ? "on" : ""}`);
+  setText(
+    "likes-feature-pill",
+    data.likes?.enabled ? `Return likes: ${data.likes.todayCount}/${data.likes.maxPerDay}` : "Return likes: Off",
+  );
+
+  // Auth page sync
+  setText("rngdle-account", data.rngdle.email);
+  setHref("rngdle-link", data.rngdle.baseUrl);
+  setHref("brand-link", data.rngdle.baseUrl);
+  const authTag = byId("auth-status-tag");
+  if (authTag) {
+    const tone = state === "waiting" ? "danger" : state === "authenticated" ? "success" : "idle";
+    authTag.className = `tag ${tone}`;
+    authTag.textContent = data.status.label;
+  }
+  setText(
+    "auth-status-hint",
+    state === "waiting"
+      ? "Session expired — submit a new link to resume automation"
+      : "You can verify a fresh magic link anytime to update stored cookies",
+  );
+
+  mailRecipients = data.mail.to;
+  setText("mail-recipients", mailRecipients.join(", "));
+
+  // Roll Showcase (supports selecting past day from history)
+  const selected = activeResultEntry(data);
+  const result = selected.result;
+  setText("result-title", selected.isLatest ? "Latest roll" : `Roll · ${selected.date}`);
+  setHidden("history-reset", selected.isLatest);
+  setText("result-date", result?.date ?? "No result");
+
+  const rarity = result ? resolveRarity(result.rarity) : "unknown";
+  setClass("roll-card", `panel roll-card rarity-${rarity}`);
+  setClass("roll-number", `roll-number rarity-${rarity}`);
+  setClass("roll-rarity", `roll-rarity rarity-${rarity}`);
+  setText("roll-number", result ? result.number : "------");
+  setText("roll-rarity-label", rarityLabel(rarity));
+  setText("earned-ep", result ? formatCount(result.earnedEp) : "-");
+  setText("total-ep", result ? formatCount(result.totalEp) : "-");
+  setText("badge-count", result ? (Array.isArray(result.badges) ? result.badges.length : result.badges) : "-");
+
+  const mailStatBox = byId("mail-stat-box");
+  if (selected.emailSent === true) {
+    setText("mail-state", "Sent");
+    if (mailStatBox) mailStatBox.className = "stat stat-mail is-sent";
+  } else if (selected.emailSent === false) {
+    setText("mail-state", "Pending");
+    if (mailStatBox) mailStatBox.className = "stat stat-mail is-pending";
+  } else {
+    setText("mail-state", "-");
+    if (mailStatBox) mailStatBox.className = "stat stat-mail";
+  }
+
+  setHidden("poem-section", !result?.poem);
+  setText("poem-text", result?.poem, "");
+  setHidden("poem-model-badge", !result?.poemModel);
+  setText("poem-model-badge", result?.poemModel, "");
+  renderBadges(result);
+  renderHistory(data, selected.date);
+
+  // Email delivery controls
+  const previewHref = emailPreviewUrl(selected.isLatest ? null : selected.date);
+  setText("email-target-label", selected.date ?? "Result delivery");
+  setHref("preview-open", previewHref);
+  const sendBtn = byId("email-send");
+  const toggleBtn = byId("preview-toggle");
+  if (sendBtn) sendBtn.disabled = !result;
+  if (toggleBtn) toggleBtn.disabled = !result;
+  const drawer = byId("preview-drawer");
+  const frame = byId("preview-frame");
+  if (drawer && !drawer.hidden && frame && frame.dataset.loadedHref !== previewHref) {
+    frame.src = previewHref;
+    frame.dataset.loadedHref = previewHref;
+  }
+
+  // Pipeline (Run State)
+  const latest = data.latest;
+  const statusMeta = runStatusInfo(latest?.status);
+  setText("run-date", latest?.date ?? "Today");
+  setClass("run-status", `tag ${statusMeta.tone}`);
+  setText("run-status", latest ? statusMeta.label : "No runs");
+  setText("run-attempts", latest?.attempts ?? "-");
+  setText("run-attempts-unit", latest?.attempts === 1 ? "try" : "tries");
+  setText("poem-enabled", data.schedule.poemEnabled ? "Enabled" : "Disabled");
+  setText("poem-attempts", latest?.poemAttempts ?? "-");
+  setText("poem-attempts-unit", latest?.poemAttempts === 1 ? "try" : "tries");
+  setText("email-attempts", latest?.emailAttempts ?? "-");
+  setText("email-attempts-unit", latest?.emailAttempts === 1 ? "try" : "tries");
+
+  const stages = pipelineStages(latest, data.schedule);
+  renderStage("roll", stages.roll, latest?.nextRngdleRetryAt ?? null, "next-rngdle-retry");
+  renderStage("poem", stages.poem, latest?.nextPoemRetryAt ?? null, "next-poem-retry");
+  renderStage("email", stages.email, latest?.nextEmailRetryAt ?? null, "next-email-retry");
+
+  // Return likes card
+  const likes = data.likes;
+  if (likes) {
+    const likesTag = byId("likes-status-tag");
+    if (likesTag) {
+      likesTag.className = `tag ${likes.enabled ? (likes.lastError ? "warning" : "success") : "neutral"}`;
+      likesTag.textContent = likes.enabled ? (likes.baselineCompleted ? "Active" : "Baseline") : "Disabled";
+    }
+    setHidden("likes-meter", !likes.enabled);
+    setText("likes-quota", `${likes.todayCount} / ${likes.maxPerDay} today`);
+    const fill = byId("likes-fill");
+    if (fill) {
+      const pct = likes.maxPerDay ? Math.min(100, Math.round((likes.todayCount / likes.maxPerDay) * 100)) : 0;
+      fill.style.width = `${pct}%`;
+    }
+    setText(
+      "likes-last-checked",
+      likes.lastCheckedAt ? formatUtcTimestamp(likes.lastCheckedAt) : (likes.enabled ? "Not yet" : "Disabled"),
+    );
+    setTitle("likes-last-checked", formatLocalTooltip(likes.lastCheckedAt));
+    const actorRow = byId("likes-last-actor")?.closest(".detail-row");
+    if (actorRow) actorRow.hidden = !likes.lastActor;
+    setText("likes-last-actor", likes.lastActor);
+  }
+
+  setHidden("error-section", !latest?.lastError);
+  setText("last-error", latest?.lastError, "");
+}
+
+async function refreshOverview() {
+  try {
+    const data = await request("/api/overview");
+    latestOverview = data;
+    renderOverview(data);
+  } catch {
+    setText("status", "Unavailable");
+    setText("header-status", "Offline");
+    setClass("header-dot", "dot error");
+  }
+}
+
+function fieldSummary(fields) {
+  if (!fields || typeof fields !== "object") return "";
+  const entries = Object.entries(fields);
+  if (!entries.length) return "";
+  return (
+    entries
+      .slice(0, 3)
+      .map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`)
+      .join(" · ") + (entries.length > 3 ? ` (+${entries.length - 3})` : "")
+  );
+}
+
+function renderLogs() {
+  const panel = byId("log-panel");
+  if (!panel) return;
+
+  const query = (byId("log-search")?.value || "").trim().toLowerCase();
+  setHidden("log-search-clear", !query);
+
+  const filtered = cachedLogs.filter((entry) => {
+    if (!query) return true;
+    const msg = String(entry.message || "").toLowerCase();
+    const fields = entry.fields ? JSON.stringify(entry.fields).toLowerCase() : "";
+    return msg.includes(query) || fields.includes(query);
+  });
+
+  const errorCount = cachedLogs.filter((entry) => entry.level === "error").length;
+  const countUnit = (n) => (n === 1 ? "entry" : "entries");
+  setText(
+    "log-count",
+    query
+      ? `${filtered.length} / ${cachedLogs.length} ${countUnit(cachedLogs.length)}`
+      : `${cachedLogs.length} ${countUnit(cachedLogs.length)}`,
+  );
+  setHidden("log-error-count", errorCount === 0);
+  setText("log-error-count", `${errorCount} error${errorCount === 1 ? "" : "s"}`);
+
+  const wasNearBottom = !hasLoadedLogs || panel.scrollHeight - panel.scrollTop - panel.clientHeight < 40;
+  panel.replaceChildren();
+  if (!filtered.length) {
+    const empty = document.createElement("div");
+    empty.className = "log-empty";
+    empty.textContent = query ? "No logs match the current filter" : "No matching logs";
+    panel.append(empty);
+    return;
+  }
+
+  for (const entry of filtered) {
+    const row = document.createElement("div");
+    row.className = `log-row ${entry.level === "error" ? "is-error" : ""}`;
+
+    const time = document.createElement("time");
+    time.className = "log-time";
+    time.textContent = formatUtcTimestamp(entry.timestamp, { seconds: true });
+    time.title = formatLocalTooltip(entry.timestamp);
+
+    const level = document.createElement("span");
+    level.className = `log-level ${entry.level}`;
+    level.textContent = entry.level;
+
+    const body = document.createElement("div");
+    body.className = "log-body";
+    const message = document.createElement("span");
+    message.className = "log-message";
+    message.textContent = entry.message;
+    body.append(message);
+
+    if (entry.fields && Object.keys(entry.fields).length) {
+      const details = document.createElement("details");
+      details.className = "log-details";
+      if (expandedLogIds.has(entry.id)) details.open = true;
+      details.addEventListener("toggle", () => {
+        if (details.open) expandedLogIds.add(entry.id);
+        else expandedLogIds.delete(entry.id);
+      });
+      const summary = document.createElement("summary");
+      summary.textContent = fieldSummary(entry.fields);
+      const pre = document.createElement("pre");
+      pre.className = "log-fields";
+      pre.textContent = JSON.stringify(entry.fields, null, 2);
+      details.append(summary, pre);
+      body.append(details);
     }
 
-    function setup() {
-      if (pollTimer) clearInterval(pollTimer);
-      mainScrollbar = byId('main-scroll') ? createScrollbar(byId('main-scroll'), { suppressScrollX:true, wheelPropagation:false }) : null;
-      logScrollbar = byId('log-panel') ? createScrollbar(byId('log-panel'), { suppressScrollX:true, wheelPropagation:false }) : null;
-      byId('auth-form')?.addEventListener('submit',async(event)=>{ event.preventDefault(); const message=byId('auth-message'); message.className='feedback'; message.textContent=''; byId('auth-submit').disabled=true; try { const data=await request('/api/auth-link',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({link:byId('auth-link').value})}); message.textContent=data.message; byId('auth-link').value=''; } catch(error) { message.className='feedback error'; message.textContent=error.message; } await refreshOverview(); });
-      byId('log-refresh')?.addEventListener('click',loadLogs); byId('log-level')?.addEventListener('change',loadLogs);
-      byId('email-send')?.addEventListener('click',async()=>{ const recipients=mailRecipients.length ? mailRecipients.join(', ') : 'the configured recipients'; if(!window.confirm('Send the result email to '+recipients+'?')) return; const button=byId('email-send'); const message=byId('email-message'); button.disabled=true; button.textContent='Sending'; message.className='feedback email-feedback'; message.textContent=''; try { const data=await request('/api/email/send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type:'result'})}); message.textContent=data.message; } catch(error) { message.className='feedback email-feedback error'; message.textContent=error.message; } finally { button.disabled=false; button.textContent='Send email'; } });
-      byId('logout-button')?.addEventListener('click',async()=>{ try { await request('/api/auth/logout',{method:'POST'}); } finally { window.location.href='/login'; } });
-      loadLogs();
-      refreshOverview();
-      (async()=>{ try { const session=await request('/api/auth/session'); if (!session.authenticated) { window.location.href='/login'; return; } csrfToken=session.csrfToken; } catch (_) {} })();
-      pollTimer = setInterval(()=>{ refreshOverview(); if (byId('log-auto')?.checked) loadLogs(); },3000);
+    row.append(time, level, body);
+    panel.append(row);
+  }
+
+  if (wasNearBottom) panel.scrollTop = panel.scrollHeight;
+  hasLoadedLogs = true;
+}
+
+async function loadLogs() {
+  const panel = byId("log-panel");
+  if (!panel) return;
+  try {
+    const level = byId("log-level")?.value ?? "all";
+    const data = await request(`/api/logs?limit=200&level=${encodeURIComponent(level)}`);
+    cachedLogs = Array.isArray(data.logs) ? data.logs : [];
+    renderLogs();
+  } catch (error) {
+    panel.textContent = error.message;
+  }
+}
+
+function setup() {
+  if (pollTimer) clearInterval(pollTimer);
+  selectedDate = null;
+  hasLoadedLogs = false;
+
+  byId("history-reset")?.addEventListener("click", () => {
+    selectedDate = null;
+    renderOverview(latestOverview);
+  });
+
+  byId("auth-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const input = byId("auth-link");
+    const submit = byId("auth-submit");
+    const message = byId("auth-message");
+    const backLink = byId("auth-back-link");
+    const link = input.value.trim();
+
+    message.className = "feedback";
+    message.textContent = "";
+    if (backLink) backLink.hidden = true;
+
+    try {
+      const parsed = new URL(link);
+      if (parsed.protocol !== "https:" || !["rngdle.com", "www.rngdle.com"].includes(parsed.hostname)) {
+        throw new Error("Enter a valid HTTPS RNGdle magic-link URL.");
+      }
+    } catch (validationError) {
+      message.className = "feedback error";
+      message.textContent = validationError.message.includes("RNGdle")
+        ? validationError.message
+        : "Enter a valid HTTPS RNGdle magic-link URL.";
+      return;
     }
 
-    window.addEventListener('resize',()=>{ mainScrollbar?.update(); logScrollbar?.update(); });
-    // Fires on the initial load and after every ClientRouter navigation.
-    document.addEventListener('astro:page-load', setup);
+    submit.disabled = true;
+    submit.textContent = "Verifying…";
+    try {
+      const data = await request("/api/auth-link", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ link }),
+      });
+      message.textContent = data.message;
+      input.value = "";
+      if (backLink) backLink.hidden = false;
+    } catch (error) {
+      message.className = "feedback error";
+      message.textContent = error.message;
+    } finally {
+      submit.disabled = false;
+      submit.textContent = "Verify sign-in link";
+    }
+    await refreshOverview();
+  });
+
+  byId("log-refresh")?.addEventListener("click", loadLogs);
+  byId("log-level")?.addEventListener("change", () => {
+    hasLoadedLogs = false;
+    loadLogs();
+  });
+  byId("log-search")?.addEventListener("input", renderLogs);
+  byId("log-search-clear")?.addEventListener("click", () => {
+    const search = byId("log-search");
+    if (search) {
+      search.value = "";
+      search.focus();
+    }
+    renderLogs();
+  });
+
+  byId("email-send")?.addEventListener("click", () => {
+    const recipients = mailRecipients.length ? mailRecipients.join(", ") : "the configured recipients";
+    const target = selectedDate ? `${selectedDate} result` : "latest result";
+    setText("email-confirm-copy", `Send ${target} email to ${recipients}?`);
+    setHidden("email-confirm", false);
+  });
+
+  byId("email-confirm-cancel")?.addEventListener("click", () => {
+    setHidden("email-confirm", true);
+  });
+
+  byId("email-confirm-send")?.addEventListener("click", async () => {
+    const confirmBox = byId("email-confirm");
+    const confirmBtn = byId("email-confirm-send");
+    const cancelBtn = byId("email-confirm-cancel");
+    const sendBtn = byId("email-send");
+    const message = byId("email-message");
+
+    confirmBtn.disabled = true;
+    cancelBtn.disabled = true;
+    sendBtn.disabled = true;
+    confirmBtn.textContent = "Sending…";
+    message.className = "feedback email-feedback";
+    message.textContent = "";
+
+    try {
+      const payload = selectedDate ? { type: "result", date: selectedDate } : { type: "result" };
+      const data = await request("/api/email/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      message.textContent = data.message;
+      confirmBox.hidden = true;
+    } catch (error) {
+      message.className = "feedback email-feedback error";
+      message.textContent = error.message;
+    } finally {
+      confirmBtn.disabled = false;
+      cancelBtn.disabled = false;
+      sendBtn.disabled = false;
+      confirmBtn.textContent = "Confirm send";
+    }
+  });
+
+  byId("preview-toggle")?.addEventListener("click", () => {
+    const drawer = byId("preview-drawer");
+    const button = byId("preview-toggle");
+    const frame = byId("preview-frame");
+    if (!drawer || !button || !frame) return;
+    const nextHidden = !drawer.hidden;
+    drawer.hidden = nextHidden;
+    button.setAttribute("aria-expanded", String(!nextHidden));
+    button.textContent = nextHidden ? "Show inline preview" : "Hide inline preview";
+    if (!nextHidden) {
+      const href = emailPreviewUrl(selectedDate);
+      if (frame.dataset.loadedHref !== href) {
+        frame.src = href;
+        frame.dataset.loadedHref = href;
+      }
+    }
+  });
+
+  byId("logout-button")?.addEventListener("click", async () => {
+    try {
+      await request("/api/auth/logout", { method: "POST" });
+    } finally {
+      window.location.href = "/login";
+    }
+  });
+
+  loadLogs();
+  refreshOverview();
+  (async () => {
+    try {
+      const session = await request("/api/auth/session");
+      if (!session.authenticated) {
+        window.location.href = "/login";
+        return;
+      }
+      csrfToken = session.csrfToken;
+    } catch {}
+  })();
+
+  pollTimer = setInterval(() => {
+    refreshOverview();
+    if (byId("log-auto")?.checked) loadLogs();
+  }, 3000);
+}
+
+document.addEventListener("astro:before-preparation", () => {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+});
+
+// Fires on the initial load and after every ClientRouter navigation.
+document.addEventListener("astro:page-load", setup);

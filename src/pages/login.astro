@@ -3,16 +3,30 @@ export const prerender = true;
 import AuthLayout from '../layouts/AuthLayout.astro';
 ---
 <AuthLayout title="RNGdle Control sign in">
-<main class="login">
-    <h1>RNGdle Control</h1>
-    <p>Private operations console</p>
-    <form id="login-form">
-      <label for="password">Control password</label>
-      <input id="password" type="password" autocomplete="current-password" required autofocus>
-      <button id="submit" type="submit">Sign in</button>
-      <div id="feedback" class="feedback" role="alert"></div>
-    </form>
-    <p class="note" id="setup-note" hidden>Set the CONTROL_PASSWORD Worker secret to enable sign in.</p>
+  <main class="login-shell">
+    <div class="login-card">
+      <div class="login-brand">
+        <img src="/favicon.png" alt="" width="28" height="28" />
+        <div>
+          <h1>RNGdle Control</h1>
+          <p class="login-subtitle">Private Operations Console</p>
+        </div>
+      </div>
+      <form id="login-form" class="login-form">
+        <label class="field-label" for="password">Control password</label>
+        <div class="password-field">
+          <input id="password" type="password" autocomplete="current-password" placeholder="Enter control password" required autofocus />
+          <button id="password-toggle" class="password-toggle" type="button" aria-label="Show password" aria-pressed="false">Show</button>
+        </div>
+        <button id="submit" class="submit-btn" type="submit">Sign in</button>
+        <div id="feedback" class="feedback" role="alert"></div>
+      </form>
+      <div class="setup-note" id="setup-note" hidden>
+        <strong>Setup required</strong>
+        <p>Set the <code>CONTROL_PASSWORD</code> Worker secret (8–512 characters) to enable console sign-in.</p>
+      </div>
+    </div>
+    <p class="login-footnote">Cloudflare Workers · Durable Object Automation</p>
   </main>
 </AuthLayout>
 <script>import '../client/login.js';</script>
