@@ -279,6 +279,16 @@ function renderOverview(data) {
       ? "Session expired — submit a new link to resume automation"
       : "You can verify a fresh magic link anytime to update stored cookies",
   );
+  const inbound = data.inboundAuth;
+  if (inbound) {
+    const inboundTag = byId("inbound-auth-tag");
+    if (inboundTag) {
+      inboundTag.className = `tag ${inbound.configured ? "success" : "neutral"}`;
+      inboundTag.textContent = inbound.configured ? "Configured" : "Optional · Off";
+    }
+    setText("inbound-auth-to", inbound.configured ? inbound.maskedTo : "Not configured");
+    setText("inbound-auth-from", inbound.allowedFrom || data.rngdle.email);
+  }
 
   mailRecipients = data.mail.to;
   setText("mail-recipients", mailRecipients.join(", "));

@@ -2,6 +2,7 @@
 const { overview } = Astro.props;
 const account = overview?.rngdle ?? null;
 const status = overview?.status ?? null;
+const inbound = overview?.inboundAuth ?? null;
 const tone = status?.state === 'waiting' ? 'danger' : status?.state === 'authenticated' ? 'success' : 'idle';
 ---
 <section id="view-auth" class="view">
@@ -86,6 +87,43 @@ const tone = status?.state === 'waiting' ? 'danger' : status?.state === 'authent
         <div class="auth-actions">
           <div id="auth-message" class="feedback" role="status"></div>
           <a id="auth-back-link" class="auth-next-link" href="/" hidden>← Return to Overview</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-heading">
+        <h2>Automatic email renewal</h2>
+        <span id="inbound-auth-tag" class={`tag ${inbound?.configured ? 'success' : 'neutral'}`}>
+          {inbound ? (inbound.configured ? 'Configured' : 'Optional · Off') : '-'}
+        </span>
+      </div>
+      <div class="panel">
+        <div class="detail-row">
+          <span class="detail-label">Inbound address</span>
+          <strong id="inbound-auth-to" class="detail-value">
+            {inbound?.configured ? inbound.maskedTo : 'Not configured'}
+          </strong>
+        </div>
+        <div class="detail-row">
+          <span class="detail-label">Allowed forwarder</span>
+          <strong id="inbound-auth-from" class="detail-value">{inbound?.allowedFrom ?? account?.email ?? '-'}</strong>
+        </div>
+        <div class="auth-guide">
+          <p class="auth-guide-intro">
+            Forward RNGdle sign-in emails automatically via <strong>Cloudflare Email Routing</strong>. Links are only consumed when the Worker session has expired, so your own browser logins are left untouched.
+          </p>
+          <ol class="auth-guide-list">
+            <li>
+              <strong>Cloudflare Email Routing</strong>: Enable Email Routing on your domain and route a dedicated random address (for example <code>rngdle-auth-xxxx@yourdomain</code>) to Worker <code>rngdle-automation</code>.
+            </li>
+            <li>
+              <strong>Worker Secret</strong>: Save that address in <code>INBOUND_AUTH_TO</code> via <code>wrangler secret put INBOUND_AUTH_TO</code> (and optionally <code>INBOUND_AUTH_FROM</code> if forwarding from a different address than <code>RNGDLE_EMAIL</code>).
+            </li>
+            <li>
+              <strong>Outlook Inbox Rule</strong>: In Outlook Settings → Mail → Rules, match sender containing <code>rngdle.com</code> and choose <strong>Forward to</strong> (not Redirect) your inbound address so Outlook SPF/DKIM remains valid.
+            </li>
+          </ol>
         </div>
       </div>
     </section>

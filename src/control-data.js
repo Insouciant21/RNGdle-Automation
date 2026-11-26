@@ -8,6 +8,13 @@ export function newestDay(state, predicate = () => true) {
   return date ? { date, day: state.days[date] } : null;
 }
 
+function maskEmail(address) {
+  if (typeof address !== "string" || !address.includes("@")) return null;
+  const [local, domain] = address.split("@");
+  if (local.length <= 4) return `${local[0] ?? "*"}***@${domain}`;
+  return `${local.slice(0, 3)}***${local.slice(-3)}@${domain}`;
+}
+
 function summarizeResult(date, result) {
   if (!result) return null;
   return {
@@ -68,6 +75,11 @@ export function overviewPayload(config, status, state, social = null) {
       likesEnabled: likesConfig.enabled ?? false,
     },
     rngdle: { email: config.rngdle.email, baseUrl: config.rngdle.baseUrl },
+    inboundAuth: {
+      configured: Boolean(config.inboundAuth?.to),
+      maskedTo: maskEmail(config.inboundAuth?.to),
+      allowedFrom: config.inboundAuth?.from ?? config.rngdle.email,
+    },
     mail: { from: config.mail.from, to: [...config.mail.to] },
     latest: latest
       ? {

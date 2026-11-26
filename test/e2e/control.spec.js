@@ -78,6 +78,8 @@ test("Astro serves SSR data on routed views with transitions and no settings pag
   await expect(page).toHaveURL(/\/auth$/);
   await expect(page.locator("#rngdle-account")).toHaveText("player@example.com");
   await expect(page.locator("#auth-submit")).toBeEnabled();
+  await expect(page.locator("#inbound-auth-tag")).toHaveText("Optional · Off");
+  await expect(page.locator("#inbound-auth-from")).toHaveText("player@example.com");
   await expect(page.getByRole("link", { name: "Settings", exact: true })).toHaveCount(0);
   await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished)));
   await page.screenshot({ path: "test-results/control-auth.png" });
