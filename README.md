@@ -14,7 +14,7 @@ Astro 控制台与 Cloudflare Workers 每日自动化服务。每天在 UTC `01:
 - SQLite Durable Object 关系表持久化 Cookie、45 天每日状态、Session、登录限流、静态脚本元数据缓存与最近 2,000 条日志（首次启动自动从旧版 KV 键平滑迁移）
 - Durable Object Alarm 调度 `roll → poem → email`，配合每小时 Cron Trigger 看门狗兜底；每个阶段独立持久化和重试
 - 写操作与 Alarm 串行执行，对象重启后从已完成阶段恢复
-- 登录失效时暂停任务并提示重新认证，支持控制台手动提交 magic link 或通过 Cloudflare Email Routing（Outlook 规则转发）自动解析续期
+- 登录失效时暂停任务并提示重新认证，支持控制台手动提交 magic link 或通过 Cloudflare Email Routing（Outlook 规则转发）自动解析续期（仅在当前会话确实失效时才消费链接，避免抢占本人浏览器登录）
 - 结构化 JSON 日志输出至 Workers Observability，并在登录入口配置边缘 Rate Limiting 绑定（`LOGIN_RATE_LIMITER`）
 - 可选回赞：轮询新的 `heart_received` 通知，为对方最近 7 天内的 roll 回点一次心；首启建立基线，默认关闭
 - 保留可选 DeepSeek / OpenAI 兼容 LLM 作诗，生成后先做词块与质量校验再提交

@@ -3,7 +3,7 @@ import { createControlAuth, isControlPasswordConfigured, parseCookies, sessionCo
 import { overviewPayload, newestDay } from "../control-data.js";
 import { buildAuthenticationRequiredMessage, buildRollMessage, sendAuthenticationRequiredEmail, sendRollEmail, verifyEmailBinding } from "../mail.js";
 import { createRngdleSession, isRngdleUrl } from "../rngdle-http.js";
-import { fetchHome, followAuthenticationLink } from "../rngdle.js";
+import { AuthenticationRequiredError, fetchHome, followAuthenticationLink } from "../rngdle.js";
 import { inspectPoem } from "../poem-http.js";
 import { generatePoem } from "../poem.js";
 import { utcDate, isWorkflowDue } from "../schedule.js";
@@ -252,6 +252,23 @@ export class AutomationService {
       if (!parsed.ok) {
         log("error", "Rejected inbound auth email", { reason: parsed.reason });
         return { accepted: false, reason: parsed.reason };
+      }
+      const meta = await this.meta();
+      if (meta.authenticated !== false) {
+        const checkHome = this.dependencies.fetchHome ?? fetchHome;
+        try {
+          await checkHome(await createRngdleSession(config));
+          log("info", "Skipped inbound auth email; existing RNGdle session is still valid");
+          return { accepted: true, skipped: true };
+        } catch (error) {
+          if (!(error instanceof AuthenticationRequiredError)) {
+            const message = errorSummary(error);
+            log("error", "Inbound auth session check failed", { error: message });
+            return { accepted: false, reason: message };
+          }
+          meta.authenticated = false;
+          await this.storage.put("meta", meta);
+        }
       }
       let lastError = null;
       for (const link of parsed.links) {

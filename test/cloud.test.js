@@ -392,3 +392,51 @@ test("inbound forwarded auth emails verify magic links and resume paused days", 
   assert.equal((await service.storage.get("state")).days["2026-10-18"].status, "pending");
   assert.ok(await storage.getAlarm());
 });
+
+test("inbound forwarded auth emails do not consume the magic link when the Worker session is still valid", async () => {
+  const storage = new MemoryStorage();
+  await storage.put("meta", { paused: false, authenticated: true });
+  const env = {
+    ...fixtureBindings(),
+    CONTROL_PUBLIC_URL: "https://control.example.com",
+    INBOUND_AUTH_TO: "rngdle-auth@inbox.moeblue.top",
+    INBOUND_AUTH_FROM: "player@example.com",
+  };
+  let sessionValid = true;
+  let consumedLink = null;
+  const service = new AutomationService(storage, env, {
+    fetchHome: async () => {
+      if (!sessionValid) throw new AuthenticationRequiredError();
+      return { hasRolledToday: true, lastRoll: { number: 123456 } };
+    },
+    followAuthenticationLink: async (_session, _config, link) => { consumedLink = link; },
+  });
+
+  const raw = new TextEncoder().encode([
+    "From: player@example.com",
+    "To: rngdle-auth@inbox.moeblue.top",
+    "Subject: Fwd: Sign in to RNGdle",
+    "Content-Type: text/plain; charset=utf-8",
+    "",
+    "Sign in: https://www.rngdle.com/api/auth/magic-link/verify?token=browser-login",
+  ].join("\r\n"));
+
+  const skipped = await service.processInboundEmail({
+    from: "player@example.com",
+    to: "rngdle-auth@inbox.moeblue.top",
+    authResults: "spf=pass",
+    raw,
+  });
+  assert.deepEqual(skipped, { accepted: true, skipped: true });
+  assert.equal(consumedLink, null);
+
+  sessionValid = false;
+  const consumed = await service.processInboundEmail({
+    from: "player@example.com",
+    to: "rngdle-auth@inbox.moeblue.top",
+    authResults: "spf=pass",
+    raw,
+  });
+  assert.deepEqual(consumed, { accepted: true });
+  assert.equal(consumedLink, "https://www.rngdle.com/api/auth/magic-link/verify?token=browser-login");
+});
