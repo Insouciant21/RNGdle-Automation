@@ -74,6 +74,10 @@ export function normalizeConfig(raw) {
       maxPerDay: positiveInteger(raw.likes?.maxPerDay ?? 10, "likes.maxPerDay"),
       lookbackDays: positiveInteger(raw.likes?.lookbackDays ?? 7, "likes.lookbackDays"),
     },
+    inboundAuth: {
+      to: optionalString(raw.inboundAuth?.to),
+      from: optionalString(raw.inboundAuth?.from),
+    },
     llm: {
       endpoint: requiredString(raw.llm?.endpoint ?? "https://api.deepseek.com", "llm.endpoint").replace(/\/$/, ""),
       apiKey: optionalString(raw.llm?.apiKey),

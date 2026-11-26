@@ -120,13 +120,13 @@ test("import requires a bearer token and empty storage, ignoring the old passwor
   assert.equal((await service.fetch(request("/__migration/import", data))).status, 404);
   const headers = { Authorization: "Bearer admin-private" };
   assert.equal((await service.fetch(request("/__migration/import", data, headers))).status, 200);
-  assert.equal(await storage.get("auth"), undefined);
-  assert.equal((await storage.get("meta")).paused, true);
+  assert.equal(await service.storage.get("auth"), undefined);
+  assert.equal((await service.storage.get("meta")).paused, true);
   assert.equal((await service.fetch(request("/__migration/import", data, headers))).status, 409);
   const login = await service.fetch(request("/api/auth/login", { password: "control-test-password" }));
   assert.equal(login.status, 200);
   assert.match(login.headers.get("set-cookie"), /HttpOnly.*Secure/);
-  assert.equal("password" in await storage.get("auth"), false);
+  assert.equal("password" in await service.storage.get("auth"), false);
   const backup = await (await service.fetch(request("/__migration/export", undefined, headers))).json();
   assert.equal(backup.config.timezone, "UTC");
   assert.equal(backup.config.schedule.time, "01:00");
@@ -176,7 +176,7 @@ test("backups restore return-like history and daily limits without resetting the
   const target = new MemoryStorage();
   const restored = new AutomationService(target, env);
   assert.equal((await restored.fetch(request("/__migration/import", exported, headers))).status, 200);
-  assert.deepEqual(await target.get("social"), data.social);
+  assert.deepEqual(await restored.storage.get("social"), data.social);
 
   const invalid = new AutomationService(new MemoryStorage(), env);
   data.social.initializedAt = "invalid";
@@ -195,7 +195,7 @@ test("concurrent alarms serialize and never generate a second roll", async () =>
   });
   await Promise.all([service.tick(), service.tick(), service.tick()]);
   assert.equal(rolls, 1);
-  assert.equal((await storage.get("state")).days["2026-10-18"].status, "success");
+  assert.equal((await service.storage.get("state")).days["2026-10-18"].status, "success");
   assert.ok(await storage.getAlarm());
 });
 
@@ -217,7 +217,7 @@ test("an alarm runs the return-like workflow without rerunning a completed daily
   });
   await service.tick();
   assert.equal(calls, 1);
-  assert.ok((await storage.get("social")).lastCheckedAt);
+  assert.ok((await service.storage.get("social")).lastCheckedAt);
 });
 
 test("failed login limits remain enforced after object restart", async () => {
@@ -237,7 +237,7 @@ test("authentication-required automation stays asleep across dates and object re
   await service.schedule();
   assert.equal(await storage.getAlarm(), null);
   await service.tick();
-  assert.equal(await storage.get("state"), undefined);
+  assert.equal(await service.storage.get("state"), undefined);
 });
 
 test("individual environment variables round-trip through the config and missing ones fail validation", async () => {
@@ -273,7 +273,7 @@ test("an expired daily session prevents a return-like check in the same alarm", 
     processReturnLikes: () => assert.fail("must wait for a new session"),
   });
   await service.tick();
-  assert.equal((await storage.get("meta")).authenticated, false);
+  assert.equal((await service.storage.get("meta")).authenticated, false);
   assert.equal(await storage.getAlarm(), null);
 });
 
@@ -288,7 +288,7 @@ test("a fresh Worker uses the password secret and can enable automation without 
   assert.equal((await service.fetch(request("/__admin/resume", {}, headers))).status, 200);
   assert.equal((await service.status()).state, "authenticated");
   assert.ok(await storage.getAlarm());
-  assert.equal((await storage.get("meta")).importedAt, undefined);
+  assert.equal((await service.storage.get("meta")).importedAt, undefined);
 });
 
 test("a Worker with an old stored password still requires the password secret", async () => {
@@ -314,4 +314,81 @@ test("the Worker keeps only the latest 45 daily records", async () => {
   assert.equal(Object.keys(saved.days).length, 45);
   assert.equal(saved.days[today].result.number, roll.number);
   assert.equal(saved.days["2026-09-03"], undefined);
+});
+
+test("legacy KV records migrate seamlessly to DO SQLite tables and support SQL log search", async () => {
+  const storage = new MemoryStorage();
+  await storage.put("meta", { paused: false, authenticated: true });
+  await storage.put("cookies", { version: 1, cookies: { session: "legacy-cookie" } });
+  await storage.put("state", { version: 1, days: { "2026-10-18": { status: "success", result: { ...roll } } } });
+  await storage.put("logs", {
+    nextId: 3,
+    entries: [
+      { id: 1, timestamp: "2026-10-18T01:00:00Z", level: "info", message: "Legacy info", fields: { stage: "rngdle" } },
+      { id: 2, timestamp: "2026-10-18T01:05:00Z", level: "error", message: "Legacy poem failure", fields: { stage: "poem" } },
+    ],
+  });
+
+  const env = { ...fixtureBindings(), CONTROL_PUBLIC_URL: "https://control.example.com" };
+  const service = new AutomationService(storage, env);
+  const overviewResp = await (async () => {
+    const login = await service.fetch(request("/api/auth/login", { password: "control-test-password" }));
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+    const logsFiltered = await (await service.fetch(request("/api/logs?level=error&q=poem&limit=500", undefined, { Cookie: cookie }))).json();
+    assert.equal(logsFiltered.logs.length, 1);
+    assert.equal(logsFiltered.logs[0].message, "Legacy poem failure");
+    return await (await service.fetch(request("/api/overview", undefined, { Cookie: cookie }))).json();
+  })();
+
+  assert.equal(overviewResp.result.number, 123456);
+  assert.equal((await service.storage.get("cookies")).cookies.session, "legacy-cookie");
+  assert.equal(await storage.get("state"), undefined);
+  assert.equal(await storage.get("cookies"), undefined);
+  assert.equal(await storage.get("logs"), undefined);
+});
+
+test("inbound forwarded auth emails verify magic links and resume paused days", async () => {
+  const storage = new MemoryStorage();
+  await storage.put("meta", { paused: false, authenticated: false });
+  await storage.put("state", { version: 1, days: { "2026-10-18": { status: "auth_required", nextRetryAt: null } } });
+
+  const env = {
+    ...fixtureBindings(),
+    CONTROL_PUBLIC_URL: "https://control.example.com",
+    INBOUND_AUTH_TO: "rngdle-auth@inbox.moeblue.top",
+    INBOUND_AUTH_FROM: "player@example.com",
+  };
+  let verifiedLink = null;
+  const service = new AutomationService(storage, env, {
+    followAuthenticationLink: async (_session, _config, link) => { verifiedLink = link; },
+  });
+
+  const raw = new TextEncoder().encode([
+    "From: player@example.com",
+    "To: rngdle-auth@inbox.moeblue.top",
+    "Subject: Fwd: Sign in to RNGdle",
+    "Content-Type: text/plain; charset=utf-8",
+    "",
+    "Sign in: https://eur01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fwww.rngdle.com%2Fapi%2Fauth%2Fmagic-link%2Fverify%3Ftoken%3Dabc123&data=05",
+  ].join("\r\n"));
+
+  const rejected = await service.processInboundEmail({
+    from: "attacker@evil.invalid",
+    to: "rngdle-auth@inbox.moeblue.top",
+    authResults: "spf=pass",
+    raw,
+  });
+  assert.equal(rejected.accepted, false);
+
+  const accepted = await service.processInboundEmail({
+    from: "player@example.com",
+    to: "rngdle-auth@inbox.moeblue.top",
+    authResults: "spf=pass dkim=pass",
+    raw,
+  });
+  assert.deepEqual(accepted, { accepted: true });
+  assert.equal(verifiedLink, "https://www.rngdle.com/api/auth/magic-link/verify?token=abc123");
+  assert.equal((await service.storage.get("meta")).authenticated, true);
+  assert.equal((await service.storage.get("state")).days["2026-10-18"].status, "pending");
+  assert.ok(await storage.getAlarm());
 });

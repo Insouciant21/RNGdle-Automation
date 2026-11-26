@@ -12,3 +12,5 @@ CONTROL_PUBLIC_URL=http://localhost:4321
 # POEM_ENABLED=true
 # LLM_API_KEY=replace-with-llm-api-key
 # RETURN_LIKES_ENABLED=true
+# INBOUND_AUTH_TO=rngdle-auth-secret@inbox.example.com
+# INBOUND_AUTH_FROM=player@example.com

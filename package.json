@@ -28,7 +28,8 @@
     "acorn": "^8.19.0",
     "astro": "^7.4.2",
     "openai": "^7.43.0",
-    "perfect-scrollbar": "1.5.6"
+    "perfect-scrollbar": "1.5.6",
+    "postal-mime": "^4.2.1"
   },
   "devDependencies": {
     "@playwright/test": "^1.64.1",
@@ -62,6 +63,12 @@
       },
       "ZONE_NAME": {
         "description": "Cloudflare zone name, required when `CUSTOM_DOMAIN` is set."
+      },
+      "INBOUND_AUTH_TO": {
+        "description": "Optional Email Routing recipient address for automatic magic-link renewal. Store as a Worker secret."
+      },
+      "INBOUND_AUTH_FROM": {
+        "description": "Optional comma-separated allowed forwarder addresses for inbound magic-link emails (defaults to RNGDLE_EMAIL). Store as a Worker secret."
       }
     }
   }

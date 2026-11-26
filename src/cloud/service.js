@@ -10,8 +10,10 @@ import { utcDate, isWorkflowDue } from "../schedule.js";
 import { errorSummary, log, withLogSink } from "../logger.js";
 import { workerConfig } from "./config.js";
 import { nextWake } from "./schedule.js";
+import { createCloudStore } from "./store.js";
 import { advanceWorkflow } from "./workflow.js";
 import { createReturnLikeState, isReturnLikeState, processReturnLikes } from "../rngdle-likes.js";
+import { parseInboundAuthEmail } from "../inbound-auth.js";
 
 const EMPTY_STATE = () => ({ version: 1, days: {} });
 const json = (data, status = 200, headers = {}) => Response.json(data, { status, headers: { "Cache-Control": "no-store", ...headers } });
@@ -30,7 +32,7 @@ async function readJson(request, maximum = 32768) {
 
 export class AutomationService {
   constructor(storage, env, dependencies = {}) {
-    this.storage = storage;
+    this.storage = createCloudStore(storage);
     this.env = env;
     this.dependencies = dependencies;
     this.pending = Promise.resolve();
@@ -47,12 +49,7 @@ export class AutomationService {
     return withLogSink((entry) => entries.push(entry), async () => {
       try { return await operation(); }
       finally {
-        if (entries.length) {
-          const journal = await this.storage.get("logs") ?? { nextId: 1, entries: [] };
-          journal.entries.push(...entries.map((entry) => ({ ...entry, id: journal.nextId++ })));
-          journal.entries = journal.entries.slice(-250);
-          await this.storage.put("logs", journal);
-        }
+        if (entries.length) await this.storage.appendLogs(entries);
       }
     });
   }
@@ -184,9 +181,10 @@ export class AutomationService {
       case "GET /api/logs": {
         const level = url.searchParams.get("level") ?? "all";
         if (!["all", "info", "error"].includes(level)) fail("Invalid log level");
-        const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit")) || 100));
-        const journal = await this.storage.get("logs");
-        return json({ logs: (journal?.entries ?? []).filter((entry) => entry.id > Number(url.searchParams.get("after") ?? 0) && (level === "all" || entry.level === level)).slice(-limit) });
+        const limit = Math.max(1, Math.min(500, Number(url.searchParams.get("limit")) || 100));
+        const after = Math.max(0, Number(url.searchParams.get("after")) || 0);
+        const query = url.searchParams.get("q") ?? "";
+        return json({ logs: await this.storage.queryLogs({ level, after, limit, query }) });
       }
       case "GET /preview/email": {
         const type = url.searchParams.get("type") ?? "result";
@@ -216,25 +214,57 @@ export class AutomationService {
       case "POST /api/auth-link": {
         const { link } = await readJson(request);
         if (typeof link !== "string" || !link.startsWith("https://") || !isRngdleUrl(link, config.rngdle.baseUrl)) fail("Enter a valid HTTPS RNGdle magic-link URL.");
-        await followAuthenticationLink(await createRngdleSession(config), config, link);
-        const meta = await this.meta();
-        meta.authenticated = true;
-        await this.storage.put("meta", meta);
-        const state = await this.state();
-        for (const day of Object.values(state.days)) {
-          if (day.status === "auth_required") {
-            day.status = day.result ? config.poem.enabled && !day.result.poem ? "poem_pending" : "email_pending" : "pending";
-            day.nextRetryAt = null;
-            day.authenticationNotifiedAt = null;
-          }
-        }
-        await this.storage.put("state", state);
-        await this.schedule();
-        log("info", "RNGdle HTTP authentication completed");
+        await this.authenticateLink(config, link, "control");
         return json({ message: "RNGdle authentication verified." }, 202);
       }
       default: return json({ message: "Not found" }, 404);
     }
+  }
+
+  async authenticateLink(config, link, source = "control") {
+    const follow = this.dependencies.followAuthenticationLink ?? followAuthenticationLink;
+    await follow(await createRngdleSession(config), config, link);
+    const meta = await this.meta();
+    meta.authenticated = true;
+    await this.storage.put("meta", meta);
+    const state = await this.state();
+    for (const day of Object.values(state.days)) {
+      if (day.status === "auth_required") {
+        day.status = day.result ? config.poem.enabled && !day.result.poem ? "poem_pending" : "email_pending" : "pending";
+        day.nextRetryAt = null;
+        day.authenticationNotifiedAt = null;
+      }
+    }
+    await this.storage.put("state", state);
+    await this.schedule();
+    log("info", "RNGdle HTTP authentication completed", { source });
+  }
+
+  async processInboundEmail({ from, to, authResults = "", raw }) {
+    return this.exclusive(async () => {
+      let config;
+      try {
+        config = await this.config();
+      } catch (error) {
+        return { accepted: false, reason: errorSummary(error) };
+      }
+      const parsed = await parseInboundAuthEmail(raw, { from, to, authResults }, config);
+      if (!parsed.ok) {
+        log("error", "Rejected inbound auth email", { reason: parsed.reason });
+        return { accepted: false, reason: parsed.reason };
+      }
+      let lastError = null;
+      for (const link of parsed.links) {
+        try {
+          await this.authenticateLink(config, link, "email");
+          return { accepted: true };
+        } catch (error) {
+          lastError = errorSummary(error);
+        }
+      }
+      log("error", "Inbound auth email verification failed", { error: lastError ?? "Unknown error" });
+      return { accepted: false, reason: lastError ?? "Inbound auth verification failed" };
+    });
   }
 
   async selectedResult(date) {

@@ -126,19 +126,35 @@ async function pageScripts(session, baseUrl, pagePath = "/") {
   return scripts;
 }
 
-async function scriptMetadata(session, url) {
-  if (cache.has(url)) return cache.get(url);
+async function scriptMetadata(session, url, { words = false, needSource = false } = {}) {
+  const hot = cache.get(url);
+  if (hot && (!needSource || hot.source !== undefined) && (!words || !hot.hasWordData || hot.wordData)) {
+    return hot;
+  }
+  if (!needSource && session.assetCache) {
+    const persisted = await session.assetCache.get(`script:${url}`);
+    if (persisted && (!words || !persisted.hasWordData || persisted.wordData)) {
+      cache.set(url, persisted);
+      if (cache.size > ASSET_CACHE_LIMIT) cache.delete(cache.keys().next().value);
+      return persisted;
+    }
+  }
   const response = await session.request(url);
   if (!response.ok) throw new Error(`RNGdle asset returned HTTP ${response.status}`);
   const source = await responseText(response);
-  const metadata = { source, actions: {} };
+  const actions = {};
   for (const name of ["rollDiceAction", "submitPoem"]) {
     const actionId = findServerAction(source, name);
-    if (actionId) metadata.actions[name] = actionId;
+    if (actionId) actions[name] = actionId;
   }
-  if (source.includes('"WORD_VARIANTS"') && source.includes('"getWordsForBadges"')) metadata.wordSource = source;
+  const hasWordData = source.includes('"WORD_VARIANTS"') && source.includes('"getWordsForBadges"');
+  const wordData = words && hasWordData ? parseWordData(source) : null;
+  const metadata = { source, actions, hasWordData, wordData };
   cache.set(url, metadata);
   if (cache.size > ASSET_CACHE_LIMIT) cache.delete(cache.keys().next().value);
+  if (session.assetCache) {
+    await session.assetCache.set(`script:${url}`, { actions, hasWordData, wordData });
+  }
   return metadata;
 }
 
@@ -147,10 +163,9 @@ export async function discoverRngdleAssets(session, baseUrl, { words = false, ac
   let wordData;
   const actions = {};
   for (let start = 0; start < scripts.length; start += 4) {
-    const batch = await Promise.all(scripts.slice(start, start + 4).map((url) => scriptMetadata(session, url)));
+    const batch = await Promise.all(scripts.slice(start, start + 4).map((url) => scriptMetadata(session, url, { words })));
     for (const metadata of batch) {
       Object.assign(actions, metadata.actions);
-      if (words && metadata.wordSource && !metadata.wordData) metadata.wordData = parseWordData(metadata.wordSource);
       wordData ??= metadata.wordData;
     }
     if ((!words || wordData) && (!actionName || actions[actionName])) return { actions, wordData };
@@ -167,8 +182,10 @@ export function findServerAction(source, actionName) {
   return source.match(pattern)?.[1] ?? null;
 }
 
-export function clearServerActionCache(baseUrl, pagePath, actionName) {
-  serverActionCache.delete(`${baseUrl}|${pagePath}|${actionName}`);
+export async function clearServerActionCache(baseUrl, pagePath, actionName, session = null) {
+  const cacheKey = `${baseUrl}|${pagePath}|${actionName}`;
+  serverActionCache.delete(cacheKey);
+  if (session?.assetCache) await session.assetCache.delete(`action:${cacheKey}`);
 }
 
 // Some social actions live in lazily loaded Turbopack chunks. Start from a page
@@ -179,6 +196,13 @@ export async function discoverServerAction(session, baseUrl, { pagePath = "/", a
   const cacheKey = `${baseUrl}|${pagePath}|${actionName}`;
   const cached = serverActionCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) return cached.actionId;
+  if (session.assetCache) {
+    const persisted = await session.assetCache.get(`action:${cacheKey}`);
+    if (persisted?.actionId) {
+      serverActionCache.set(cacheKey, { actionId: persisted.actionId, expiresAt: Date.now() + SERVER_ACTION_TTL_MS });
+      return persisted.actionId;
+    }
+  }
 
   const roots = await pageScripts(session, baseUrl, pagePath);
 
@@ -188,13 +212,16 @@ export async function discoverServerAction(session, baseUrl, { pagePath = "/", a
     const next = [];
     for (let start = 0; start < queue.length; start += 6) {
       const sources = await Promise.all(queue.slice(start, start + 6).map(async (url) => {
-        const { source } = await scriptMetadata(session, url);
+        const { source } = await scriptMetadata(session, url, { needSource: true });
         return source;
       }));
       for (const source of sources) {
         const actionId = findServerAction(source, actionName);
         if (actionId) {
           serverActionCache.set(cacheKey, { actionId, expiresAt: Date.now() + SERVER_ACTION_TTL_MS });
+          if (session.assetCache) {
+            await session.assetCache.set(`action:${cacheKey}`, { actionId }, Date.now() + SERVER_ACTION_TTL_MS);
+          }
           return actionId;
         }
         for (const match of source.matchAll(/static\/chunks\/([A-Za-z0-9_-]+\.js)/g)) {

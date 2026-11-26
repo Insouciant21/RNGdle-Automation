@@ -44,3 +44,21 @@ test("concurrent operations keep their Durable Object log sinks separate", async
   assert.deepEqual(first.map((entry) => entry.message), ["first operation"]);
   assert.deepEqual(second.map((entry) => entry.message), ["second operation"]);
 });
+
+test("log emits pure JSON lines for Workers Observability", () => {
+  const original = console.log;
+  const lines = [];
+  console.log = (line) => lines.push(line);
+  try {
+    log("info", "json format check", { stage: "poem", attempt: 2, apiKey: "secret-val" });
+  } finally {
+    console.log = original;
+  }
+  assert.equal(lines.length, 1);
+  const parsed = JSON.parse(lines[0]);
+  assert.equal(parsed.level, "info");
+  assert.equal(parsed.message, "json format check");
+  assert.equal(parsed.fields.stage, "poem");
+  assert.equal(parsed.fields.attempt, 2);
+  assert.equal(parsed.fields.apiKey, "[redacted]");
+});

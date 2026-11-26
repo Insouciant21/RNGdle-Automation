@@ -491,7 +491,7 @@ async function loadLogs() {
   if (!panel) return;
   try {
     const level = byId("log-level")?.value ?? "all";
-    const data = await request(`/api/logs?limit=200&level=${encodeURIComponent(level)}`);
+    const data = await request(`/api/logs?limit=500&level=${encodeURIComponent(level)}`);
     cachedLogs = Array.isArray(data.logs) ? data.logs : [];
     renderLogs();
   } catch (error) {

@@ -1,8 +1,38 @@
 import crypto from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+
+class MemorySql {
+  #db;
+  constructor() {
+    this.#db = new DatabaseSync(":memory:");
+  }
+
+  exec(query, ...bindings) {
+    const normalized = bindings.map((value) => (value === undefined ? null : value));
+    if (normalized.length === 0) {
+      // Allow DDL batches separated by semicolons or single statements.
+      const trimmed = query.trim();
+      if (/^SELECT\b/i.test(trimmed)) {
+        const rows = this.#db.prepare(trimmed).all();
+        return { toArray: () => rows, one: () => rows[0] ?? null, [Symbol.iterator]: () => rows[Symbol.iterator]() };
+      }
+      this.#db.exec(trimmed);
+      return { toArray: () => [], one: () => null, [Symbol.iterator]: () => [][Symbol.iterator]() };
+    }
+    const stmt = this.#db.prepare(query);
+    if (/^\s*SELECT\b/i.test(query)) {
+      const rows = stmt.all(...normalized);
+      return { toArray: () => rows, one: () => rows[0] ?? null, [Symbol.iterator]: () => rows[Symbol.iterator]() };
+    }
+    stmt.run(...normalized);
+    return { toArray: () => [], one: () => null, [Symbol.iterator]: () => [][Symbol.iterator]() };
+  }
+}
 
 export class MemoryStorage {
   data = new Map();
   alarm = null;
+  sql = new MemorySql();
   async get(key) { return structuredClone(this.data.get(key)); }
   async put(key, value) { this.data.set(key, structuredClone(value)); }
   async delete(key) { this.data.delete(key); }

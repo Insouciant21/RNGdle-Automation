@@ -70,7 +70,14 @@ export async function createRngdleSession(config) {
     if (changed) await persist();
     return response;
   }
-  return { request };
+  const assetCache = storage && typeof storage.getAssetCache === "function"
+    ? {
+        get: (key) => storage.getAssetCache(key),
+        set: (key, value, expiresAt) => storage.setAssetCache(key, value, expiresAt),
+        delete: (key) => storage.deleteAssetCache(key),
+      }
+    : null;
+  return { request, assetCache };
 }
 
 export async function responseText(response, maximum = 8 * 1024 * 1024) {

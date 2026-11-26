@@ -117,7 +117,7 @@ export async function toggleHeart(session, config, activityId, displayName, cach
     // A response may be lost after success, so the caller rechecks hearts before
     // another mutation. Clear action discovery here so a deployed action change
     // can still recover on the next poll.
-    clearServerActionCache(config.rngdle.baseUrl, pagePath, "toggleHeart");
+    await clearServerActionCache(config.rngdle.baseUrl, pagePath, "toggleHeart", session);
     throw error;
   }
 }

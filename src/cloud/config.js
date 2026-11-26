@@ -20,6 +20,8 @@ const ENV_FIELDS = [
   ["LLM_MAX_TOKENS", ["llm", "maxTokens"]],
   ["LLM_MAX_ATTEMPTS", ["llm", "maxAttempts"]],
   ["LLM_THINKING", ["llm", "thinking"]],
+  ["INBOUND_AUTH_TO", ["inboundAuth", "to"], true],
+  ["INBOUND_AUTH_FROM", ["inboundAuth", "from"], true],
 ];
 
 function assign(target, path, value) {

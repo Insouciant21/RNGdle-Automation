@@ -3,7 +3,8 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import test from "node:test";
 import { createRngdleSession, callServerAction } from "../src/rngdle-http.js";
-import { parseWordData, buildWordBank, discoverServerAction, findServerAction } from "../src/rngdle-assets.js";
+import { parseWordData, buildWordBank, discoverRngdleAssets, discoverServerAction, findServerAction } from "../src/rngdle-assets.js";
+import { createCloudStore } from "../src/cloud/store.js";
 import { followAuthenticationLink, getDailyRoll } from "../src/rngdle.js";
 import { composeDailyPoem, inspectPoem } from "../src/poem-http.js";
 import { MemoryStorage } from "./helpers/cloud-fixture.js";
@@ -206,4 +207,36 @@ test("quality rejection cannot persist a draft or submit a poem", async (context
   }), /quality review rejected/);
   assert.equal(state.posts.length, 0);
   assert.equal(state.roll.poem, null);
+});
+
+test("DO SQLite asset cache persists script metadata and action IDs across fresh sessions", async (context) => {
+  const rawStorage = new MemoryStorage();
+  const store = createCloudStore(rawStorage);
+  let assetFetches = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url.startsWith("/_next/static/")) {
+      assetFetches++;
+      if (req.url === "/_next/static/chunks/unique-words-v1.js") return res.end(wordSource);
+      if (req.url === "/_next/static/chunks/unique-actions-v1.js") return res.end(actions);
+    }
+    res.end('<script src="/_next/static/chunks/unique-words-v1.js"></script><script src="/_next/static/chunks/unique-actions-v1.js"></script>');
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const cfg = {
+    http: { timeoutMs: 5000 },
+    rngdle: { baseUrl: `http://127.0.0.1:${server.address().port}` },
+    storage: { adapter: store },
+  };
+  const firstSession = await createRngdleSession(cfg);
+  const first = await discoverRngdleAssets(firstSession, cfg.rngdle.baseUrl, { words: true, actionName: "submitPoem" });
+  assert.equal(first.actions.submitPoem, "409988");
+  assert.equal(assetFetches, 2);
+
+  // Simulate DO wakeup using persisted SQLite cache (not module memory)
+  const secondSession = await createRngdleSession(cfg);
+  const second = await discoverRngdleAssets(secondSession, cfg.rngdle.baseUrl, { words: true, actionName: "submitPoem" });
+  assert.equal(second.actions.submitPoem, "409988");
+  assert.equal(assetFetches, 2);
 });

@@ -11,10 +11,11 @@ Astro 控制台与 Cloudflare Workers 每日自动化服务。每天在 UTC `01:
 - Astro SSR 控制台：Overview、Logs、Authentication，通过 Secret 配置密码登录
 - 同源 `/api/*` 与邮件预览接口，实际邮件与预览使用同一模板
 - 邮件通过 Workers 原生 `send_email` 绑定发送，无需 SMTP 主机或应用密码
-- SQLite Durable Object 持久化 Cookie、45 天每日状态、Session、登录限流与最近日志
-- Durable Object Alarm 调度 `roll → poem → email`，每个阶段独立持久化和重试
+- SQLite Durable Object 关系表持久化 Cookie、45 天每日状态、Session、登录限流、静态脚本元数据缓存与最近 2,000 条日志（首次启动自动从旧版 KV 键平滑迁移）
+- Durable Object Alarm 调度 `roll → poem → email`，配合每小时 Cron Trigger 看门狗兜底；每个阶段独立持久化和重试
 - 写操作与 Alarm 串行执行，对象重启后从已完成阶段恢复
-- 登录失效时暂停任务并提示重新认证，提交 magic link 后恢复
+- 登录失效时暂停任务并提示重新认证，支持控制台手动提交 magic link 或通过 Cloudflare Email Routing（Outlook 规则转发）自动解析续期
+- 结构化 JSON 日志输出至 Workers Observability，并在登录入口配置边缘 Rate Limiting 绑定（`LOGIN_RATE_LIMITER`）
 - 可选回赞：轮询新的 `heart_received` 通知，为对方最近 7 天内的 roll 回点一次心；首启建立基线，默认关闭
 - 保留可选 DeepSeek / OpenAI 兼容 LLM 作诗，生成后先做词块与质量校验再提交
 
@@ -80,6 +81,7 @@ mise run cloudflare backup backups/workers.json
 | `CONTROL_SESSION_DAYS` | var | `7` | 登录会话天数 |
 | `CONTROL_PASSWORD` | Secret | 必填 | 控制台密码，8–512 个字符；修改后旧会话失效 |
 | `ADMIN_TOKEN` | Secret | 必填 | 管理与备份接口密钥 |
+| `INBOUND_AUTH_TO`、`INBOUND_AUTH_FROM` | Secret | 可选 | Cloudflare Email Routing 自动接收转发 magic-link 的收/发件白名单地址（`FROM` 默认为 `RNGDLE_EMAIL`） |
 
 邮件使用 `wrangler.jsonc` 中名为 `EMAIL` 的 `send_email` 绑定。任意收件人发送需要 Workers Paid 套餐，并先在 Cloudflare `Email Service > Email Sending` 中 onboard 发信域名。当前部署使用 `notify.moeblue.top`，发件地址为 `rngdle-automation@notify.moeblue.top`；Cloudflare 会自动配置发信所需的 SPF、DKIM、DMARC 和 `cf-bounce` 退信记录。拥有 `Email Sending: Edit` 权限的 Token 也可运行 `mise run wrangler email sending enable notify.moeblue.top --zone-id <ZONE_ID>`。
 

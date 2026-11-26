@@ -3,11 +3,6 @@ import { AsyncLocalStorage } from "node:async_hooks";
 const sinks = new AsyncLocalStorage();
 export const withLogSink = (sink, operation) => sinks.run(sink, operation);
 
-function serialize(fields) {
-  if (!fields || Object.keys(fields).length === 0) return "";
-  return ` ${JSON.stringify(fields)}`;
-}
-
 function sanitizedValue(value) {
   if (Array.isArray(value)) return value.map(sanitizedValue);
   if (!value || typeof value !== "object") return value;
@@ -35,7 +30,6 @@ export function log(level, message, fields = {}) {
   const safeFields = sanitizedFields(fields);
   const entry = { timestamp, level, message, fields: safeFields };
   sinks.getStore()?.(entry);
-  const line = `${timestamp} ${level.toUpperCase()} ${message}${serialize(safeFields)}`;
   const output = level === "error" ? console.error : console.log;
-  output(line);
+  output(JSON.stringify(entry));
 }
