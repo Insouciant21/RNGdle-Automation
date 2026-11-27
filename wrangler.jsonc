@@ -6,7 +6,7 @@
   "compatibility_flags": ["nodejs_compat"],
   "assets": { "binding": "ASSETS", "directory": "./dist" },
   "send_email": [{ "name": "EMAIL" }],
-  "workers_dev": true,
+  "workers_dev": false,
   "preview_urls": false,
   "observability": { "enabled": true },
   "limits": { "cpu_ms": 30000 },
@@ -18,37 +18,9 @@
       "simple": { "limit": 10, "period": 60 }
     }
   ],
-  "vars": {
-    "CONTROL_PUBLIC_URL": "https://your-worker-name.your-subdomain.workers.dev",
-    "RETRY_MINUTES": "30",
-    "EMAIL_RETRY_MINUTES": "1",
-    "CONTROL_SESSION_DAYS": "7",
-    "POEM_ENABLED": "false",
-    "POEM_RETRY_MINUTES": "10",
-    "RETURN_LIKES_ENABLED": "false",
-    "RETURN_LIKES_POLL_MINUTES": "60",
-    "RETURN_LIKES_MAX_PER_DAY": "10",
-    "RETURN_LIKES_LOOKBACK_DAYS": "7",
-    "LLM_ENDPOINT": "https://api.deepseek.com",
-    "LLM_MODEL": "deepseek-flash",
-    "LLM_MAX_TOKENS": "16384",
-    "LLM_MAX_ATTEMPTS": "3",
-    "LLM_THINKING": "max"
-  },
+  "keep_vars": true,
   "durable_objects": {
     "bindings": [{ "name": "AUTOMATION", "class_name": "Automation" }]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Automation"] }],
-  "env": {
-    "staging": {
-      "name": "rngdle-automation-staging",
-      "routes": [],
-      "vars": {
-        "CONTROL_PUBLIC_URL": "https://your-worker-name.your-subdomain.workers.dev"
-      },
-      "durable_objects": {
-        "bindings": [{ "name": "AUTOMATION", "class_name": "Automation" }]
-      }
-    }
-  }
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Automation"] }]
 }

@@ -42,18 +42,19 @@ description = "Install Chromium for browser tests"
 depends = ["install"]
 run = "pnpm exec playwright install chromium"
 
-[tasks."build:workers"]
-description = "Build with Workers Builds variables"
+[tasks."ci:build"]
+description = "Run unit tests and build the Astro Worker"
 depends = ["install"]
-run = "pnpm run build:workers"
+run = "pnpm run ci:build"
 
 [tasks.deploy]
-description = "Build and deploy with Workers Builds variables"
-depends = ["build:workers"]
+description = "Rebuild with the selected Wrangler config and deploy"
+depends = ["install"]
 run = "pnpm run deploy"
+raw = true
 
 [tasks."deploy:production"]
-description = "Build and deploy with the local production configuration"
+description = "Rebuild with the local production configuration and deploy"
 depends = ["install"]
 run = "pnpm run deploy:production"
 raw = true

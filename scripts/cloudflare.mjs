@@ -103,8 +103,8 @@ if (command === "init") {
     console.log("Local Worker secrets saved to .dev.vars");
   } else {
     const { secrets } = splitWorkerBindings(bindings);
-    console.log(run("pnpm", ["exec", "wrangler", "secret", "bulk", ...(args.includes("--staging") ? ["--env", "staging"] : [])], { input: JSON.stringify(secrets) }));
-    console.log("Non-secret overrides saved to data/cloudflare-secrets.json for production builds");
+    console.log(run("pnpm", ["exec", "wrangler", "secret", "bulk"], { input: JSON.stringify(secrets) }));
+    console.log("Secrets uploaded; non-secret variables are preserved via keep_vars=true in Wrangler.");
   }
 } else if (command === "origin") {
   const credentials = await read(credentialsPath);
@@ -147,6 +147,6 @@ if (command === "init") {
     subdomain: subdomain.subdomain, subscriptionAccess, dnsAccess, existingRoutes: routes,
     plans: subscriptions.map((entry) => ({ name: entry.rate_plan?.public_name ?? entry.rate_plan?.id, status: entry.state })) }, null, 2));
 } else {
-  console.log("Commands: init <url>, secrets [config-or-backup.json] [--local|--staging], origin <url>, import <backup.json>, status, pause, resume, verify <email-binding|rngdle|poem|email>, backup [file], preflight");
+  console.log("Commands: init <url>, secrets [config-or-backup.json] [--local], origin <url>, import <backup.json>, status, pause, resume, verify <email-binding|rngdle|poem|email>, backup [file], preflight");
   process.exitCode = command ? 1 : 0;
 }

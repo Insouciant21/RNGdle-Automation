@@ -1,7 +1,6 @@
 import { defineConfig } from "astro/config";
 import cloudflare from "@astrojs/cloudflare";
-
-const wranglerConfig = process.env.CLOUDFLARE_WRANGLER_CONFIG;
+import { configPath } from "./scripts/lib/deployment-config.mjs";
 
 export default defineConfig({
   output: "server",
@@ -10,6 +9,6 @@ export default defineConfig({
   session: false,
   adapter: cloudflare({
     imageService: "passthrough",
-    ...(wranglerConfig ? { configPath: wranglerConfig } : {}),
+    configPath: configPath(),
   }),
 });

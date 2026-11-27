@@ -65,7 +65,12 @@ mise run cloudflare backup backups/workers.json
 
 ## 配置与安全
 
-项目仅支持 Cloudflare Workers。配置示例 `.dev.vars.example` 只列必填项与常用功能开关；重试、回赞和 LLM 参数已有默认值，可通过 `wrangler.jsonc` 或 Workers Builds 变量覆盖。每日任务固定在 UTC `01:00`，HTTP 超时固定为 45 秒，LLM 请求超时固定为 60 秒。凭证和个人邮箱使用 Secret，构建脚本会过滤这些值。`ADMIN_TOKEN` 是管理工具密钥，不是 Control 密码；邮件绑定、LLM 和管理凭证不会发送到前端。
+项目仅支持 Cloudflare Workers。配置示例 `.dev.vars.example` 只列必填项与常用功能开关；重试、回赞和 LLM 参数已有默认值。每日任务固定在 UTC `01:00`，HTTP 超时固定为 45 秒，LLM 请求超时固定为 60 秒。凭证和个人邮箱使用 Secret，敏感值不会发送到前端。`ADMIN_TOKEN` 是管理工具密钥，不是 Control 密码。
+
+仓库的 `wrangler.jsonc` 采用 Cloudflare 标准模板配置模式：
+- **控制台托管域名与运行时变量**：`wrangler.jsonc` 不声明 `routes`，并启用 `"keep_vars": true`（不写死 `vars`）。自定义域名在 Cloudflare 控制台 `Settings → Domains & Routes` 中绑定（Workers Custom Domain），`CONTROL_PUBLIC_URL`、功能开关与重试参数等环境变量以及敏感密钥均在控制台 `Settings → Variables and Secrets` 中维护，部署不会覆盖它们；
+- **通用架构配置入库**：`send_email`、`ratelimits`、`triggers.crons`、`durable_objects`、`migrations` 与 `observability` 统一由仓库 `wrangler.jsonc` 管理，无需额外在 Workers Builds 中注入覆盖变量；
+- **显式重构建部署**：`pnpm run deploy` / `mise run deploy` 会先按选定 Wrangler 配置重新构建并校验 `dist/server/wrangler.json` 的 `userConfigPath`，再执行部署，避免误用 `pnpm build` 或 `test:e2e` 留下的产物。
 
 | 变量 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
@@ -73,8 +78,8 @@ mise run cloudflare backup backups/workers.json
 | `RNGDLE_EMAIL` | Secret | 必填 | RNGdle 账号邮箱 |
 | `MAIL_FROM` | Secret | 必填 | Cloudflare Email Sending 已 onboard 域名下的发件地址 |
 | `MAIL_TO` | Secret | 必填 | 结果邮件收件人，可用逗号分隔多个地址 |
-| `POEM_ENABLED`、`POEM_RETRY_MINUTES` | var | `false` / `10` | 诗歌开关 |
-| `LLM_ENDPOINT`、`LLM_MODEL`、`LLM_MAX_TOKENS`、`LLM_MAX_ATTEMPTS`、`LLM_THINKING` | var | 见 wrangler.jsonc | 作诗模型参数 |
+| `POEM_ENABLED`、`POEM_RETRY_MINUTES` | var | `false` / `5` | 诗歌开关 |
+| `LLM_ENDPOINT`、`LLM_MODEL`、`LLM_MAX_TOKENS`、`LLM_MAX_ATTEMPTS`、`LLM_THINKING` | var | 见 `src/config.js` | 作诗模型参数 |
 | `LLM_API_KEY` | Secret | 开启诗歌时必填 | 作诗模型密钥 |
 | `RETURN_LIKES_*` 四项 | var | 关 / `60`/`10`/`7` | 回赞参数 |
 | `CONTROL_PUBLIC_URL` | var | 必填 | 控制台公网地址 |
@@ -85,12 +90,12 @@ mise run cloudflare backup backups/workers.json
 
 邮件使用 `wrangler.jsonc` 中名为 `EMAIL` 的 `send_email` 绑定。任意收件人发送需要 Workers Paid 套餐，并先在 Cloudflare `Email Service > Email Sending` 中 onboard 发信域名。当前部署使用 `notify.moeblue.top`，发件地址为 `rngdle-automation@notify.moeblue.top`；Cloudflare 会自动配置发信所需的 SPF、DKIM、DMARC 和 `cf-bounce` 退信记录。拥有 `Email Sending: Edit` 权限的 Token 也可运行 `mise run wrangler email sending enable notify.moeblue.top --zone-id <ZONE_ID>`。
 
-可见覆盖值通过 Workers Builds 变量或 Wrangler 配置提供，凭证用 `mise run wrangler secret put <NAME>`。`mise run cloudflare init <url>` 从 `.dev.vars` 和 Workers 变量生成本地配置文件；`mise run cloudflare secrets` 上传其中的凭证，也可指定 Workers 备份文件。
+本地使用 `mise run cloudflare init <url>` 从 `.dev.vars` 和本地默认值生成配置文件；`mise run cloudflare secrets` 上传其中的 Secret。
 
-`mise run deploy` 按 Workers Builds 变量构建并部署。使用本地专属配置时，`mise run deploy:production` 会合并被忽略的 `wrangler.production.jsonc` 与 `data/cloudflare-secrets.json` 中的非敏感覆盖值，再按同一份配置构建并部署；可加 `--dry-run` 仅验证构建与打包。修改变量后需重新部署生效。
+若需要本地专属配置覆盖（如限制 `allowed_sender_addresses` 或关闭 `workers_dev`），可在被忽略的 `wrangler.production.jsonc` 中维护，并通过 `mise run deploy:production`（或 `pnpm run deploy:production -- --dry-run`）显式构建并部署；也可通过构建环境变量 `RNGDLE_CONFIG` 或 `RNGDLE_CONFIG_JSON` 指定私有配置（二者互斥）。
 
-Cloudflare Workers Builds 的构建命令设为 `pnpm run build:workers`，部署命令设为 `pnpm run deploy`。云端使用 Cloudflare 原生工具链与自动依赖安装，Node.js 和 pnpm 版本分别读取 `.node-version` 与 `package.json` 的 `packageManager`。移除已有的 `SKIP_DEPENDENCY_INSTALL` 构建变量，无需配置 `NODE_VERSION` 或 `PNPM_VERSION`。本地可用 `mise run deploy`，或运行 `pnpm run deploy:workers` 完成构建和部署。
+Cloudflare Workers Builds 的构建命令可设为 `pnpm run ci:build`（或 `pnpm run build`），部署命令设为 `pnpm run deploy`。云端使用 Cloudflare 原生工具链与自动依赖安装，Node.js 和 pnpm 版本分别读取 `.node-version` 与 `package.json` 的 `packageManager`。
 
-生产 `CONTROL_PUBLIC_URL` 固定为 Wrangler 配置中的 HTTPS 地址，备份中的 URL 不会覆盖它。Control 密码由 `CONTROL_PASSWORD` Secret 管理，可在 Cloudflare 控制台修改，或运行 `mise run wrangler secret put CONTROL_PASSWORD`。Durable Object 只保存会话和登录限流记录，修改密码后旧会话失效。Cookie 始终启用 Secure；运行配置从 Worker 绑定读取，本地通过 `.dev.vars` 提供。
+生产 `CONTROL_PUBLIC_URL` 从控制台 Worker 变量读取，备份中的 URL 不会覆盖它。Control 密码由 `CONTROL_PASSWORD` Secret 管理，可在 Cloudflare 控制台修改，或运行 `mise run wrangler secret put CONTROL_PASSWORD`。Durable Object 只保存会话和登录限流记录，修改密码后旧会话失效。Cookie 始终启用 Secure；本地开发通过 `.dev.vars` 提供环境变量。
 
 技术依据：[Astro Cloudflare 适配器](https://docs.astro.build/en/guides/integrations-guide/cloudflare/)、[Durable Object Alarms](https://developers.cloudflare.com/durable-objects/api/alarms/)、[Cloudflare Email Sending Workers API](https://developers.cloudflare.com/email-service/api/send-emails/workers-api/)。
