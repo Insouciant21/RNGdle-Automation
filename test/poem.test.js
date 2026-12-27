@@ -46,6 +46,7 @@ test("Workers AI binding receives strict JSON schemas, reasoning_effort and Abor
   assert.equal(calls.length, 2);
   for (const call of calls) {
     assert.equal(call.model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
+    assert.equal(call.inputs.stream, true);
     assert.equal(call.inputs.response_format.type, "json_schema");
     assert.equal(call.inputs.response_format.json_schema.strict, true);
     assert.equal(call.inputs.max_completion_tokens, 16384);
@@ -84,6 +85,37 @@ test("non-choice responses only fall back when choices array is absent, never ma
     }),
   };
   await assert.rejects(generatePoem({ llm: { ...config.llm, ai: truncated } }, bank), /incomplete or refused/);
+});
+
+test("streaming responses assemble only final content across chunk boundaries and ignore reasoning", async () => {
+  const sseBody = (chunks, tail = "") => new ReadableStream({
+    start(controller) {
+      const encoder = new TextEncoder();
+      for (const piece of chunks) controller.enqueue(encoder.encode(piece));
+      controller.close(tail);
+    },
+  });
+  const splitBody = (value, finish = "stop") => {
+    const raw = JSON.stringify(value);
+    const lines = [
+      'data: {"choices":[{"delta":{"reasoning_content":"Thinking about secret words..."}}]}\n\n',
+      `data: ${JSON.stringify({ choices: [{ delta: { content: raw.slice(0, 9) } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: raw.slice(9) } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: finish }] })}\n\n`,
+      "data: [DONE]\n\n",
+    ].join("");
+    // Split mid-line to exercise partial SSE buffering
+    return sseBody([lines.slice(0, 73), lines.slice(73)]);
+  };
+  const ai = {
+    run: async (_model, { messages }) =>
+      splitBody(messages[0].content.includes("strict English poetry editor") ? approvedReview : { words: ["mountains", "rise"] }),
+  };
+  const result = await generatePoem({ llm: { ...config.llm, ai } }, bank);
+  assert.equal(result.text, "mountains rise");
+
+  const truncatedStream = { run: async () => splitBody({ words: ["mountain"] }, "length") };
+  await assert.rejects(generatePoem({ llm: { ...config.llm, ai: truncatedStream } }, bank), /after 3 attempts/);
 });
 
 test("invalid model output is repaired within a bounded number of attempts", async () => {

@@ -23,7 +23,7 @@ test("minimal Worker bindings use defaults and Durable Object storage", async ()
   assert.deepEqual(config.control, { publicUrl: required.CONTROL_PUBLIC_URL, sessionDays: 7 });
   assert.deepEqual(config.storage, { adapter: storage });
   assert.equal(config.http.timeoutMs, 45_000);
-  assert.equal(config.llm.timeoutMs, 60_000);
+  assert.equal(config.llm.timeoutMs, 120_000);
   assert.equal(config.llm.maxTokens, 16_384);
   assert.equal(config.llm.thinking, "max");
   assert.equal(config.llm.model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
@@ -77,7 +77,7 @@ test("retired bindings no longer affect Worker configuration", async () => {
   });
   assert.deepEqual(splitWorkerBindings(retired), { vars: {}, secrets: {} });
   assert.equal(config.http.timeoutMs, 45_000);
-  assert.equal(config.llm.timeoutMs, 60_000);
+  assert.equal(config.llm.timeoutMs, 120_000);
   assert.equal(config.schedule.emailRetryMinutes, 1);
   assert.equal(config.llm.model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
   assert.equal(config.schedule.pollSeconds, undefined);

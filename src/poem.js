@@ -185,9 +185,11 @@ function reasoningOptions(model, thinking) {
 
 async function requestCompletion(ai, config, messages, responseFormat) {
   if (typeof ai?.run !== "function") throw new Error("Workers AI binding AI is not available");
+  let response;
   try {
-    return await ai.run(config.llm.model, {
+    response = await ai.run(config.llm.model, {
       messages,
+      stream: true,
       response_format: responseFormat,
       max_completion_tokens: config.llm.maxTokens,
       ...reasoningOptions(config.llm.model, config.llm.thinking),
@@ -199,12 +201,15 @@ async function requestCompletion(ai, config, messages, responseFormat) {
     const status = Number.isInteger(error?.status) ? ` (HTTP ${error.status})` : "";
     throw new Error(`LLM request failed${status}; check model ID and Workers AI availability`);
   }
+  try {
+    if (response && typeof response.getReader === "function") return await readStreamChoice(response);
+    return await nonStreamChoice(response);
+  } catch {
+    throw new Error("LLM request failed; check model ID and Workers AI availability");
+  }
 }
 
-async function requestChoice(ai, config, messages, responseFormat) {
-  const response = await requestCompletion(ai, config, messages, responseFormat);
-  // Never fall back to `response` when `choices` is explicitly present: that would
-  // mask truncation (finish_reason === "length") or refusals.
+function nonStreamChoice(response) {
   if (response && Array.isArray(response.choices)) return response.choices[0];
   if (response && typeof response.response === "string") {
     return { finish_reason: "stop", message: { content: response.response } };
@@ -213,6 +218,53 @@ async function requestChoice(ai, config, messages, responseFormat) {
     return { finish_reason: "stop", message: { content: JSON.stringify(response.response) } };
   }
   throw new Error("LLM output was incomplete or refused");
+}
+
+// Stream mode receives response headers within a second and delivers reasoning
+// chunks continuously, so long `max` thinking never idles past proxy header
+// timeouts. Only final answer tokens (`delta.content`) are assembled here.
+async function readStreamChoice(stream) {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let content = "";
+  let finishReason = null;
+  let sawChoices = false;
+  const handleLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) return;
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === "[DONE]") return;
+    const event = JSON.parse(payload);
+    const choice = Array.isArray(event?.choices) ? event.choices[0] : null;
+    if (choice) {
+      sawChoices = true;
+      if (typeof choice.delta?.content === "string") content += choice.delta.content;
+      if (choice.finish_reason) finishReason = choice.finish_reason;
+    } else if (typeof event?.response === "string") {
+      content += event.response;
+    }
+  };
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const line of lines) handleLine(line);
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) handleLine(buffer);
+  } finally {
+    reader.releaseLock();
+  }
+  if (sawChoices) return { finish_reason: finishReason, message: { content } };
+  return { finish_reason: "stop", message: { content } };
+}
+
+async function requestChoice(ai, config, messages, responseFormat) {
+  return requestCompletion(ai, config, messages, responseFormat);
 }
 
 function parseChoice(choice) {

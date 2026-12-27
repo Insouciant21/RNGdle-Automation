@@ -91,7 +91,7 @@ mise run cloudflare backup backups/workers.json
 
 邮件使用 `cloudflare.config.ts` 中名为 `EMAIL` 的 `send-email` 绑定。任意收件人发送需要 Workers Paid 套餐，并先在 Cloudflare `Email Service > Email Sending` 中 onboard 发信域名。当前部署使用 `notify.moeblue.top`，发件地址为 `rngdle-automation@notify.moeblue.top`；Cloudflare 会自动配置发信所需的 SPF、DKIM、DMARC 和 `cf-bounce` 退信记录。也可使用 `cf` 的邮件命令（`mise run cf email-sending ...`）管理发信域名。
 
-作诗使用 `cloudflare.config.ts` 中名为 `AI` 的 Workers AI 绑定（`bindings.ai()`），直接以 Worker 身份调用 Cloudflare 托管模型，不走外部 OpenAI 兼容 HTTP 接口，因此不需要 `LLM_API_KEY` 或 `LLM_ENDPOINT`（这两类旧环境变量即使存在也会被忽略，不会进入运行配置）。本地开发默认 `.dev.vars` 中 `POEM_ENABLED=false`；若本地开启 `POEM_ENABLED=true`，`astro dev` 会通过 `dev: { remote: true }` 调用远端 Workers AI 进行推理（受本机 `cf auth login` 凭证与账号配额约束），而构建产物和预览测试不会携带本地变量。模型输出强制使用 `json_schema`（`strict: true`），并继续使用本地词块/变体匹配与独立上下文审稿双重校验。
+作诗使用 `cloudflare.config.ts` 中名为 `AI` 的 Workers AI 绑定（`bindings.ai()`），直接以 Worker 身份调用 Cloudflare 托管模型，不走外部 OpenAI 兼容 HTTP 接口，因此不需要 `LLM_API_KEY` 或 `LLM_ENDPOINT`（这两类旧环境变量即使存在也会被忽略，不会进入运行配置）。模型通过流式调用（只拼接 `delta.content` 正文、忽略推理 token）并设置 **120 秒请求超时**，避免高推理档位（`max`）长思考撞 60 秒网关无响应超时。本地开发默认 `.dev.vars` 中 `POEM_ENABLED=false`；若本地开启 `POEM_ENABLED=true`，`astro dev` 会通过 `dev: { remote: true }` 调用远端 Workers AI 进行推理（受本机 `cf auth login` 凭证与账号配额约束），而构建产物和预览测试不会携带本地变量。模型输出强制使用 `json_schema`（`strict: true`），并继续使用本地词块/变体匹配与独立上下文审稿双重校验。
 
 本地使用 `mise run cloudflare init <url>` 从 `.dev.vars` 和本地默认值生成 `data/` 下的管理与密钥文件；`mise run cloudflare secrets` 将 `data/cloudflare-secrets.json`（或指定备份）中的 Secret 通过 `cf workers secrets bulk-edit` 上传到 Worker，普通变量和未包含的其他 Secret 保持不变。日常修改单个 Secret 推荐直接用 `cf workers secrets update <NAME> --worker rngdle-automation`；修改普通变量请直接编辑 `cloudflare.config.ts` 后重新部署。
 
