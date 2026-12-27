@@ -56,7 +56,7 @@ export const fixtureConfig = {
   },
   poem: { enabled: true, retryMinutes: 5 },
   likes: { enabled: false, pollMinutes: 60, maxPerDay: 10, lookbackDays: 7 },
-  llm: { endpoint: "https://api.deepseek.com", apiKey: "llm-private", model: "deepseek-flash", maxAttempts: 1, maxTokens: 16384, timeoutMs: 60000, thinking: "max" },
+  llm: { model: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", maxAttempts: 1, maxTokens: 16384, timeoutMs: 60000, thinking: "max" },
 };
 
 export async function bundle() {

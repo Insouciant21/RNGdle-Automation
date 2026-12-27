@@ -39,6 +39,8 @@ try {
   for (const [key, value] of Object.entries(testVars)) {
     env[key] = { type: "text", value: String(value) };
   }
+  // Keep browser tests isolated from real model inference.
+  delete env.AI;
   await fs.writeFile(configPath, JSON.stringify({
     ...config,
     name: "rngdle-runtime-test",

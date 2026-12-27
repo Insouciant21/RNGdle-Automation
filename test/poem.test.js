@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import http from "node:http";
 import test from "node:test";
 import { buildPoemMessages, filterWordsByBadge, generatePoem, renderPoem, selectPoemWords, validatePoemSelection } from "../src/poem.js";
 
@@ -13,7 +12,7 @@ const bank = { number: 123456, badges: [{ id: "MOUNTAIN", label: "Mountain", des
 const approvedReview = { understandable: true, naturalEnglish: true, coherentImage: true, meaning: "Mountains rise upward.", problems: [] };
 const completion = (value) => ({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(value) } }] });
 
-const config = { llm: { apiKey: "test-key", endpoint: "http://127.0.0.1", model: "deepseek-flash", timeoutMs: 1000, maxTokens: 2048, maxAttempts: 3, thinking: "disabled" } };
+const config = { llm: { model: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", timeoutMs: 1000, maxTokens: 16384, maxAttempts: 3, thinking: "max" } };
 
 test("poem prompt contains the complete bank, allowed variants, and non-scoring badge words", () => {
   const messages = buildPoemMessages(bank);
@@ -32,64 +31,88 @@ test("validation enforces tile budget, unique IDs, and exact allowed forms", () 
   assert.equal(renderPoem([{ id: "MOUNTAIN_0", variant: "mountains" }, { id: "HELIUM_0" }, { id: "MOUNTAIN_5" }], wordBank), "mountains rise!");
 });
 
-test("OpenAI SDK sends configurable auth, JSON mode and DeepSeek settings over HTTP", async (context) => {
-  let captured;
-  const server = http.createServer(async (req, res) => {
-    let text = "";
-    for await (const chunk of req) text += chunk;
-    const request = { url: req.url, auth: req.headers.authorization, body: JSON.parse(text) };
-    const reviewing = request.body.messages[0].content.includes("strict English poetry editor");
-    if (!reviewing) captured = request;
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(completion(reviewing ? approvedReview : { words: ["mountains", "rise"] })));
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  context.after(() => new Promise((resolve) => server.close(resolve)));
-  const result = await generatePoem({ llm: { ...config.llm, endpoint: `http://127.0.0.1:${server.address().port}/v1` } }, bank);
+test("Workers AI binding receives strict JSON schemas, reasoning_effort and AbortSignal timeout", async () => {
+  const calls = [];
+  const ai = {
+    run: async (model, inputs, options) => {
+      calls.push({ model, inputs, options });
+      const reviewing = inputs.messages[0].content.includes("strict English poetry editor");
+      return completion(reviewing ? approvedReview : { words: ["mountains", "rise"] });
+    },
+  };
+  const result = await generatePoem({ llm: { ...config.llm, ai } }, bank);
   assert.equal(result.text, "mountains rise");
-  assert.equal(captured.url, "/v1/chat/completions");
-  assert.equal(captured.auth, "Bearer test-key");
-  assert.equal(captured.body.model, "deepseek-flash");
-  assert.deepEqual(captured.body.response_format, { type: "json_object" });
-  assert.deepEqual(captured.body.thinking, { type: "disabled" });
-  assert.equal(captured.body.reasoning_effort, undefined);
+  assert.equal(result.model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call.model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
+    assert.equal(call.inputs.response_format.type, "json_schema");
+    assert.equal(call.inputs.response_format.json_schema.strict, true);
+    assert.equal(call.inputs.max_completion_tokens, 16384);
+    assert.equal(call.inputs.reasoning_effort, "max");
+    assert.equal(call.options.signal instanceof AbortSignal, true);
+  }
+  assert.deepEqual(calls[0].inputs.response_format.json_schema.schema.required, ["words"]);
+  assert.deepEqual(calls[1].inputs.response_format.json_schema.schema.required.sort(), ["coherentImage", "meaning", "naturalEnglish", "problems", "understandable"]);
 
-  const maxResult = await generatePoem({
-    llm: { ...config.llm, endpoint: `http://127.0.0.1:${server.address().port}/v1`, maxTokens: 16384, thinking: "max" },
-  }, bank);
-  assert.equal(maxResult.text, "mountains rise");
-  assert.equal(captured.body.max_tokens, 16384);
-  assert.deepEqual(captured.body.thinking, { type: "enabled" });
-  assert.equal(captured.body.reasoning_effort, "max");
+  await generatePoem({ llm: { ...config.llm, thinking: "disabled", maxTokens: 2048, ai } }, bank);
+  assert.equal(calls.at(-2).inputs.reasoning_effort, "none");
+  assert.equal(calls.at(-2).inputs.max_completion_tokens, 2048);
+  assert.equal(calls.at(-2).inputs.thinking, undefined);
+
+  await generatePoem({ llm: { ...config.llm, model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", ai } }, bank);
+  assert.equal(calls.at(-2).inputs.reasoning_effort, undefined);
+});
+
+test("non-choice responses only fall back when choices array is absent, never masking truncation", async () => {
+  let calls = 0;
+  const ai = {
+    run: async (_model, inputs) => {
+      calls++;
+      if (inputs.messages[0].content.includes("strict English poetry editor")) {
+        return { response: approvedReview };
+      }
+      return { response: { words: ["mountain"] } };
+    },
+  };
+  assert.equal((await generatePoem({ llm: { ...config.llm, ai } }, bank)).text, "mountain");
+
+  const truncated = {
+    run: async () => ({
+      choices: [{ finish_reason: "length", message: { content: '{"words":["mountain"]}' } }],
+      response: '{"words":["mountain"]}',
+    }),
+  };
+  await assert.rejects(generatePoem({ llm: { ...config.llm, ai: truncated } }, bank), /incomplete or refused/);
 });
 
 test("invalid model output is repaired within a bounded number of attempts", async () => {
   let attempts = 0;
-  const client = { chat: { completions: { create: async ({ messages }) => {
+  const ai = { run: async (_model, { messages }) => {
     if (messages[0].content.includes("strict English poetry editor")) return completion(approvedReview);
     attempts++;
     if (attempts === 2) assert.match(messages.at(-1).content, /unavailable word/);
     return { choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ words: [attempts === 1 ? "invented" : "mountain"] }) } }] };
-  } } } };
-  assert.equal((await generatePoem(config, bank, { client })).text, "mountain");
+  } };
+  assert.equal((await generatePoem(config, bank, { client: ai })).text, "mountain");
   assert.equal(attempts, 2);
-  client.chat.completions.create = async () => ({ choices: [{ finish_reason: "length", message: { content: "{}" } }] });
-  await assert.rejects(generatePoem(config, bank, { client }), /after 3 attempts/);
+  ai.run = async () => ({ choices: [{ finish_reason: "length", message: { content: "{}" } }] });
+  await assert.rejects(generatePoem(config, bank, { client: ai }), /after 3 attempts/);
 });
 
-test("provider errors do not leak API keys or echo response bodies", async () => {
-  const client = { chat: { completions: { create: async () => { throw Object.assign(new Error("Authorization: Bearer PRIVATE_KEY"), { status: 401 }); } } } };
-  await assert.rejects(generatePoem(config, bank, { client }), (error) => {
-    assert.match(error.message, /HTTP 401/);
+test("provider errors and missing bindings fail safely without leaking secrets", async () => {
+  const failing = { run: async () => { throw Object.assign(new Error("Authorization: Bearer PRIVATE_KEY"), { status: 503 }); } };
+  await assert.rejects(generatePoem(config, bank, { client: failing }), (error) => {
+    assert.match(error.message, /LLM request failed \(HTTP 503\)/);
     assert.doesNotMatch(error.message, /PRIVATE_KEY/);
     return true;
   });
+  await assert.rejects(generatePoem({ llm: config.llm }, bank), /Workers AI binding AI is not available/);
 });
-
 
 test("legal but meaningless poems are rejected and regenerated with concrete feedback", async () => {
   let generations = 0, reviews = 0;
-  const client = { chat: { completions: { create: async ({ messages }) => {
+  const ai = { run: async (_model, { messages }) => {
     if (messages[0].content.includes("strict English poetry editor")) {
       reviews++;
       assert.equal(messages.length, 2);
@@ -103,8 +126,8 @@ test("legal but meaningless poems are rejected and regenerated with concrete fee
       assert.match(feedback.feedback, /requires rises/);
     }
     return completion({ words: [generations === 2 ? "mountains" : "mountain", "rise"] });
-  } } } };
-  const result = await generatePoem(config, bank, { client });
+  } };
+  const result = await generatePoem(config, bank, { client: ai });
   assert.equal(result.text, "mountains rise");
   assert.equal(result.qualityVersion, 1);
   assert.equal(generations, 2);
@@ -114,25 +137,24 @@ test("legal but meaningless poems are rejected and regenerated with concrete fee
 test("failed, malformed, and contradictory reviews never yield a submit-ready poem", async () => {
   for (const review of [null, {}, { ...approvedReview, understandable: "true" }, { ...approvedReview, meaning: "" }, { ...approvedReview, coherentImage: false }, { ...approvedReview, problems: ["Word salad"] }]) {
     let calls = 0;
-    const client = { chat: { completions: { create: async ({ messages }) => {
+    const ai = { run: async (_model, { messages }) => {
       calls++;
       return completion(messages[0].content.includes("strict English poetry editor") ? review : { words: ["mountain"] });
-    } } } };
-    await assert.rejects(generatePoem(config, bank, { client }), /after 3 attempts/);
+    } };
+    await assert.rejects(generatePoem(config, bank, { client: ai }), /after 3 attempts/);
     assert.equal(calls, 6);
   }
 });
 
 test("review transport failure stops generation without accepting the candidate", async () => {
   let calls = 0;
-  const client = { chat: { completions: { create: async () => {
+  const ai = { run: async () => {
     if (++calls === 1) return completion({ words: ["mountain"] });
     throw Object.assign(new Error("secret provider body"), { status: 503 });
-  } } } };
-  await assert.rejects(generatePoem(config, bank, { client }), /LLM request failed \(HTTP 503\)/);
+  } };
+  await assert.rejects(generatePoem(config, bank, { client: ai }), /LLM request failed \(HTTP 503\)/);
   assert.equal(calls, 2);
 });
-
 
 test("readable words map to official IDs with exact forms and distinct tile allocation", () => {
   const tiles = selectPoemWords({ words: ["mountains", "rise", "!"] }, wordBank);

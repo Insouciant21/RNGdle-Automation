@@ -79,9 +79,7 @@ export function normalizeConfig(raw) {
       from: optionalString(raw.inboundAuth?.from),
     },
     llm: {
-      endpoint: requiredString(raw.llm?.endpoint ?? "https://api.deepseek.com", "llm.endpoint").replace(/\/$/, ""),
-      apiKey: optionalString(raw.llm?.apiKey),
-      model: requiredString(raw.llm?.model ?? "deepseek-flash", "llm.model"),
+      model: requiredString(raw.llm?.model ?? "@cf/deepseek-ai/deepseek-v4.1-flash-1214", "llm.model"),
       timeoutMs: 60_000,
       maxTokens: positiveInteger(raw.llm?.maxTokens ?? 16_384, "llm.maxTokens"),
       maxAttempts: positiveInteger(raw.llm?.maxAttempts ?? 3, "llm.maxAttempts"),
@@ -89,15 +87,13 @@ export function normalizeConfig(raw) {
     },
   };
 
-  const llmUrl = new URL(config.llm.endpoint);
-  if (!["http:", "https:"].includes(llmUrl.protocol) || llmUrl.username || llmUrl.password || llmUrl.search || llmUrl.hash) {
-    throw new Error("llm.endpoint must be an HTTP(S) API base URL without credentials, query, or fragment");
+  if (!config.llm.model.startsWith("@cf/")) {
+    throw new Error("llm.model must be a Workers AI model ID starting with @cf/");
   }
-  if (!new Set(["disabled", "enabled", "none", "low", "high", "max"]).has(config.llm.thinking)) {
-    throw new Error("llm.thinking must be disabled, enabled, none, low, high, or max");
+  if (!new Set(["disabled", "none", "low", "high", "max"]).has(config.llm.thinking)) {
+    throw new Error("llm.thinking must be disabled, none, low, high, or max");
   }
   if (config.llm.maxAttempts > 5) throw new Error("llm.maxAttempts must be at most 5");
-  if (config.poem.enabled && !config.llm.apiKey) throw new Error("LLM_API_KEY is required when POEM_ENABLED=true");
 
   try {
     new URL(config.control.publicUrl);

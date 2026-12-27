@@ -26,6 +26,7 @@ test("minimal Worker bindings use defaults and Durable Object storage", async ()
   assert.equal(config.llm.timeoutMs, 60_000);
   assert.equal(config.llm.maxTokens, 16_384);
   assert.equal(config.llm.thinking, "max");
+  assert.equal(config.llm.model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
   assert.equal(config.mail.from, required.MAIL_FROM);
   assert.deepEqual(config.mail.to, [required.MAIL_TO]);
   assert.equal(configToEnv(config).MAIL_FROM, required.MAIL_FROM);
@@ -78,7 +79,7 @@ test("retired bindings no longer affect Worker configuration", async () => {
   assert.equal(config.http.timeoutMs, 45_000);
   assert.equal(config.llm.timeoutMs, 60_000);
   assert.equal(config.schedule.emailRetryMinutes, 1);
-  assert.equal(config.llm.model, "deepseek-flash");
+  assert.equal(config.llm.model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
   assert.equal(config.schedule.pollSeconds, undefined);
   assert.deepEqual(Object.keys(config.control).sort(), ["publicUrl", "sessionDays"]);
   assert.equal(splitWorkerBindings({ SMTP_PASSWORD: "old-password" }).secrets.SMTP_PASSWORD, undefined);
@@ -109,16 +110,26 @@ test("Cloudflare EMAIL binding sends messages without appearing in serialized co
   );
 });
 
-test("poetry uses uppercase LLM bindings and requires a secret when enabled", async () => {
-  await assert.rejects(workerConfig({ ...required, POEM_ENABLED: "true", llm_api_key: "legacy" }), /LLM_API_KEY/);
+test("poetry uses Workers AI model bindings and attaches AI binding without serializing it", async () => {
+  const fakeAI = { run: async () => ({}) };
   const config = await workerConfig({
-    ...required, POEM_ENABLED: "true", LLM_API_KEY: "key", LLM_ENDPOINT: "https://example.com/v1/", LLM_MODEL: "custom-model",
+    ...required, POEM_ENABLED: "true", LLM_MODEL: "@cf/openai/gpt-oss-120b", AI: fakeAI,
   });
-  assert.equal(config.llm.endpoint, "https://example.com/v1");
-  assert.equal(config.llm.model, "custom-model");
-  assert.equal(config.llm.apiKey, "key");
+  assert.equal(config.llm.model, "@cf/openai/gpt-oss-120b");
+  assert.equal(config.llm.ai, fakeAI);
+  assert.equal(Object.keys(config.llm).includes("ai"), false);
+  assert.doesNotMatch(JSON.stringify(config), /"ai"/);
+
+  // Legacy LLM_API_KEY / LLM_ENDPOINT values are ignored, never mapped into config.
+  const withLegacy = await workerConfig({
+    ...required, POEM_ENABLED: "true", LLM_API_KEY: "old-secret", LLM_ENDPOINT: "https://api.deepseek.com",
+  });
+  assert.equal("apiKey" in withLegacy.llm, false);
+  assert.equal("endpoint" in withLegacy.llm, false);
+  assert.equal(splitWorkerBindings({ LLM_API_KEY: "old-secret", LLM_ENDPOINT: "https://x" }).secrets.LLM_API_KEY, undefined);
+
   for (const extra of [
-    { LLM_ENDPOINT: "file:///tmp/model" }, { LLM_ENDPOINT: "https://user:password@example.com" },
-    { LLM_MAX_ATTEMPTS: "6" }, { LLM_THINKING: "maybe" },
+    { LLM_MODEL: "deepseek-flash" },
+    { LLM_MAX_ATTEMPTS: "6" }, { LLM_THINKING: "maybe" }, { LLM_THINKING: "enabled" },
   ]) await assert.rejects(workerConfig({ ...required, ...extra }));
 });

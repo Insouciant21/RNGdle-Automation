@@ -12,8 +12,7 @@ const expectedTextVars = {
   EMAIL_RETRY_MINUTES: "1",
   POEM_ENABLED: "true",
   POEM_RETRY_MINUTES: "10",
-  LLM_ENDPOINT: "https://api.deepseek.com",
-  LLM_MODEL: "deepseek-flash",
+  LLM_MODEL: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
   LLM_MAX_TOKENS: "16384",
   LLM_MAX_ATTEMPTS: "3",
   LLM_THINKING: "max",
@@ -48,6 +47,7 @@ export function verifyBuildOutput(root = projectRoot) {
     env.EMAIL?.type !== "send-email" ||
     env.LOGIN_RATE_LIMITER?.type !== "rate-limit" ||
     env.AUTOMATION?.type !== "durable-object" ||
+    env.AI?.type !== "ai" ||
     !textVarsMatch ||
     built.exports?.Automation?.storage !== "sqlite" ||
     built.unsafe !== undefined

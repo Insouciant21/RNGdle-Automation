@@ -14,8 +14,7 @@ const expectedTextVars = {
   EMAIL_RETRY_MINUTES: "1",
   POEM_ENABLED: "true",
   POEM_RETRY_MINUTES: "10",
-  LLM_ENDPOINT: "https://api.deepseek.com",
-  LLM_MODEL: "deepseek-flash",
+  LLM_MODEL: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
   LLM_MAX_TOKENS: "16384",
   LLM_MAX_ATTEMPTS: "3",
   LLM_THINKING: "max",
@@ -48,6 +47,7 @@ function validWorkerConfig() {
         exportName: "Automation",
       },
       ASSETS: { type: "assets" },
+      AI: { type: "ai", dev: { remote: true } },
       ...Object.fromEntries(
         Object.entries(expectedTextVars).map(([name, value]) => [name, { type: "text", value }]),
       ),
@@ -156,6 +156,7 @@ test("verifyBuildOutput accepts the committed configuration and rejects drift or
     (config) => { config.env.CONTROL_PUBLIC_URL.value = "http://localhost:4321"; },
     (config) => { config.env.EXTRA_LOCAL_VAR = { type: "text", value: "leaked" }; },
     (config) => { config.env.RNGDLE_EMAIL = { type: "text", value: "baked@example.com" }; },
+    (config) => { delete config.env.AI; },
     (config) => { delete config.triggers; },
   ]) {
     const drifted = validWorkerConfig();

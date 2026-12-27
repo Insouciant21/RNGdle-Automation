@@ -1,6 +1,6 @@
-import OpenAI from "openai";
-
 export const POEM_QUALITY_VERSION = 1;
+
+const REASONING_MODEL_PREFIX = "@cf/deepseek-ai/";
 
 export const POEM_RULES = Object.freeze({
   minTiles: 1,
@@ -9,6 +9,47 @@ export const POEM_RULES = Object.freeze({
   punctuationCountsAsTile: true,
   lowercase: true,
 });
+
+const POEM_RESPONSE_FORMAT = {
+  type: "json_schema",
+  json_schema: {
+    name: "poem_words",
+    strict: true,
+    schema: {
+      type: "object",
+      properties: {
+        words: {
+          type: "array",
+          minItems: POEM_RULES.minTiles,
+          maxItems: POEM_RULES.maxTiles,
+          items: { type: "string" },
+        },
+      },
+      required: ["words"],
+      additionalProperties: false,
+    },
+  },
+};
+
+const REVIEW_RESPONSE_FORMAT = {
+  type: "json_schema",
+  json_schema: {
+    name: "poem_review",
+    strict: true,
+    schema: {
+      type: "object",
+      properties: {
+        understandable: { type: "boolean" },
+        naturalEnglish: { type: "boolean" },
+        coherentImage: { type: "boolean" },
+        meaning: { type: "string" },
+        problems: { type: "array", items: { type: "string" } },
+      },
+      required: ["understandable", "naturalEnglish", "coherentImage", "meaning", "problems"],
+      additionalProperties: false,
+    },
+  },
+};
 
 export function filterWordsByBadge(wordBank, badgeId) {
   return wordBank.filter((tile) => tile.badgeId === badgeId);
@@ -135,36 +176,43 @@ function buildReviewMessages(text) {
   ];
 }
 
-function deepSeekThinkingOptions(config) {
-  if (!config.llm.model.startsWith("deepseek-")) return {};
-  const thinking = config.llm.thinking ?? "max";
-  if (thinking === "disabled" || thinking === "none") {
-    return { thinking: { type: "disabled" } };
-  }
-  if (thinking === "enabled") {
-    return { thinking: { type: "enabled" } };
-  }
-  return {
-    thinking: { type: "enabled" },
-    reasoning_effort: thinking,
-  };
+function reasoningOptions(model, thinking) {
+  if (!model.startsWith(REASONING_MODEL_PREFIX)) return {};
+  const level = thinking ?? "max";
+  const effort = level === "disabled" || level === "none" ? "none" : level;
+  return { reasoning_effort: effort };
 }
 
-async function requestJson(sdk, config, messages) {
-  let response;
+async function requestCompletion(ai, config, messages, responseFormat) {
+  if (typeof ai?.run !== "function") throw new Error("Workers AI binding AI is not available");
   try {
-    response = await sdk.chat.completions.create({
-      model: config.llm.model,
+    return await ai.run(config.llm.model, {
       messages,
-      response_format: { type: "json_object" },
-      max_tokens: config.llm.maxTokens,
-      ...deepSeekThinkingOptions(config),
+      response_format: responseFormat,
+      max_completion_tokens: config.llm.maxTokens,
+      ...reasoningOptions(config.llm.model, config.llm.thinking),
+    }, {
+      signal: AbortSignal.timeout(config.llm.timeoutMs),
+      tags: ["rngdle-poem"],
     });
   } catch (error) {
     const status = Number.isInteger(error?.status) ? ` (HTTP ${error.status})` : "";
-    throw new Error(`LLM request failed${status}; check endpoint, credentials, model, and connectivity`);
+    throw new Error(`LLM request failed${status}; check model ID and Workers AI availability`);
   }
-  return response.choices?.[0];
+}
+
+async function requestChoice(ai, config, messages, responseFormat) {
+  const response = await requestCompletion(ai, config, messages, responseFormat);
+  // Never fall back to `response` when `choices` is explicitly present: that would
+  // mask truncation (finish_reason === "length") or refusals.
+  if (response && Array.isArray(response.choices)) return response.choices[0];
+  if (response && typeof response.response === "string") {
+    return { finish_reason: "stop", message: { content: response.response } };
+  }
+  if (response && typeof response.response === "object" && response.response !== null) {
+    return { finish_reason: "stop", message: { content: JSON.stringify(response.response) } };
+  }
+  throw new Error("LLM output was incomplete or refused");
 }
 
 function parseChoice(choice) {
@@ -186,18 +234,12 @@ function validateReview(review) {
 }
 
 export async function generatePoem(config, bank, { client } = {}) {
-  if (!config.llm?.apiKey) throw new Error("Configure LLM_API_KEY before generating a poem");
+  const ai = client ?? config.llm?.ai;
+  if (typeof ai?.run !== "function") throw new Error("Workers AI binding AI is not available");
   if (!bank.wordBank.length) throw new Error("RNGdle returned an empty word bank");
-  const sdk = client ?? new OpenAI({
-    apiKey: config.llm.apiKey,
-    baseURL: config.llm.endpoint,
-    timeout: config.llm.timeoutMs,
-    // The workflow owns transport retries. Avoid multiplying paid requests.
-    maxRetries: 0,
-  });
   const messages = buildPoemMessages(bank);
   for (let attempt = 1; attempt <= config.llm.maxAttempts; attempt += 1) {
-    const choice = await requestJson(sdk, config, messages);
+    const choice = await requestChoice(ai, config, messages, POEM_RESPONSE_FORMAT);
     let tiles, text, failure;
     try {
       tiles = selectPoemWords(parseChoice(choice), bank.wordBank);
@@ -205,7 +247,7 @@ export async function generatePoem(config, bank, { client } = {}) {
     } catch (error) { failure = error; }
     if (!failure) {
       // A separate context sees only the rendered poem, not a rationale that could excuse nonsense.
-      const reviewChoice = await requestJson(sdk, config, buildReviewMessages(text));
+      const reviewChoice = await requestChoice(ai, config, buildReviewMessages(text), REVIEW_RESPONSE_FORMAT);
       try { validateReview(parseChoice(reviewChoice)); }
       catch (error) { failure = error; }
       if (!failure) return { tiles, text, model: config.llm.model, qualityVersion: POEM_QUALITY_VERSION };

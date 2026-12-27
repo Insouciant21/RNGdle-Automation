@@ -14,8 +14,6 @@ const ENV_FIELDS = [
   ["RETURN_LIKES_POLL_MINUTES", ["likes", "pollMinutes"]],
   ["RETURN_LIKES_MAX_PER_DAY", ["likes", "maxPerDay"]],
   ["RETURN_LIKES_LOOKBACK_DAYS", ["likes", "lookbackDays"]],
-  ["LLM_ENDPOINT", ["llm", "endpoint"]],
-  ["LLM_API_KEY", ["llm", "apiKey"], true],
   ["LLM_MODEL", ["llm", "model"]],
   ["LLM_MAX_TOKENS", ["llm", "maxTokens"]],
   ["LLM_MAX_ATTEMPTS", ["llm", "maxAttempts"]],
@@ -83,6 +81,12 @@ export async function workerConfig(env, storage) {
   if (env.EMAIL && typeof env.EMAIL.send === "function") {
     Object.defineProperty(config.mail, "send", {
       value: (message) => env.EMAIL.send(message),
+      enumerable: false,
+    });
+  }
+  if (env.AI && typeof env.AI.run === "function") {
+    Object.defineProperty(config.llm, "ai", {
+      value: env.AI,
       enumerable: false,
     });
   }

@@ -10,8 +10,7 @@ const runtimeVars = {
   EMAIL_RETRY_MINUTES: "1",
   POEM_ENABLED: "true",
   POEM_RETRY_MINUTES: "10",
-  LLM_ENDPOINT: "https://api.deepseek.com",
-  LLM_MODEL: "deepseek-flash",
+  LLM_MODEL: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
   LLM_MAX_TOKENS: "16384",
   LLM_MAX_ATTEMPTS: "3",
   LLM_THINKING: "max",
@@ -44,6 +43,7 @@ export default defineConfig(({ mode, isPreview }) => {
       exportName: "Automation",
     }),
     ASSETS: bindings.assets(),
+    AI: bindings.ai({ dev: { remote: true } }),
     ...Object.fromEntries(
       Object.entries(runtimeVars).map(([name, value]) => [name, bindings.text(value)]),
     ),
@@ -52,7 +52,7 @@ export default defineConfig(({ mode, isPreview }) => {
   // Only `astro dev` merges .dev.vars. `cf build` without --mode also passes
   // mode "development", so require NODE_ENV !== "production" as well.
   if (!isPreview && mode === "development" && process.env.NODE_ENV !== "production") {
-    const resourceBindings = new Set(["EMAIL", "LOGIN_RATE_LIMITER", "AUTOMATION", "ASSETS"]);
+    const resourceBindings = new Set(["EMAIL", "LOGIN_RATE_LIMITER", "AUTOMATION", "ASSETS", "AI"]);
     for (const [name, value] of Object.entries(readLocalDevVars())) {
       if (resourceBindings.has(name)) continue;
       env[name] = bindings.text(value);

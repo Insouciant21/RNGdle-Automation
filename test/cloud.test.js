@@ -247,7 +247,7 @@ test("individual environment variables round-trip through the config and missing
   assert.equal(config.timezone, fixtureConfig.timezone);
   assert.equal(config.schedule.retryMinutes, fixtureConfig.schedule.retryMinutes);
   assert.equal(config.schedule.emailRetryMinutes, fixtureConfig.schedule.emailRetryMinutes);
-  assert.equal(config.llm.apiKey, fixtureConfig.llm.apiKey);
+  assert.equal(config.llm.model, fixtureConfig.llm.model);
   assert.equal(config.mail.from, fixtureConfig.mail.from);
   assert.deepEqual(config.mail.to, fixtureConfig.mail.to);
   assert.equal(config.likes.pollMinutes, fixtureConfig.likes.pollMinutes);
