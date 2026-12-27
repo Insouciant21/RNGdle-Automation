@@ -7,11 +7,10 @@ test-results/
 npm-debug.log*
 .astro/
 .wrangler/
+.cloudflare/
 dist/
 .dev.vars
 .dev.vars.*
 !.dev.vars.example
 playwright-report/
 backups/
-wrangler.production.jsonc
-wrangler.workers-build.jsonc

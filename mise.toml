@@ -48,15 +48,9 @@ depends = ["install"]
 run = "pnpm run ci:build"
 
 [tasks.deploy]
-description = "Rebuild with the selected Wrangler config and deploy"
+description = "Rebuild with cloudflare.config.ts and deploy via cf CLI"
 depends = ["install"]
 run = "pnpm run deploy"
-raw = true
-
-[tasks."deploy:production"]
-description = "Rebuild with the local production configuration and deploy"
-depends = ["install"]
-run = "pnpm run deploy:production"
 raw = true
 
 [tasks.cloudflare]
@@ -65,8 +59,8 @@ depends = ["install"]
 run = "pnpm run cloudflare"
 raw = true
 
-[tasks.wrangler]
-description = "Run Wrangler with the project toolchain"
+[tasks.cf]
+description = "Run cf CLI with the project toolchain"
 depends = ["install"]
-run = "pnpm exec wrangler"
+run = "pnpm exec cf"
 raw = true

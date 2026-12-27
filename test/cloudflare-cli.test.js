@@ -10,7 +10,6 @@ import test from "node:test";
 test("Worker initialization uses .dev.vars, keeps credentials private, and ignores .env", async (context) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-init-test-"));
   context.after(() => fs.rm(directory, { recursive: true, force: true }));
-  await fs.copyFile(new URL("../wrangler.jsonc", import.meta.url), path.join(directory, "wrangler.jsonc"));
   await fs.copyFile(new URL("../.dev.vars.example", import.meta.url), path.join(directory, ".dev.vars"));
   await fs.writeFile(path.join(directory, ".env"), "SMTP_PASSWORD=unused-legacy-password\n");
   const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
@@ -40,4 +39,46 @@ test("Worker initialization uses .dev.vars, keeps credentials private, and ignor
   assert.equal(variables.ADMIN_TOKEN, credentials.token);
   assert.equal(variables.CONFIG_JSON, undefined);
   assert.equal(variables.CONTROL_PASSWORD, "replace-with-control-password");
+});
+
+test("Remote secrets upload invokes cf workers secrets bulk-edit via private file, never argv", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-secrets-test-"));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const bin = path.join(directory, "bin");
+  await fs.mkdir(bin);
+  await fs.copyFile(new URL("../.dev.vars.example", import.meta.url), path.join(directory, ".dev.vars"));
+  await fs.writeFile(path.join(bin, "pnpm"), `#!/usr/bin/env node
+import fs from "node:fs";
+const args = process.argv.slice(2);
+fs.appendFileSync("commands.jsonl", JSON.stringify(args) + "\\n");
+const fileIndex = args.indexOf("--file");
+if (args.includes("bulk-edit") && fileIndex !== -1) {
+  fs.writeFileSync("uploaded.json", fs.readFileSync(args[fileIndex + 1], "utf8"));
+  process.stdout.write(JSON.stringify({ ok: true }));
+}
+`, { mode: 0o755 });
+
+  const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
+  const env = {
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    ADMIN_CREDENTIALS: path.join(directory, "credentials.json"),
+    CLOUDFLARE_WORKER_NAME: "custom-worker",
+  };
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], { cwd: directory, env, encoding: "utf8" });
+  const init = run("init", "https://control.example.com");
+  assert.equal(init.status, 0, init.stderr);
+
+  const upload = run("secrets");
+  assert.equal(upload.status, 0, upload.stderr);
+  assert.match(upload.stdout, /custom-worker/);
+
+  const commands = (await fs.readFile(path.join(directory, "commands.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+  assert.equal(commands.length, 1);
+  assert.deepEqual(commands[0].slice(0, 6), ["exec", "cf", "workers", "secrets", "bulk-edit", "--worker"]);
+  assert.equal(commands[0][6], "custom-worker");
+  assert.doesNotMatch(commands[0].join(" "), /replace-with-control-password/);
+
+  const uploaded = JSON.parse(await fs.readFile(path.join(directory, "uploaded.json"), "utf8"));
+  assert.deepEqual(uploaded.secrets.CONTROL_PASSWORD, { type: "secret_text", text: "replace-with-control-password" });
+  assert.deepEqual(uploaded.secrets.RNGDLE_EMAIL, { type: "secret_text", text: "player@example.com" });
 });

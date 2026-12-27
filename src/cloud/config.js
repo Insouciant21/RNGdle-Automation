@@ -92,8 +92,8 @@ export async function workerConfig(env, storage) {
 
 // Inverse of rawFromEnv for tooling and tests: flattens a validated config
 // into the individual variable names. CONTROL_PUBLIC_URL is deliberately
-// excluded because wrangler.jsonc already declares it as a plain var and a
-// same-named secret would collide on deploy.
+// excluded because it is a plain-text var in cloudflare.config.ts and must
+// never collide with a same-named secret.
 export function configToEnv(config) {
   const vars = {};
   for (const [name, path] of ENV_FIELDS) {

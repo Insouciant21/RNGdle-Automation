@@ -31,22 +31,22 @@ async function localVariables() {
 }
 function run(program, values, options = {}) {
   const result = spawnSync(program, values, { encoding: "utf8", ...options });
-  if (result.status !== 0) throw new Error(result.stderr || result.error?.message || `${program} failed`);
+  if (result.status !== 0) throw new Error(result.stderr || result.stdout || result.error?.message || `${program} failed`);
   return result.stdout;
 }
-async function cf(resource, options = {}) {
-  let token = process.env.CLOUDFLARE_API_TOKEN;
-  if (!token) {
-    const source = await fs.readFile(path.join(os.homedir(), ".config/.wrangler/config/default.toml"), "utf8");
-    token = source.match(/^oauth_token\s*=\s*"([^"]+)"/m)?.[1];
+function cfCli(...values) {
+  return JSON.parse(run("pnpm", ["exec", "cf", ...values, "--quiet"], { env: process.env }));
+}
+async function uploadSecrets(secrets, workerName) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-secrets-"));
+  try {
+    const file = path.join(directory, "secrets.json");
+    const body = { secrets: Object.fromEntries(Object.entries(secrets).map(([key, value]) => [key, { type: "secret_text", text: value }])) };
+    await fs.writeFile(file, JSON.stringify(body), { mode: 0o600 });
+    return run("pnpm", ["exec", "cf", "workers", "secrets", "bulk-edit", "--worker", workerName, "--file", file, "--quiet"], { env: process.env });
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
   }
-  if (!token) throw new Error("Run pnpm exec wrangler login first");
-  const response = await fetch(`https://api.cloudflare.com/client/v4${resource}`, {
-    ...options, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-  });
-  const data = await response.json();
-  if (!data.success) throw new Error(`Cloudflare API ${response.status}: ${JSON.stringify(data.errors)}`);
-  return data.result;
 }
 async function endpoint(action, method = "GET", payload) {
   const credentials = await read(credentialsPath);
@@ -63,8 +63,7 @@ async function endpoint(action, method = "GET", payload) {
 }
 
 if (command === "init") {
-  const template = await read("wrangler.jsonc");
-  const variables = { ...template.vars, ...await localVariables() };
+  const variables = await localVariables();
   if (!isControlPasswordConfigured(variables.CONTROL_PASSWORD)) throw new Error("Set CONTROL_PASSWORD in .dev.vars (8–512 characters)");
   const publicUrl = args[0] ?? variables.CONTROL_PUBLIC_URL;
   if (!publicUrl) throw new Error("Usage: pnpm cloudflare:init https://your-worker-name.your-subdomain.workers.dev");
@@ -103,14 +102,15 @@ if (command === "init") {
     console.log("Local Worker secrets saved to .dev.vars");
   } else {
     const { secrets } = splitWorkerBindings(bindings);
-    console.log(run("pnpm", ["exec", "wrangler", "secret", "bulk"], { input: JSON.stringify(secrets) }));
-    console.log("Secrets uploaded; non-secret variables are preserved via keep_vars=true in Wrangler.");
+    const workerName = process.env.CLOUDFLARE_WORKER_NAME || "rngdle-automation";
+    await uploadSecrets(secrets, workerName);
+    console.log(`Secrets uploaded to ${workerName}; plain-text variables and other secrets are unchanged.`);
   }
 } else if (command === "origin") {
   const credentials = await read(credentialsPath);
   credentials.origin = args[0];
   await privateFile(credentialsPath, credentials);
-  console.log(`Migration origin: ${credentials.origin}`);
+  console.log(`Admin origin: ${credentials.origin}`);
 } else if (command === "import") {
   if (!args[0]) throw new Error("Usage: pnpm cloudflare import <backup.json>");
   console.log(JSON.stringify(await endpoint("import", "POST", await read(args[0]))));
@@ -128,20 +128,24 @@ if (command === "init") {
   const zoneName = process.env.CLOUDFLARE_ZONE_NAME;
   const hostname = process.env.CONTROL_HOSTNAME;
   if (!account || !zoneName || !hostname) throw new Error("Set CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_ZONE_NAME, and CONTROL_HOSTNAME before preflight");
-  const zones = await cf(`/zones?name=${encodeURIComponent(zoneName)}`);
-  const domains = await cf(`/accounts/${account}/workers/domains`);
+  const zones = cfCli("zones", "list", "--name", zoneName, "--per-page", "100");
+  const workers = cfCli("workers", "list", "--per-page", "100");
   let subscriptions = [];
   let subscriptionAccess = true;
-  try { subscriptions = await cf(`/accounts/${account}/subscriptions`); }
+  try { subscriptions = cfCli("accounts", "subscriptions", "get", "--per-page", "100"); }
   catch { subscriptionAccess = false; }
-  const subdomain = await cf(`/accounts/${account}/workers/subdomain`);
   const zone = zones[0];
-  const routes = await cf(`/zones/${zone.id}/workers/routes`);
   let dns = [];
   let dnsAccess = true;
-  try { dns = await cf(`/zones/${zone.id}/dns_records?name=${encodeURIComponent(hostname)}`); }
+  try { dns = zone ? cfCli("dns", "records", "list", "--zone", zone.id, "--name", hostname, "--per-page", "100") : []; }
   catch { dnsAccess = false; }
-  const domain = domains.filter((entry) => entry.hostname === hostname);
+  const domain = workers
+    .flatMap((worker) => (worker.references?.domains ?? []).map((entry) => ({ ...entry, service: worker.name })))
+    .filter((entry) => entry.hostname === hostname);
+  const sampleSubdomainUrl = workers.find((worker) => worker.subdomain?.url)?.subdomain.url;
+  const subdomainSuffix = sampleSubdomainUrl ? new URL(sampleSubdomainUrl).hostname.split(".").slice(1).join(".") : undefined;
+  const subdomain = subdomainSuffix ? { subdomain: subdomainSuffix, url: `https://${hostname}.${subdomainSuffix}` } : {};
+  const routes = domain.map((entry) => ({ pattern: `${entry.hostname}/*`, hostname: entry.hostname, script: entry.service, custom_domain: true }));
   await privateFile("data/cloudflare-preflight.json", { account, zone, domain, subscriptions, subdomain, dns, routes });
   console.log(JSON.stringify({ account, zone: zone?.name, zoneId: zone?.id, existingWorkerDomains: domain,
     subdomain: subdomain.subdomain, subscriptionAccess, dnsAccess, existingRoutes: routes,

@@ -3,82 +3,223 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { configPath, readConfig } from "../scripts/lib/deployment-config.mjs";
+import configFn from "../cloudflare.config.ts";
+import { projectRoot, verifyBuildOutput } from "../scripts/deploy.mjs";
 
-const rootConfig = JSON.parse(await fs.readFile(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
+const expectedTextVars = {
+  CONTROL_PUBLIC_URL: "https://rngdle.moeblue.top",
+  CONTROL_SESSION_DAYS: "7",
+  RETRY_MINUTES: "10",
+  EMAIL_RETRY_MINUTES: "1",
+  POEM_ENABLED: "true",
+  POEM_RETRY_MINUTES: "10",
+  LLM_ENDPOINT: "https://api.deepseek.com",
+  LLM_MODEL: "deepseek-flash",
+  LLM_MAX_TOKENS: "16384",
+  LLM_MAX_ATTEMPTS: "3",
+  LLM_THINKING: "max",
+  RETURN_LIKES_ENABLED: "true",
+  RETURN_LIKES_POLL_MINUTES: "60",
+  RETURN_LIKES_MAX_PER_DAY: "10",
+  RETURN_LIKES_LOOKBACK_DAYS: "7",
+};
 
-test("standard wrangler template keeps dashboard vars and omits routes", () => {
-  assert.equal(rootConfig.keep_vars, true);
-  assert.equal(rootConfig.vars, undefined);
-  assert.equal(rootConfig.routes, undefined);
-  assert.equal(rootConfig.env, undefined);
-  assert.equal(rootConfig.workers_dev, false);
-  assert.deepEqual(rootConfig.send_email, [{ name: "EMAIL" }]);
+function validWorkerConfig() {
+  return {
+    name: "rngdle-automation",
+    domains: ["rngdle.moeblue.top"],
+    workersDev: false,
+    previewUrls: false,
+    triggers: [{ type: "scheduled", schedule: "5 * * * *" }],
+    env: {
+      EMAIL: {
+        type: "send-email",
+        allowedSenderAddresses: ["rngdle-automation@notify.moeblue.top"],
+      },
+      LOGIN_RATE_LIMITER: {
+        type: "rate-limit",
+        namespace: "1001",
+        simple: { limit: 10, period: 60 },
+      },
+      AUTOMATION: {
+        type: "durable-object",
+        worker: "rngdle-automation",
+        exportName: "Automation",
+      },
+      ASSETS: { type: "assets" },
+      ...Object.fromEntries(
+        Object.entries(expectedTextVars).map(([name, value]) => [name, { type: "text", value }]),
+      ),
+    },
+    exports: { Automation: { type: "durable-object", storage: "sqlite" } },
+  };
+}
+
+test("cloudflare.config.ts declares committed production vars, domains, and resources without unsafe metadata", async () => {
+  const { worker } = await configFn({ mode: "production", isPreview: false });
+  assert.equal(worker.name, "rngdle-automation");
+  assert.equal(worker.entrypoint, "src/worker.js");
+  assert.deepEqual(worker.domains, ["rngdle.moeblue.top"]);
+  assert.equal(worker.workersDev, false);
+  assert.equal(worker.previewUrls, false);
+  assert.deepEqual(worker.triggers, [{ type: "scheduled", schedule: "5 * * * *" }]);
+  assert.deepEqual(worker.exports, { Automation: { type: "durable-object", storage: "sqlite" } });
+  assert.equal(worker.unsafe, undefined);
+  assert.deepEqual(worker.env, validWorkerConfig().env);
 });
 
-test("private file presence does not silently select production config", async (context) => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-config-"));
+test("cloudflare.config.ts merges .dev.vars only for local dev and never overrides resource bindings", async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-cf-config-test-"));
   context.after(() => fs.rm(root, { recursive: true, force: true }));
-  await fs.writeFile(path.join(root, "wrangler.production.jsonc"), "{}");
-  assert.equal(configPath({}, root), path.join(root, "wrangler.jsonc"));
-  assert.equal(configPath({ RNGDLE_CONFIG: "wrangler.production.jsonc" }, root), path.join(root, "wrangler.production.jsonc"));
-  assert.equal(configPath({ CLOUDFLARE_WRANGLER_CONFIG: "wrangler.production.jsonc" }, root), path.join(root, "wrangler.production.jsonc"));
-  assert.throws(() => readConfig(path.join(root, "missing.jsonc")), /ENOENT/);
+  await fs.writeFile(
+    path.join(root, ".dev.vars"),
+    [
+      "CONTROL_PUBLIC_URL=http://localhost:4321",
+      "POEM_ENABLED=false",
+      "CONTROL_PASSWORD=local-password",
+      "EMAIL=should-not-override",
+      "AUTOMATION=should-not-override",
+    ].join("\n") + "\n",
+  );
+  await fs.writeFile(
+    path.join(root, ".env"),
+    "CONTROL_PUBLIC_URL=http://bad.example.com\nSMTP_PASSWORD=should-never-appear\n",
+  );
+
+  const previousCwd = process.cwd();
+  const previousNodeEnv = process.env.NODE_ENV;
+  context.after(() => {
+    process.chdir(previousCwd);
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+  });
+
+  process.chdir(root);
+  try {
+    process.env.NODE_ENV = "development";
+    const dev = (await configFn({ mode: "development", isPreview: false })).worker;
+    assert.deepEqual(dev.env.CONTROL_PUBLIC_URL, { type: "text", value: "http://localhost:4321" });
+    assert.deepEqual(dev.env.POEM_ENABLED, { type: "text", value: "false" });
+    assert.deepEqual(dev.env.CONTROL_PASSWORD, { type: "text", value: "local-password" });
+    assert.equal(dev.env.SMTP_PASSWORD, undefined);
+    assert.equal(dev.env.EMAIL.type, "send-email");
+    assert.deepEqual(dev.env.AUTOMATION, validWorkerConfig().env.AUTOMATION);
+
+    process.env.NODE_ENV = "production";
+    const guardedBuild = (await configFn({ mode: "development", isPreview: false })).worker;
+    assert.deepEqual(guardedBuild.env.CONTROL_PUBLIC_URL, {
+      type: "text",
+      value: expectedTextVars.CONTROL_PUBLIC_URL,
+    });
+    assert.equal(guardedBuild.env.CONTROL_PASSWORD, undefined);
+
+    delete process.env.NODE_ENV;
+    const prod = (await configFn({ mode: "production", isPreview: false })).worker;
+    assert.deepEqual(prod.env.CONTROL_PUBLIC_URL, {
+      type: "text",
+      value: expectedTextVars.CONTROL_PUBLIC_URL,
+    });
+    assert.equal(prod.env.CONTROL_PASSWORD, undefined);
+
+    const preview = (await configFn({ mode: "development", isPreview: true })).worker;
+    assert.deepEqual(preview.env.CONTROL_PUBLIC_URL, {
+      type: "text",
+      value: expectedTextVars.CONTROL_PUBLIC_URL,
+    });
+    assert.equal(preview.env.CONTROL_PASSWORD, undefined);
+  } finally {
+    process.chdir(previousCwd);
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+  }
 });
 
-test("CI JSON config is explicitly materialized and conflicting selectors fail", async (context) => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-config-"));
-  context.after(() => fs.rm(root, { recursive: true, force: true }));
-  const config = { name: "ci-instance", keep_vars: true };
-  const file = configPath({ RNGDLE_CONFIG_JSON: JSON.stringify(config) }, root);
-  assert.deepEqual(readConfig(file), config);
-  assert.throws(() => configPath({ RNGDLE_CONFIG: file, RNGDLE_CONFIG_JSON: "{}" }, root), /only one/);
+test("verifyBuildOutput accepts the committed configuration and rejects drift or unsafe metadata", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-verify-test-"));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const workerDir = path.join(directory, ".cloudflare/output/v1/workers/default");
+  const configPath = path.join(workerDir, "worker.config.json");
+  const write = async (value) => {
+    await fs.mkdir(workerDir, { recursive: true });
+    await fs.writeFile(configPath, JSON.stringify(value));
+  };
+
+  assert.throws(() => verifyBuildOutput(directory), /Build did not produce/);
+
+  await write(validWorkerConfig());
+  assert.doesNotThrow(() => verifyBuildOutput(directory));
+
+  for (const mutate of [
+    (config) => { config.domains = ["wrong.example.com"]; },
+    (config) => { config.unsafe = { metadata: { keep_bindings: ["plain_text"] } }; },
+    (config) => { config.env.CONTROL_PUBLIC_URL.value = "http://localhost:4321"; },
+    (config) => { config.env.EXTRA_LOCAL_VAR = { type: "text", value: "leaked" }; },
+    (config) => { config.env.RNGDLE_EMAIL = { type: "text", value: "baked@example.com" }; },
+    (config) => { delete config.triggers; },
+  ]) {
+    const drifted = validWorkerConfig();
+    mutate(drifted);
+    await write(drifted);
+    assert.throws(() => verifyBuildOutput(directory), /does not match/);
+  }
+
+  await write(validWorkerConfig());
+  assert.equal(projectRoot, path.resolve(import.meta.dirname, ".."));
 });
 
-test("deploy script always rebuilds with selected config before deploying and rejects mismatched build output", async (context) => {
+test("deploy script runs cf build, verifies Build Output, and deploys with --prebuilt", async (context) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-deploy-test-"));
   context.after(() => fs.rm(directory, { recursive: true, force: true }));
   const bin = path.join(directory, "bin");
   await fs.mkdir(bin);
-  await fs.mkdir(path.join(directory, "scripts/lib"), { recursive: true });
+  await fs.mkdir(path.join(directory, "scripts"), { recursive: true });
   await fs.copyFile(new URL("../scripts/deploy.mjs", import.meta.url), path.join(directory, "scripts/deploy.mjs"));
-  await fs.copyFile(new URL("../scripts/lib/deployment-config.mjs", import.meta.url), path.join(directory, "scripts/lib/deployment-config.mjs"));
-  await fs.writeFile(path.join(directory, "wrangler.jsonc"), JSON.stringify(rootConfig));
-  const production = { ...rootConfig, workers_dev: false, routes: [{ pattern: "control.example.com", custom_domain: true }] };
-  await fs.writeFile(path.join(directory, "wrangler.production.jsonc"), JSON.stringify(production));
 
   await fs.writeFile(path.join(bin, "pnpm"), `#!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
 const args = process.argv.slice(2);
-const selected = process.env.RNGDLE_CONFIG;
-fs.appendFileSync("commands.jsonl", JSON.stringify({ args, selected }) + "\\n");
-if (args[0] === "run" && args[1] === "build") {
+fs.appendFileSync("commands.jsonl", JSON.stringify(args) + "\\n");
+if (args[0] === "exec" && args[1] === "cf" && args[2] === "build") {
   if (process.env.FAIL_BUILD === "true") process.exit(17);
-  fs.mkdirSync("dist/server", { recursive: true });
-  const reported = process.env.MISMATCH_OUTPUT === "true" ? path.resolve("wrangler.jsonc") : selected;
-  fs.writeFileSync("dist/server/wrangler.json", JSON.stringify({ ...JSON.parse(fs.readFileSync(selected, "utf8")), userConfigPath: reported }));
+  const config = ${JSON.stringify(validWorkerConfig())};
+  if (process.env.MISMATCH_OUTPUT === "true") config.domains = ["wrong.example.com"];
+  const dir = ".cloudflare/output/v1/workers/default";
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "worker.config.json"), JSON.stringify(config));
 }
 `, { mode: 0o755 });
 
   const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
-  for (const name of ["RNGDLE_CONFIG", "RNGDLE_CONFIG_JSON", "CLOUDFLARE_WRANGLER_CONFIG"]) delete env[name];
   const script = path.join(directory, "scripts/deploy.mjs");
-  const run = (args, extra = {}) => spawnSync(process.execPath, [script, ...args], { cwd: directory, env: { ...env, ...extra }, encoding: "utf8" });
+  const run = (args, extra = {}) =>
+    spawnSync(process.execPath, [script, ...args], { cwd: directory, env: { ...env, ...extra }, encoding: "utf8" });
+  const recorded = async () =>
+    (await fs.readFile(path.join(directory, "commands.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
 
-  const success = run(["--config", "wrangler.production.jsonc", "--", "--dry-run"]);
+  const success = run(["--", "--dry-run"]);
   assert.equal(success.status, 0, success.stderr);
-  const commands = (await fs.readFile(path.join(directory, "commands.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
-  assert.deepEqual(commands.map((entry) => entry.args), [
-    ["run", "build"],
-    ["exec", "wrangler", "deploy", "--config", path.join(directory, "dist/server/wrangler.json"), "--dry-run"],
+  assert.deepEqual(await recorded(), [
+    ["exec", "cf", "build"],
+    ["exec", "cf", "deploy", "--prebuilt", "--dry-run"],
   ]);
-  assert.equal(commands[0].selected, path.join(directory, "wrangler.production.jsonc"));
 
+  await fs.rm(path.join(directory, "commands.jsonl"));
+  const prodRun = run([]);
+  assert.equal(prodRun.status, 0, prodRun.stderr);
+  assert.deepEqual(await recorded(), [
+    ["exec", "cf", "build"],
+    ["exec", "cf", "deploy", "--prebuilt"],
+  ]);
+
+  await fs.rm(path.join(directory, "commands.jsonl"));
   assert.equal(run([], { FAIL_BUILD: "true" }).status, 17);
-  const mismatch = run(["--config", "wrangler.production.jsonc"], { MISMATCH_OUTPUT: "true" });
+  assert.deepEqual(await recorded(), [["exec", "cf", "build"]]);
+
+  await fs.rm(path.join(directory, "commands.jsonl"));
+  const mismatch = run([], { MISMATCH_OUTPUT: "true" });
   assert.notEqual(mismatch.status, 0);
-  assert.match(mismatch.stderr, /does not match the selected Wrangler config/);
+  assert.match(mismatch.stderr, /does not match the committed cloudflare\.config\.ts/);
+  assert.deepEqual(await recorded(), [["exec", "cf", "build"]]);
 });
