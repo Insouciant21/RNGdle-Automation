@@ -690,13 +690,10 @@ function setupSettings() {
   const inputs = () => Array.from(form.querySelectorAll("[data-setting-input]"));
 
   const updateRowSource = (name, field) => {
-    const tag = form.querySelector(`[data-setting-source="${name}"]`);
     const reset = form.querySelector(`[data-setting-reset="${name}"]`);
+    const meta = reset?.closest(".settings-row")?.querySelector(".settings-meta");
     const effective = field?.source === "override";
-    if (tag) {
-      tag.textContent = effective ? "Custom" : "Default";
-      tag.classList.toggle("active", effective);
-    }
+    if (meta) meta.hidden = !effective;
     if (reset) reset.hidden = !effective;
     const defaultLabel = form.querySelector(`[data-setting-default="${name}"]`);
     if (defaultLabel && field) {

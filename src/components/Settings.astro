@@ -36,10 +36,7 @@ const groupFields = (key) => Object.entries(fields ?? {})
               <div class="settings-copy">
                 <label class="settings-label" for={`setting-${name}`}>{field.label}</label>
                 <p class="settings-desc">{field.description}</p>
-                <p class="settings-meta">
-                  <span class={`tag settings-source-tag ${field.source === 'override' ? 'active' : ''}`} data-setting-source={name}>
-                    {field.source === 'override' ? 'Custom' : 'Default'}
-                  </span>
+                <p class="settings-meta" hidden={field.source !== 'override'}>
                   <span class="settings-default" data-setting-default={name}>
                     Default: {typeof field.baseValue === 'boolean' ? (field.baseValue ? 'On' : 'Off') : String(field.baseValue)}
                   </span>
@@ -58,7 +55,7 @@ const groupFields = (key) => Object.entries(fields ?? {})
                     {field.unit && <span class="settings-unit">{field.unit}</span>}
                   </div>
                 )}
-                <button class="button quiet settings-reset" type="button" data-setting-reset={name} hidden={field.source !== 'override'}>Reset</button>
+                <button class="button quiet settings-reset" type="button" data-setting-reset={name} data-setting-source={name} hidden={field.source !== 'override'}>Reset</button>
               </div>
             </div>
           ))}

@@ -86,9 +86,10 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   await page.locator('input[name="POEM_ENABLED"]').uncheck();
   await page.getByRole("button", { name: "Save settings", exact: true }).click();
   await expect(page.locator("#settings-feedback")).toContainText("Settings saved");
-  await expect(page.locator('[data-setting-source="POEM_ENABLED"]')).toHaveText("Custom");
+  await expect(page.locator('[data-setting-row="POEM_ENABLED"] .settings-meta')).toBeVisible();
+  await expect(page.locator('[data-setting-row="POEM_ENABLED"] .settings-meta')).toContainText("Default: On");
   await page.locator('[data-setting-row="POEM_ENABLED"] [data-setting-reset="POEM_ENABLED"]').click();
-  await expect(page.locator('[data-setting-source="POEM_ENABLED"]')).toHaveText("Default");
+  await expect(page.locator('[data-setting-row="POEM_ENABLED"] .settings-meta')).toBeHidden();
   await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished)));
   await page.screenshot({ path: "test-results/control-auth.png" });
   await page.getByRole("link", { name: "Logs", exact: true }).click();
