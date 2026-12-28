@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseEnv } from "node:util";
 
-const runtimeVars = {
+export const runtimeVars = {
   CONTROL_PUBLIC_URL: "https://rngdle.moeblue.top",
   CONTROL_SESSION_DAYS: "7",
   RETRY_MINUTES: "10",

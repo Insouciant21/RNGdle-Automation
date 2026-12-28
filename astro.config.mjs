@@ -9,5 +9,8 @@ export default defineConfig({
   vite: { envDir: false },
   adapter: cloudflare({
     imageService: "passthrough",
+    // Workers AI has no local simulator: only `astro dev` opts into remote
+    // bindings, never build prerendering, preview, or `cf build`.
+    remoteBindings: process.argv.slice(2)[0] === "dev" && process.env.NODE_ENV !== "production",
   }),
 });

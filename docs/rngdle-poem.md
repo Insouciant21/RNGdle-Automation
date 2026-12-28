@@ -78,31 +78,29 @@ Next-Action: 409a75baa9c4fca99f605d7ddc6021fe422e0cea7f
 
 程序把词语与精确变形匹配到互不重复的官方词块，校验数量与变形白名单，再渲染文本。随后发起独立审读请求：审读上下文只提供诗歌，不提供数字、徽章或作者解释，避免替不通顺的句子牵强附会。审读必须返回 `understandable`、`naturalEnglish`、`coherentImage` 三项布尔值、简短释义 `meaning` 和问题列表 `problems`；三项均为真、有释义且问题列表为空才可提交。审读输出缺失、截断或格式不合法同样不予通过。
 
-词块或审读不通过时，把被拒文本与具体问题反馈给生成模型，最多生成 `LLM_MAX_ATTEMPTS` 轮（默认三轮，每轮最多一次生成、一次审读，共六次请求）。次数耗尽后保留失败状态，交给工作流稍后重试，不提交未通过审读的文本。网络错误不在 SDK 内重复重试。审读仍由 LLM 完成，能减少无意义输出，不能保证文学质量。
+词块或审读不通过时，把被拒文本与具体问题反馈给生成模型，最多生成 `LLM_MAX_ATTEMPTS` 轮（默认三轮，每轮最多一次生成、一次审读，共六次请求）。次数耗尽后保留失败状态，交给工作流稍后重试，不提交未通过审读的文本。传输层错误（请求失败、SSE `error` 事件、无完成标志的提前 EOF）不在轮内重试，直接交给工作流稍后重试。审读仍由 LLM 完成，能减少无意义输出，不能保证文学质量。
 
 
 工作流为 `roll → poem_pending → email_pending → success`。草稿在提交前写入 Durable Object；重试先读取网站已有诗歌，再复用相同 roll、游戏日期、词库和审读版本的草稿。旧版未审读草稿会重新生成；通过审读的草稿在提交失败后可复用。邮件失败只重试邮件，不重新生成或提交。已有人工诗歌直接复用。
 
-诗歌也显示在 Control 概览和结果邮件中。控制台显示作诗次数与下次重试时间；LLM 密钥不通过管理 API 返回。
+诗歌也显示在 Control 概览和结果邮件中。控制台显示作诗次数与下次重试时间；模型凭证由 Cloudflare Workers AI 绑定内部管理，不涉及外部 API 密钥。
 
-## DeepSeek 配置
+## Workers AI 配置
 
-使用 [OpenAI 官方 JavaScript SDK](https://developers.openai.com/api/docs/libraries)，调用 DeepSeek 的 OpenAI 兼容 Chat Completions。
+通过 Worker 的 `AI` 绑定（`cloudflare.config.ts` 中 `bindings.ai({ dev: { remote: true } })`）直接调用 Cloudflare Workers AI，不使用 `openai` SDK、也不需要 `LLM_API_KEY` 或 `LLM_ENDPOINT`（旧环境变量会被忽略且不会上传为 Secret）。默认模型为 `@cf/deepseek-ai/deepseek-v4.1-flash-1214`，通过 `response_format: { type: "json_schema", json_schema: { strict: true, ... } }` 约束 JSON 输出，`reasoning_effort` 由 `LLM_THINKING` 控制（`disabled`/`none` 映射为 `none`）。
 
-根据 [DeepSeek JSON Output 文档](https://api-docs.deepseek.com/guides/json_mode/)，默认模型使用 `deepseek-flash`，base URL 使用 `https://api.deepseek.com`，请求开启 `response_format: {"type":"json_object"}`。根据 [Thinking Mode 文档](https://api-docs.deepseek.com/guides/thinking_mode/)，本任务默认开启思考模式并传入 `reasoning_effort: "max"`（`thinking: {"type":"enabled"}`），输出上限设为 `16384` 以兼顾推理与最终 JSON 输出。
+请求以流式（`stream: true`）发起，只拼接 `delta.content` 正文并忽略推理 token；单次请求通过 `AbortSignal.timeout` 设置 **120 秒**超时。生产普通变量在 `cloudflare.config.ts` 的 `runtimeVars` 中声明：
 
-```dotenv
-POEM_ENABLED=true
-POEM_RETRY_MINUTES=10
-LLM_ENDPOINT=https://api.deepseek.com
-LLM_API_KEY=填写自己的密钥
-LLM_MODEL=deepseek-flash
-LLM_MAX_TOKENS=16384
-LLM_MAX_ATTEMPTS=3
-LLM_THINKING=max
+```ts
+POEM_ENABLED: "true",
+POEM_RETRY_MINUTES: "10",
+LLM_MODEL: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+LLM_MAX_TOKENS: "16384",
+LLM_MAX_ATTEMPTS: "3",
+LLM_THINKING: "max",
 ```
 
-配置使用上述大写 Workers 变量。endpoint 是 API base URL，不是完整 `/chat/completions` 地址。自动作诗默认关闭；开启时必须将 `LLM_API_KEY` 配为 Worker Secret，其他参数使用普通 vars，修改后重新部署。
+修改普通变量请编辑 `cloudflare.config.ts` 后重新运行 `pnpm run deploy` 部署（控制台临时修改会在下次部署被覆盖）。`LLM_MODEL` 必须以 `@cf/` 开头，`LLM_THINKING` 仅允许 `disabled`、`none`、`low`、`high`、`max`。本地 `astro dev` 默认在 `.dev.vars` 中设 `POEM_ENABLED=false`；本地显式开启时会通过远端绑定消耗账号 Workers AI 配额，而 `astro build`、`cf build` 和预览测试完全离线运行、不连接远端模型。
 
 ## 操作与验证
 

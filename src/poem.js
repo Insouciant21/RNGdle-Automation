@@ -186,6 +186,9 @@ function reasoningOptions(model, thinking) {
 async function requestCompletion(ai, config, messages, responseFormat) {
   if (typeof ai?.run !== "function") throw new Error("Workers AI binding AI is not available");
   let response;
+  // workerd's AI binding records HTTP status on the binding, not on thrown
+  // InferenceUpstreamError instances; clear stale status before each request.
+  if ("lastRequestHttpStatusCode" in ai) ai.lastRequestHttpStatusCode = null;
   try {
     response = await ai.run(config.llm.model, {
       messages,
@@ -198,15 +201,22 @@ async function requestCompletion(ai, config, messages, responseFormat) {
       tags: ["rngdle-poem"],
     });
   } catch (error) {
-    const status = Number.isInteger(error?.status) ? ` (HTTP ${error.status})` : "";
-    throw new Error(`LLM request failed${status}; check model ID and Workers AI availability`);
+    throw llmTransportError(ai, error);
   }
-  try {
-    if (response && typeof response.getReader === "function") return await readStreamChoice(response);
-    return await nonStreamChoice(response);
-  } catch {
-    throw new Error("LLM request failed; check model ID and Workers AI availability");
+  if (response && typeof response.getReader === "function") {
+    try {
+      return await readStreamChoice(response);
+    } catch (error) {
+      throw llmTransportError(ai, error);
+    }
   }
+  return nonStreamChoice(response);
+}
+
+function llmTransportError(ai, error) {
+  const candidate = Number.isInteger(error?.status) ? error.status : ai?.lastRequestHttpStatusCode;
+  const status = Number.isInteger(candidate) && candidate >= 400 && candidate <= 599 ? ` (HTTP ${candidate})` : "";
+  return new Error(`LLM request failed${status}; check model ID and Workers AI availability`);
 }
 
 function nonStreamChoice(response) {
@@ -229,16 +239,22 @@ async function readStreamChoice(stream) {
   let buffer = "";
   let content = "";
   let finishReason = null;
-  let sawChoices = false;
+  let sawDone = false;
   const handleLine = (line) => {
     const trimmed = line.trim();
     if (!trimmed.startsWith("data:")) return;
     const payload = trimmed.slice(5).trim();
-    if (!payload || payload === "[DONE]") return;
+    if (!payload) return;
+    if (payload === "[DONE]") {
+      sawDone = true;
+      return;
+    }
     const event = JSON.parse(payload);
+    if (!event || typeof event !== "object" || event.error) {
+      throw new Error("Workers AI stream returned an error event");
+    }
     const choice = Array.isArray(event?.choices) ? event.choices[0] : null;
     if (choice) {
-      sawChoices = true;
       if (typeof choice.delta?.content === "string") content += choice.delta.content;
       if (choice.finish_reason) finishReason = choice.finish_reason;
     } else if (typeof event?.response === "string") {
@@ -259,8 +275,8 @@ async function readStreamChoice(stream) {
   } finally {
     reader.releaseLock();
   }
-  if (sawChoices) return { finish_reason: finishReason, message: { content } };
-  return { finish_reason: "stop", message: { content } };
+  if (!sawDone && !finishReason) throw new Error("Workers AI stream ended without a completion marker");
+  return { finish_reason: finishReason ?? "stop", message: { content } };
 }
 
 async function requestChoice(ai, config, messages, responseFormat) {

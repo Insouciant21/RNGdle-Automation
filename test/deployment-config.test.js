@@ -4,25 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
-import configFn from "../cloudflare.config.ts";
+import configFn, { runtimeVars } from "../cloudflare.config.ts";
 import { projectRoot, verifyBuildOutput } from "../scripts/deploy.mjs";
-
-const expectedTextVars = {
-  CONTROL_PUBLIC_URL: "https://rngdle.moeblue.top",
-  CONTROL_SESSION_DAYS: "7",
-  RETRY_MINUTES: "10",
-  EMAIL_RETRY_MINUTES: "1",
-  POEM_ENABLED: "true",
-  POEM_RETRY_MINUTES: "10",
-  LLM_MODEL: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
-  LLM_MAX_TOKENS: "16384",
-  LLM_MAX_ATTEMPTS: "3",
-  LLM_THINKING: "max",
-  RETURN_LIKES_ENABLED: "true",
-  RETURN_LIKES_POLL_MINUTES: "60",
-  RETURN_LIKES_MAX_PER_DAY: "10",
-  RETURN_LIKES_LOOKBACK_DAYS: "7",
-};
 
 function validWorkerConfig() {
   return {
@@ -49,7 +32,7 @@ function validWorkerConfig() {
       ASSETS: { type: "assets" },
       AI: { type: "ai", dev: { remote: true } },
       ...Object.fromEntries(
-        Object.entries(expectedTextVars).map(([name, value]) => [name, { type: "text", value }]),
+        Object.entries(runtimeVars).map(([name, value]) => [name, { type: "text", value }]),
       ),
     },
     exports: { Automation: { type: "durable-object", storage: "sqlite" } },
@@ -67,6 +50,45 @@ test("cloudflare.config.ts declares committed production vars, domains, and reso
   assert.deepEqual(worker.exports, { Automation: { type: "durable-object", storage: "sqlite" } });
   assert.equal(worker.unsafe, undefined);
   assert.deepEqual(worker.env, validWorkerConfig().env);
+});
+
+test("astro.config.mjs keeps remote bindings off unless `astro dev` is running", async () => {
+  const source = await fs.readFile(new URL("../astro.config.mjs", import.meta.url), "utf8");
+  assert.ok(source.includes("defineConfig({"), "astro.config.mjs must export a plain config object, not a callback");
+  const loadWith = async (argv, nodeEnv) => {
+    const originalArgv = process.argv;
+    const originalNodeEnv = process.env.NODE_ENV;
+    try {
+      process.argv = [...originalArgv.slice(0, 2), ...argv];
+      if (nodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = nodeEnv;
+      const url = `${new URL("../astro.config.mjs", import.meta.url).href}?case=${Math.random()}`;
+      return (await import(url)).default;
+    } finally {
+      process.argv = originalArgv;
+      if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = originalNodeEnv;
+    }
+  };
+  assert.equal((await loadWith(["build"], "production")).output, "server");
+  for (const [argv, nodeEnv] of [
+    [["dev"], "development"],
+    [["build"], "production"],
+    [["preview"], "production"],
+    [["sync"], "production"],
+  ]) {
+    const cfg = await loadWith(argv, nodeEnv);
+    assert.equal(cfg.output, "server");
+    assert.equal(cfg.adapter.name, "@astrojs/cloudflare");
+  }
+  const { spawnSync } = await import("node:child_process");
+  const probe = spawnSync(process.execPath, [
+    "--input-type=module",
+    "-e",
+    "import cfg from './astro.config.mjs'; console.log(JSON.stringify({ output: cfg.output, name: cfg.adapter.name }));",
+  ], { encoding: "utf8", env: { ...process.env, NODE_ENV: "production" } });
+  assert.equal(probe.status, 0, probe.stderr);
+  assert.deepEqual(JSON.parse(probe.stdout.trim()), { output: "server", name: "@astrojs/cloudflare" });
 });
 
 test("cloudflare.config.ts merges .dev.vars only for local dev and never overrides resource bindings", async (context) => {
@@ -110,7 +132,7 @@ test("cloudflare.config.ts merges .dev.vars only for local dev and never overrid
     const guardedBuild = (await configFn({ mode: "development", isPreview: false })).worker;
     assert.deepEqual(guardedBuild.env.CONTROL_PUBLIC_URL, {
       type: "text",
-      value: expectedTextVars.CONTROL_PUBLIC_URL,
+      value: runtimeVars.CONTROL_PUBLIC_URL,
     });
     assert.equal(guardedBuild.env.CONTROL_PASSWORD, undefined);
 
@@ -118,14 +140,14 @@ test("cloudflare.config.ts merges .dev.vars only for local dev and never overrid
     const prod = (await configFn({ mode: "production", isPreview: false })).worker;
     assert.deepEqual(prod.env.CONTROL_PUBLIC_URL, {
       type: "text",
-      value: expectedTextVars.CONTROL_PUBLIC_URL,
+      value: runtimeVars.CONTROL_PUBLIC_URL,
     });
     assert.equal(prod.env.CONTROL_PASSWORD, undefined);
 
     const preview = (await configFn({ mode: "development", isPreview: true })).worker;
     assert.deepEqual(preview.env.CONTROL_PUBLIC_URL, {
       type: "text",
-      value: expectedTextVars.CONTROL_PUBLIC_URL,
+      value: runtimeVars.CONTROL_PUBLIC_URL,
     });
     assert.equal(preview.env.CONTROL_PASSWORD, undefined);
   } finally {
@@ -153,10 +175,15 @@ test("verifyBuildOutput accepts the committed configuration and rejects drift or
   for (const mutate of [
     (config) => { config.domains = ["wrong.example.com"]; },
     (config) => { config.unsafe = { metadata: { keep_bindings: ["plain_text"] } }; },
-    (config) => { config.env.CONTROL_PUBLIC_URL.value = "http://localhost:4321"; },
     (config) => { config.env.EXTRA_LOCAL_VAR = { type: "text", value: "leaked" }; },
     (config) => { config.env.RNGDLE_EMAIL = { type: "text", value: "baked@example.com" }; },
+    (config) => { config.env.ADMIN_TOKEN = { type: "secret_text", text: "baked-token" }; },
+    (config) => { delete config.env.RETRY_MINUTES; },
+    (config) => { config.env.POEM_ENABLED = { type: "secret_text", text: "true" }; },
+    (config) => { config.env.LLM_MAX_TOKENS = { type: "text", value: 16384 }; },
     (config) => { delete config.env.AI; },
+    (config) => { delete config.env.ASSETS; },
+    (config) => { config.env.ASSETS = { type: "text", value: "bad" }; },
     (config) => { delete config.triggers; },
   ]) {
     const drifted = validWorkerConfig();
@@ -169,6 +196,18 @@ test("verifyBuildOutput accepts the committed configuration and rejects drift or
   assert.equal(projectRoot, path.resolve(import.meta.dirname, ".."));
 });
 
+test("verifyBuildOutput accepts runtimeVars value edits without hardcoding production values", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-verify-values-test-"));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const workerDir = path.join(directory, ".cloudflare/output/v1/workers/default");
+  await fs.mkdir(workerDir, { recursive: true });
+  const driftedValue = validWorkerConfig();
+  driftedValue.env.RETRY_MINUTES.value = "15";
+  driftedValue.env.CONTROL_PUBLIC_URL.value = "https://staging.example.com";
+  await fs.writeFile(path.join(workerDir, "worker.config.json"), JSON.stringify(driftedValue));
+  assert.doesNotThrow(() => verifyBuildOutput(directory));
+});
+
 test("deploy script runs cf build, verifies Build Output, and deploys with --prebuilt", async (context) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-deploy-test-"));
   context.after(() => fs.rm(directory, { recursive: true, force: true }));
@@ -176,6 +215,10 @@ test("deploy script runs cf build, verifies Build Output, and deploys with --pre
   await fs.mkdir(bin);
   await fs.mkdir(path.join(directory, "scripts"), { recursive: true });
   await fs.copyFile(new URL("../scripts/deploy.mjs", import.meta.url), path.join(directory, "scripts/deploy.mjs"));
+  await fs.writeFile(
+    path.join(directory, "cloudflare.config.ts"),
+    `export const runtimeVars = ${JSON.stringify(runtimeVars)};\n`,
+  );
 
   await fs.writeFile(path.join(bin, "pnpm"), `#!/usr/bin/env node
 import fs from "node:fs";

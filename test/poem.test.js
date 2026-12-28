@@ -118,6 +118,94 @@ test("streaming responses assemble only final content across chunk boundaries an
   await assert.rejects(generatePoem({ llm: { ...config.llm, ai: truncatedStream } }, bank), /after 3 attempts/);
 });
 
+test("SSE error events and abrupt EOF fail as transport errors without burning content retries", async () => {
+  const sseStream = (events) => new ReadableStream({
+    start(controller) {
+      const encoder = new TextEncoder();
+      for (const event of events) controller.enqueue(encoder.encode(event));
+      controller.close();
+    },
+  });
+
+  let errorCalls = 0;
+  const errorEventAi = {
+    run: async () => {
+      errorCalls++;
+      return sseStream([
+        `data: ${JSON.stringify({ error: { code: 1001, message: "quota secret body" } })}\n\n`,
+        "data: [DONE]\n\n",
+      ]);
+    },
+  };
+  await assert.rejects(generatePoem({ llm: { ...config.llm, ai: errorEventAi } }, bank), (error) => {
+    assert.match(error.message, /LLM request failed/);
+    assert.doesNotMatch(error.message, /quota secret body/);
+    return true;
+  });
+  assert.equal(errorCalls, 1);
+
+  let partialErrorCalls = 0;
+  const partialThenErrorAi = {
+    run: async () => {
+      partialErrorCalls++;
+      return sseStream([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: '{"words":["mountain"]}' } }] })}\n\n`,
+        `data: ${JSON.stringify({ error: { message: "upstream disconnected" } })}\n\n`,
+      ]);
+    },
+  };
+  await assert.rejects(generatePoem({ llm: { ...config.llm, ai: partialThenErrorAi } }, bank), /LLM request failed/);
+  assert.equal(partialErrorCalls, 1);
+
+  let eofCalls = 0;
+  const abruptEofAi = {
+    run: async () => {
+      eofCalls++;
+      return sseStream([`data: ${JSON.stringify({ choices: [{ delta: { content: '{"words":["mountain"]}' } }] })}\n\n`]);
+    },
+  };
+  await assert.rejects(generatePoem({ llm: { ...config.llm, ai: abruptEofAi } }, bank), /LLM request failed/);
+  assert.equal(eofCalls, 1);
+
+  let malformedCalls = 0;
+  const malformedSseAi = {
+    run: async () => {
+      malformedCalls++;
+      return sseStream(["data: {not-json}\n\n"]);
+    },
+  };
+  await assert.rejects(generatePoem({ llm: { ...config.llm, ai: malformedSseAi } }, bank), /LLM request failed/);
+  assert.equal(malformedCalls, 1);
+});
+
+test("Workers AI HTTP status comes from binding lastRequestHttpStatusCode and is reset per request", async () => {
+  let calls = 0;
+  const ai = {
+    lastRequestHttpStatusCode: 200,
+    run: async function () {
+      calls++;
+      if (calls === 1) {
+        this.lastRequestHttpStatusCode = 402;
+        throw new Error("402: quota exhausted with secret details");
+      }
+      // Simulate a non-HTTP failure where workerd does not overwrite the status;
+      // the binding helper must have cleared it before calling run.
+      assert.equal(this.lastRequestHttpStatusCode, null);
+      throw new Error("network socket closed");
+    },
+  };
+  await assert.rejects(generatePoem(config, bank, { client: ai }), (error) => {
+    assert.match(error.message, /^LLM request failed \(HTTP 402\)/);
+    assert.doesNotMatch(error.message, /quota|secret/);
+    return true;
+  });
+  await assert.rejects(generatePoem(config, bank, { client: ai }), (error) => {
+    assert.match(error.message, /^LLM request failed; check model ID/);
+    return true;
+  });
+  assert.equal(calls, 2);
+});
+
 test("invalid model output is repaired within a bounded number of attempts", async () => {
   let attempts = 0;
   const ai = { run: async (_model, { messages }) => {

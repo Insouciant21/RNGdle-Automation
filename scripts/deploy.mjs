@@ -2,25 +2,9 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { runtimeVars } from "../cloudflare.config.ts";
 
 export const projectRoot = resolve(import.meta.dirname, "..");
-
-const expectedTextVars = {
-  CONTROL_PUBLIC_URL: "https://rngdle.moeblue.top",
-  CONTROL_SESSION_DAYS: "7",
-  RETRY_MINUTES: "10",
-  EMAIL_RETRY_MINUTES: "1",
-  POEM_ENABLED: "true",
-  POEM_RETRY_MINUTES: "10",
-  LLM_MODEL: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
-  LLM_MAX_TOKENS: "16384",
-  LLM_MAX_ATTEMPTS: "3",
-  LLM_THINKING: "max",
-  RETURN_LIKES_ENABLED: "true",
-  RETURN_LIKES_POLL_MINUTES: "60",
-  RETURN_LIKES_MAX_PER_DAY: "10",
-  RETURN_LIKES_LOOKBACK_DAYS: "7",
-};
 
 export function verifyBuildOutput(root = projectRoot) {
   const builtConfigPath = resolve(root, ".cloudflare/output/v1/workers/default/worker.config.json");
@@ -29,14 +13,19 @@ export function verifyBuildOutput(root = projectRoot) {
   }
   const built = JSON.parse(readFileSync(builtConfigPath, "utf8"));
   const env = built.env ?? {};
+  const expectedEnvKeys = new Set([
+    "EMAIL", "LOGIN_RATE_LIMITER", "AUTOMATION", "ASSETS", "AI",
+    ...Object.keys(runtimeVars),
+  ]);
   const textVarsMatch =
+    Object.keys(env).every((name) => expectedEnvKeys.has(name)) &&
     Object.entries(env)
       .filter(([, binding]) => binding.type === "text")
       .map(([name]) => name)
       .sort()
-      .join("\0") === Object.keys(expectedTextVars).sort().join("\0") &&
-    Object.entries(expectedTextVars).every(
-      ([name, value]) => env[name]?.value === value,
+      .join("\0") === Object.keys(runtimeVars).sort().join("\0") &&
+    Object.keys(runtimeVars).every(
+      (name) => typeof env[name]?.value === "string",
     );
   if (
     built.name !== "rngdle-automation" ||
@@ -48,6 +37,7 @@ export function verifyBuildOutput(root = projectRoot) {
     env.LOGIN_RATE_LIMITER?.type !== "rate-limit" ||
     env.AUTOMATION?.type !== "durable-object" ||
     env.AI?.type !== "ai" ||
+    env.ASSETS?.type !== "assets" ||
     !textVarsMatch ||
     built.exports?.Automation?.storage !== "sqlite" ||
     built.unsafe !== undefined

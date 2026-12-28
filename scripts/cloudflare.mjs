@@ -93,6 +93,8 @@ if (command === "init") {
   credentials.origin ??= config.control.publicUrl;
   await privateFile(credentialsPath, credentials);
   const bindings = { ...configToEnv(config), ADMIN_TOKEN: credentials.token };
+  if (typeof bindings.LLM_MODEL !== "string" || !bindings.LLM_MODEL.startsWith("@cf/")) delete bindings.LLM_MODEL;
+  if (!new Set(["disabled", "none", "low", "high", "max"]).has(bindings.LLM_THINKING)) delete bindings.LLM_THINKING;
   if (password !== undefined) bindings.CONTROL_PASSWORD = password;
   await privateFile("data/cloudflare-secrets.json", bindings);
   if (args.includes("--local")) {
@@ -145,10 +147,12 @@ if (command === "init") {
   const sampleSubdomainUrl = workers.find((worker) => worker.subdomain?.url)?.subdomain.url;
   const subdomainSuffix = sampleSubdomainUrl ? new URL(sampleSubdomainUrl).hostname.split(".").slice(1).join(".") : undefined;
   const subdomain = subdomainSuffix ? { subdomain: subdomainSuffix, url: `https://${hostname}.${subdomainSuffix}` } : {};
-  const routes = domain.map((entry) => ({ pattern: `${entry.hostname}/*`, hostname: entry.hostname, script: entry.service, custom_domain: true }));
-  await privateFile("data/cloudflare-preflight.json", { account, zone, domain, subscriptions, subdomain, dns, routes });
+  // `cf` CLI exposes Custom Domains but not zone-level Workers Routes; report
+  // routes as unchecked rather than fabricating hostname/* patterns.
+  const routes = null;
+  await privateFile("data/cloudflare-preflight.json", { account, zone, domain, subscriptions, subdomain, dns, routes, routesChecked: false });
   console.log(JSON.stringify({ account, zone: zone?.name, zoneId: zone?.id, existingWorkerDomains: domain,
-    subdomain: subdomain.subdomain, subscriptionAccess, dnsAccess, existingRoutes: routes,
+    subdomain: subdomain.subdomain, subscriptionAccess, dnsAccess, existingRoutes: routes, routesChecked: false,
     plans: subscriptions.map((entry) => ({ name: entry.rate_plan?.public_name ?? entry.rate_plan?.id, status: entry.state })) }, null, 2));
 } else {
   console.log("Commands: init <url>, secrets [config-or-backup.json] [--local], origin <url>, import <backup.json>, status, pause, resume, verify <email-binding|rngdle|poem|email>, backup [file], preflight");
