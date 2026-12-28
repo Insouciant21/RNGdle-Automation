@@ -720,7 +720,7 @@ function setupSettings() {
       updateRowSource(name, field);
     }
     const tag = byId("settings-state-tag");
-    if (tag) { tag.textContent = "Saved in DO"; tag.className = "tag success"; }
+    if (tag) { tag.textContent = "Saved"; tag.className = "tag success"; }
   };
 
   const applySnapshot = (snapshot, onlyNames = null) => {
@@ -739,7 +739,7 @@ function setupSettings() {
     if (resetAllButton) resetAllButton.disabled = true;
     saveButton.textContent = "Saving…";
     feedback.className = "feedback";
-    feedback.textContent = "Saving to Durable Object…";
+    feedback.textContent = "Saving…";
     try {
       await ensureCsrf();
       const snapshot = await request("/api/settings", {

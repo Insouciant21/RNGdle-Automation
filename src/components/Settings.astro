@@ -3,8 +3,8 @@ const { settings } = Astro.props;
 const fields = settings?.fields ?? null;
 const groups = [
   { key: 'workflow', title: 'Workflow', subtitle: 'Retries for daily roll and result email delivery' },
-  { key: 'poem', title: 'Poem & Workers AI', subtitle: 'Poem toggle, retry interval, and model reasoning budget' },
-  { key: 'likes', title: 'Return likes', subtitle: 'Automatic heart-back behavior (history and dedupe records are kept)' },
+  { key: 'poem', title: 'Poem & Workers AI', subtitle: 'Poem generation and model preferences' },
+  { key: 'likes', title: 'Return likes', subtitle: 'Automatic heart-back behavior' },
 ];
 const groupFields = (key) => Object.entries(fields ?? {})
   .filter(([, field]) => field.group === key)
@@ -18,15 +18,10 @@ const groupFields = (key) => Object.entries(fields ?? {})
   <div class="view-header">
     <div>
       <h1 class="view-title">Settings</h1>
-      <p class="view-kicker">Runtime parameters stored in Durable Object SQLite · applied immediately without redeploying</p>
+      <p class="view-kicker">Automation and model preferences</p>
     </div>
-    <span id="settings-state-tag" class={`tag ${fields ? 'success' : 'warning'}`}>{fields ? 'Saved in DO' : 'Unavailable'}</span>
+    <span id="settings-state-tag" class={`tag ${fields ? 'success' : 'warning'}`}>{fields ? 'Saved' : 'Unavailable'}</span>
   </div>
-
-  <p class="settings-note">
-    These 10 parameters live in the <code>Automation</code> Durable Object, not as Worker <code>plain_text</code> bindings.
-    <code>CONTROL_PUBLIC_URL</code>, <code>LLM_MODEL</code>, <code>CONTROL_SESSION_DAYS</code>, and <code>LLM_MAX_ATTEMPTS</code> remain managed in <code>cloudflare.config.ts</code>.
-  </p>
 
   <form id="settings-form" class="settings-form" autocomplete="off">
     {groups.map((group) => (

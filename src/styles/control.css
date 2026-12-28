@@ -1245,16 +1245,6 @@ a { color: inherit; }
   .history-meta { grid-column: 1 / -1; }
 }
 
-.settings-note {
-  margin: 0 0 18px;
-  padding: 12px 14px;
-  border: 1px solid var(--outline);
-  border-radius: 8px;
-  background: var(--surface-dim);
-  color: var(--prose-2);
-  font-size: 12px;
-  line-height: 1.6;
-}
 .settings-panel { padding: 0; }
 .settings-row {
   display: flex;

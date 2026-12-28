@@ -6,13 +6,13 @@ export const SETTINGS_STORAGE_KEY = "settings_overrides";
 
 export const RUNTIME_SETTING_SPECS = [
   { name: "POEM_ENABLED", path: ["poem", "enabled"], type: "boolean", group: "poem",
-    label: "Poem generation", description: "Generate and submit a daily poem after each roll. Turning this off saves model quota immediately." },
+    label: "Poem generation", description: "Generate and submit a daily poem after each roll." },
   { name: "POEM_RETRY_MINUTES", path: ["poem", "retryMinutes"], type: "integer", min: 5, max: 180, group: "poem",
     label: "Poem retry interval", unit: "minutes", description: "Minutes between poem generation retries after a failure." },
   { name: "LLM_THINKING", path: ["llm", "thinking"], type: "enum", options: ["none", "low", "high", "max"], group: "poem",
-    label: "Reasoning effort", description: "Thinking budget for Workers AI poem and review calls. Lower effort uses fewer Neurons and finishes faster." },
+    label: "Reasoning effort", description: "Thinking effort used for poem writing and review." },
   { name: "LLM_MAX_TOKENS", path: ["llm", "maxTokens"], type: "integer", min: 2048, max: 16384, group: "poem",
-    label: "Max completion tokens", unit: "tokens", description: "Token budget per model call, including reasoning tokens. High or max effort may need a larger budget." },
+    label: "Max completion tokens", unit: "tokens", description: "Maximum tokens per model response, including reasoning tokens." },
 
   { name: "RETRY_MINUTES", path: ["schedule", "retryMinutes"], type: "integer", min: 1, max: 180, group: "workflow",
     label: "RNGdle retry interval", unit: "minutes", description: "Minutes between daily roll retries after a failure." },
@@ -20,7 +20,7 @@ export const RUNTIME_SETTING_SPECS = [
     label: "Email retry interval", unit: "minutes", description: "Minutes between result email delivery retries." },
 
   { name: "RETURN_LIKES_ENABLED", path: ["likes", "enabled"], type: "boolean", group: "likes",
-    label: "Return likes", description: "Heart back new heart notifications from other players. Existing like history is kept when paused." },
+    label: "Return likes", description: "Heart back new heart notifications from other players." },
   { name: "RETURN_LIKES_POLL_MINUTES", path: ["likes", "pollMinutes"], type: "integer", min: 10, max: 1440, group: "likes",
     label: "Poll interval", unit: "minutes", description: "Minutes between checks for new heart notifications." },
   { name: "RETURN_LIKES_MAX_PER_DAY", path: ["likes", "maxPerDay"], type: "integer", min: 1, max: 30, group: "likes",
