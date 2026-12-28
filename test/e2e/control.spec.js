@@ -280,3 +280,52 @@ test("Achievement card transitions from empty SSR to refreshed snapshot and relo
   await expect.poll(async () => (await page.locator("#preview-frame").contentFrame().locator("#mail-body").textContent()) ?? "").toContain("EMAIL WITH WORDSMITH");
   expect(errors).toEqual([]);
 });
+
+test("Authentication page auto-refreshes status when login is renewed externally", async ({ page }) => {
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto("/login");
+  await page.locator("#password").fill("control-test-password");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.locator("#roll-number")).toHaveText("123456");
+
+  let renewed = false;
+  let overviewCalls = 0;
+  await page.route("**/api/overview", async (route) => {
+    overviewCalls++;
+    const response = await route.fetch();
+    const json = await response.json();
+    json.status = renewed
+      ? { state: "authenticated", label: "Authenticated" }
+      : { state: "waiting", label: "Waiting for RNGdle login" };
+    await route.fulfill({ response, json });
+  });
+  await page.route("**/api/status", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(renewed
+        ? { state: "authenticated", label: "Authenticated" }
+        : { state: "waiting", label: "Waiting for RNGdle login" }),
+    });
+  });
+
+  await page.getByRole("link", { name: "Authentication", exact: true }).click();
+  await expect(page).toHaveURL(/\/auth$/);
+  await expect(page.locator("#auth-status-tag")).toHaveText("Waiting for RNGdle login");
+  await expect(page.locator("#auth-status-hint")).toContainText("Session expired");
+  const callsBeforeWaitingWindow = overviewCalls;
+
+  // Simulate Email Routing consuming a magic link in the background.
+  renewed = true;
+  await expect(page.locator("#auth-status-tag")).toHaveText("Authenticated", { timeout: 12_000 });
+  await expect(page.locator("#auth-status-tag")).toHaveClass(/success/);
+  await expect(page.locator("#header-status")).toHaveText("Authenticated");
+  await expect(page.locator("#auth-status-hint")).toContainText("verify a fresh magic link anytime");
+  // It refreshed overview once upon detecting the state change and stopped polling thereafter.
+  const callsAfterRecovery = overviewCalls;
+  expect(callsAfterRecovery).toBeGreaterThan(callsBeforeWaitingWindow);
+  await page.waitForTimeout(5500);
+  expect(overviewCalls).toBe(callsAfterRecovery);
+  expect(errors).toEqual([]);
+});

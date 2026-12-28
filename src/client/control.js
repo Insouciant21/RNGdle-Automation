@@ -789,6 +789,16 @@ function setup() {
     pollTimer = setInterval(() => {
       if (byId("log-auto")?.checked) loadLogs();
     }, 3000);
+  } else if (byId("view-auth")) {
+    // While waiting for login, check lightweight status so external or automatic
+    // magic-link renewal updates the open page without manual refresh.
+    pollTimer = setInterval(async () => {
+      if (latestOverview && latestOverview.status?.state !== "waiting") return;
+      try {
+        const status = await request("/api/status");
+        if (status.state !== "waiting") await refreshOverview();
+      } catch {}
+    }, 5000);
   }
 }
 
