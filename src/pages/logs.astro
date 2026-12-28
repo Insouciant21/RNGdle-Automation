@@ -2,9 +2,16 @@
 import ControlLayout from '../layouts/ControlLayout.astro';
 import Logs from '../components/Logs.astro';
 import { controlApi } from '../control-api.js';
-const [overview, logs] = await Promise.all([
+const [overview, logsData] = await Promise.all([
   controlApi(Astro.request, '/api/overview'),
-  controlApi(Astro.request, '/api/logs?limit=100'),
+  controlApi(Astro.request, '/api/logs?limit=500&level=all'),
 ]);
+const logs = logsData?.logs ?? null;
+const initialLogsJson = logs ? JSON.stringify(logs).replace(/</g, '\\u003c') : null;
 ---
-<ControlLayout overview={overview}><Logs logs={logs?.logs ?? null} /></ControlLayout>
+<ControlLayout overview={overview} title="Logs">
+  <Logs logs={logs} />
+  {initialLogsJson && (
+    <script type="application/json" id="initial-logs" set:html={initialLogsJson} />
+  )}
+</ControlLayout>

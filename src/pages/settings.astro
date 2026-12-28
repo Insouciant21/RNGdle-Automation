@@ -7,4 +7,4 @@ const [overview, settings] = await Promise.all([
   controlApi(Astro.request, '/api/settings'),
 ]);
 ---
-<ControlLayout overview={overview}><Settings settings={settings} /></ControlLayout>
+<ControlLayout overview={overview} title="Settings"><Settings settings={settings} /></ControlLayout>

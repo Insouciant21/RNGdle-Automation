@@ -35,7 +35,7 @@ export default {
       if (!success) {
         return Response.json(
           { message: "Too many failed attempts. Try again in a minute." },
-          { status: 429, headers: { "Cache-Control": "no-store" } },
+          { status: 429, headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } },
         );
       }
     }
@@ -43,7 +43,7 @@ export default {
       if (request.body) {
         const maximum = pathname.endsWith("/import") ? 2 * 1024 * 1024 : 32768;
         const payload = await readBoundedStream(request.body, maximum);
-        if (!payload) return Response.json({ message: "Request body is too large" }, { status: 413 });
+        if (!payload) return Response.json({ message: "Request body is too large" }, { status: 413, headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
         // Consume the incoming upload before the object can reject it. This also
         // avoids workerd reading a forwarded stream after an early 401/403.
         request = new Request(request, { body: payload });

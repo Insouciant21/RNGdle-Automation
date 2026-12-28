@@ -26,7 +26,7 @@ import {
 } from "../runtime-settings.js";
 
 const EMPTY_STATE = () => ({ version: 1, days: {} });
-const json = (data, status = 200, headers = {}) => Response.json(data, { status, headers: { "Cache-Control": "no-store", ...headers } });
+const json = (data, status = 200, headers = {}) => Response.json(data, { status, headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", ...headers } });
 function fail(message, statusCode = 400) { throw Object.assign(new Error(message), { statusCode }); }
 
 async function readJson(request, maximum = 32768) {
@@ -249,7 +249,7 @@ export class AutomationService {
         const html = type === "authentication" ? buildAuthenticationRequiredMessage(config).html
           : selected ? buildRollMessage(config, selected.date, selected.day.result, { achievements: selected.day.achievements ?? null }).html : "<p>No roll result is available.</p>";
         return new Response(html, { status: type === "result" && !selected ? 404 : 200, headers: {
-          "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+          "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
           "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
         } });
       }

@@ -45,6 +45,16 @@ function setHidden(id, hidden) {
   if (element) element.hidden = Boolean(hidden);
 }
 
+function readInitialJson(id) {
+  const element = byId(id);
+  if (!element?.textContent) return undefined;
+  try {
+    return JSON.parse(element.textContent);
+  } catch {
+    return undefined;
+  }
+}
+
 function setHref(id, value) {
   const element = byId(id);
   if (element && value) element.href = value;
@@ -737,10 +747,7 @@ function setup() {
       message.textContent = "";
     }
     try {
-      for (let i = 0; i < 40 && !csrfToken; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-      if (!csrfToken) throw new Error("Session is still loading; try again in a moment.");
+      if (!csrfToken) throw new Error("Session token is missing; reload the page.");
       const payload = selectedDate ? { date: selectedDate } : {};
       const data = await request("/api/achievements/refresh", {
         method: "POST",
@@ -768,19 +775,28 @@ function setup() {
     }
   });
 
-  loadLogs();
-  refreshOverview();
+  csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || null;
+
+  const initialOverview = readInitialJson("initial-overview");
+  if (initialOverview && initialOverview.status) {
+    latestOverview = initialOverview;
+    renderOverview(initialOverview);
+  } else {
+    refreshOverview();
+  }
+
+  if (byId("log-panel")) {
+    const initialLogs = readInitialJson("initial-logs");
+    if (Array.isArray(initialLogs)) {
+      cachedLogs = initialLogs;
+      hasLoadedLogs = false;
+      renderLogs();
+    } else {
+      loadLogs();
+    }
+  }
+
   setupSettings();
-  (async () => {
-    try {
-      const session = await request("/api/auth/session");
-      if (!session.authenticated) {
-        window.location.href = "/login";
-        return;
-      }
-      csrfToken = session.csrfToken;
-    } catch {}
-  })();
 
   // Overview owns the full 3s overview poller. Logs only polls logs when auto-refresh is enabled.
   if (byId("view-overview")) {
@@ -856,11 +872,6 @@ function setupSettings() {
     applyFields(snapshot.fields, onlyNames);
   };
 
-  const ensureCsrf = async () => {
-    for (let i = 0; i < 40 && !csrfToken; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-  };
 
   const savePatch = async (patch, { label, onlyNames = null } = {}) => {
     saveButton.disabled = true;
@@ -869,7 +880,7 @@ function setupSettings() {
     feedback.className = "feedback";
     feedback.textContent = "Saving…";
     try {
-      await ensureCsrf();
+      if (!csrfToken) throw new Error("Session token is missing; reload the page.");
       const snapshot = await request("/api/settings", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },

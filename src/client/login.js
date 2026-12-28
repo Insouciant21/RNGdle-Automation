@@ -35,15 +35,3 @@ form?.addEventListener("submit", async (event) => {
     button.textContent = "Sign in";
   }
 });
-
-// The page is prerendered; the "password not configured" notice is runtime state.
-(async () => {
-  try {
-    const response = await fetch("/api/auth/session", { cache: "no-store", credentials: "same-origin" });
-    const session = await response.json();
-    if (!session.authenticated && !session.configured) {
-      form?.setAttribute("hidden", "");
-      document.getElementById("setup-note")?.removeAttribute("hidden");
-    }
-  } catch {}
-})();

@@ -5,19 +5,22 @@ import '@fontsource/space-mono/700.css';
 import { ClientRouter } from 'astro:transitions';
 import '../styles/control.css';
 
-const { overview } = Astro.props;
+const { overview, title } = Astro.props;
+const csrfToken = Astro.locals.session?.csrfToken ?? null;
 const { pathname } = Astro.url;
 const active = (href) => (href === '/' ? pathname === '/' : pathname.startsWith(href));
 const state = overview?.status?.state ?? 'connecting';
 const statusLabel = overview?.status?.label ?? 'Connecting';
 const rngdleUrl = overview?.rngdle?.baseUrl ?? 'https://www.rngdle.com';
+const initialOverviewJson = overview ? JSON.stringify(overview).replace(/</g, '\\u003c') : null;
 ---
 <!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>RNGdle Control</title>
+    {csrfToken && <meta name="csrf-token" content={csrfToken} />}
+    <title>{title ? `${title} · RNGdle Control` : 'RNGdle Control'}</title>
     <link rel="icon" type="image/png" href="/favicon.png" />
     <ClientRouter />
   </head>
@@ -43,6 +46,9 @@ const rngdleUrl = overview?.rngdle?.baseUrl ?? 'https://www.rngdle.com';
       </div>
     </header>
     <main class="page-main"><slot /></main>
+    {initialOverviewJson && (
+      <script type="application/json" id="initial-overview" set:html={initialOverviewJson} />
+    )}
   </body>
 </html>
 <script>import '../client/control.js';</script>
