@@ -65,6 +65,15 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   await page.screenshot({ path: "test-results/control-login.png" });
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.locator("#roll-number")).toHaveText("123456");
+  const sansFont = await page.evaluate(async () => {
+    await document.fonts.load('16px "Inter Variable"');
+    return {
+      loaded: document.fonts.check('16px "Inter Variable"'),
+      bodyFamily: getComputedStyle(document.body).fontFamily,
+    };
+  });
+  expect(sansFont.loaded).toBe(true);
+  expect(sansFont.bodyFamily).toContain('"Inter Variable"');
   await expect(page.locator("#poem-text")).toHaveText("mountains rise");
   await expect(page.locator("#poem-model-badge")).toHaveText("@cf/test/new-model");
   await expect(page.locator("#achievements-section")).toBeVisible();
