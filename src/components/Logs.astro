@@ -1,10 +1,16 @@
 ---
 import { formatLocalTooltip, formatUtcTimestamp } from '../ui-format.js';
 
+import type { LogEntry } from '../overview-types';
+
+interface Props {
+  logs: LogEntry[] | null | undefined;
+}
+
 const { logs } = Astro.props;
 const errorCount = Array.isArray(logs) ? logs.filter((entry) => entry.level === 'error').length : 0;
 
-function fieldSummary(fields) {
+function fieldSummary(fields: Record<string, unknown> | null | undefined) {
   if (!fields || typeof fields !== 'object') return '';
   const entries = Object.entries(fields);
   if (!entries.length) return '';

@@ -12,6 +12,12 @@ import {
   stepSymbol,
 } from '../ui-format.js';
 
+import type { OverviewData } from '../overview-types';
+
+interface Props {
+  overview?: OverviewData | null;
+}
+
 const { overview } = Astro.props;
 const status = overview?.status ?? null;
 const schedule = overview?.schedule ?? null;
@@ -23,16 +29,17 @@ const likes = overview?.likes ?? null;
 const achievements = result ? overview?.achievements ?? null : null;
 const achievementsPoetry = achievements?.poetry ?? null;
 const newAchievements = Array.isArray(achievements?.newlyUnlocked) ? achievements.newlyUnlocked : [];
-const achievementsFetchedMs = Date.parse(achievements?.fetchedAt);
-const achievementsLiveNote = Number.isFinite(achievementsFetchedMs) && achievements?.fetchedAt.slice(0, 10) !== result?.date
-  ? `Live totals & title as of ${achievements.fetchedAt.slice(0, 10)} UTC`
+const achievementsFetchedAt = achievements?.fetchedAt ?? '';
+const achievementsFetchedMs = Date.parse(achievementsFetchedAt);
+const achievementsLiveNote = achievements && Number.isFinite(achievementsFetchedMs) && achievementsFetchedAt.slice(0, 10) !== result?.date
+  ? `Live totals & title as of ${achievementsFetchedAt.slice(0, 10)} UTC`
   : '';
 
 const rarity = result ? resolveRarity(result.rarity) : 'unknown';
 const badges = Array.isArray(result?.badges) ? result.badges : null;
 const statusMeta = runStatusInfo(latest?.status);
 const stages = pipelineStages(latest, schedule);
-const tryUnit = (count) => (count === 1 ? 'try' : 'tries');
+const tryUnit = (count: number | undefined) => (count === 1 ? 'try' : 'tries');
 const nextScheduleHint = scheduleHint(status?.state, latest?.nextRetryAt, schedule?.time);
 const likesPct = likes?.maxPerDay ? Math.min(100, Math.round(((likes.todayCount ?? 0) / likes.maxPerDay) * 100)) : 0;
 ---
@@ -226,7 +233,7 @@ const likesPct = likes?.maxPerDay ? Math.min(100, Math.round(((likes.todayCount 
               >
                 <span class="history-date">{day.date}</span>
                 <span class="history-main">
-                  <span class="history-num rarity-${dayTier}">{day.result ? day.result.number : '------'}</span>
+                  <span class={`history-num rarity-${dayTier}`}>{day.result ? day.result.number : '------'}</span>
                   {day.result && <span class="section-meta">+{formatCount(day.result.earnedEp)} EP</span>}
                   {day.result?.poem && <span class="history-poem">{day.result.poem}</span>}
                 </span>

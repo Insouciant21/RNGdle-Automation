@@ -32,7 +32,7 @@ mise run test
 mise run build
 ```
 
-`mise tasks` 可查看所有命令；`mise run test:e2e` 运行浏览器测试，`mise run check` 同时运行单元和浏览器测试。开发、测试、构建及部署任务会先安装锁文件中的依赖。
+`mise tasks` 可查看所有命令；`mise run test:e2e` 运行浏览器测试，`mise run check` 运行类型检查（`astro check`）、单元测试和浏览器测试，`pnpm run check` 可单独执行类型检查。开发、测试、构建及部署任务会先安装锁文件中的依赖。
 
 浏览器测试使用独立 workerd 与临时 SQLite 存储，不访问真实邮件收件人、LLM 或 RNGdle 账号。若未安装 Chromium，先运行 `mise run browsers:install`。
 

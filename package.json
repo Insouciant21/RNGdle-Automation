@@ -7,11 +7,12 @@
   "description": "Astro control dashboard and durable RNGdle automation on Cloudflare Workers.",
   "scripts": {
     "test": "node --test test/*.test.js",
+    "check": "astro check",
     "dev": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
     "deploy": "node scripts/deploy.mjs",
-    "ci:build": "pnpm run test && pnpm run build",
+    "ci:build": "pnpm run test && pnpm run check && pnpm run build",
     "test:e2e": "playwright test",
     "cloudflare": "node scripts/cloudflare.mjs",
     "cloudflare:init": "node scripts/cloudflare.mjs init"
@@ -28,9 +29,12 @@
     "postal-mime": "^4.3.1"
   },
   "devDependencies": {
+    "@astrojs/check": "^0.9.12",
     "@cloudflare/vite-plugin": "^2.2.3",
     "@playwright/test": "^1.66.1",
-    "cf": "^1.4.0"
+    "@types/node": "^26.6.12",
+    "cf": "^1.4.0",
+    "typescript": "~6.0.3"
   },
   "cloudflare": {
     "bindings": {

@@ -127,6 +127,9 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   await expect(page.locator("#schedule-meta")).toHaveText("01:00 UTC");
   await expect(page.locator("#history-reset")).toBeHidden();
   await expect(page.locator("#likes-meter")).toBeHidden();
+  // SSR history rows interpolate the rarity class (not a literal template string).
+  await expect(page.locator('.history-row[data-date="2026-10-17"] .history-num')).toHaveAttribute("class", /rarity-/);
+  expect(await page.locator('.history-row[data-date="2026-10-17"] .history-num').getAttribute("class")).not.toContain("${");
   const html = await (await page.context().request.get("/")).text();
   expect(html).toContain("123456");
   expect(html).toContain("mountains rise");

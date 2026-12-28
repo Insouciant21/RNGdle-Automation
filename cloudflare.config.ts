@@ -14,7 +14,7 @@ function readLocalDevVars() {
   try {
     return parseEnv(readFileSync(resolve(process.cwd(), ".dev.vars"), "utf8"));
   } catch (error) {
-    if (error.code === "ENOENT") return {};
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return {};
     throw error;
   }
 }
@@ -44,8 +44,8 @@ export default defineConfig(({ mode, isPreview }) => {
   if (!isPreview && mode === "development" && process.env.NODE_ENV !== "production") {
     const resourceBindings = new Set(["EMAIL", "LOGIN_RATE_LIMITER", "AUTOMATION", "ASSETS", "AI"]);
     for (const [name, value] of Object.entries(readLocalDevVars())) {
-      if (resourceBindings.has(name)) continue;
-      env[name] = bindings.text(value);
+      if (resourceBindings.has(name) || typeof value !== "string") continue;
+      (env as Record<string, unknown>)[name] = bindings.text(value);
     }
   }
 

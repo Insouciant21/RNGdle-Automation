@@ -5,10 +5,17 @@ import '@fontsource/space-mono/700.css';
 import { ClientRouter } from 'astro:transitions';
 import '../styles/control.css';
 
+import type { OverviewData } from '../overview-types';
+
+interface Props {
+  overview?: OverviewData | null;
+  title?: string;
+}
+
 const { overview, title } = Astro.props;
 const csrfToken = Astro.locals.session?.csrfToken ?? null;
 const { pathname } = Astro.url;
-const active = (href) => (href === '/' ? pathname === '/' : pathname.startsWith(href));
+const active = (href: string) => (href === '/' ? pathname === '/' : pathname.startsWith(href));
 const state = overview?.status?.state ?? 'connecting';
 const statusLabel = overview?.status?.label ?? 'Connecting';
 const rngdleUrl = overview?.rngdle?.baseUrl ?? 'https://www.rngdle.com';
