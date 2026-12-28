@@ -36,10 +36,10 @@ export function normalizeConfig(raw) {
     throw new Error("Configuration field mail.to must contain at least one recipient");
   }
 
-  const rawControlUrl = typeof raw.control?.publicUrl === "string" && raw.control.publicUrl.trim() !== ""
-    ? raw.control.publicUrl.trim()
-    : "https://rngdle.moeblue.top";
-  const controlPublicUrl = rawControlUrl.replace(/\/$/, "");
+  const controlPublicUrl = requiredString(raw.control?.publicUrl, "control.publicUrl").replace(
+    /\/$/,
+    "",
+  );
   const config = {
     timezone: "UTC",
     schedule: {

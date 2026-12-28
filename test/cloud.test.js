@@ -259,6 +259,7 @@ test("individual environment variables round-trip through the config and missing
   const partial = new AutomationService(storage, { CONTROL_PUBLIC_URL: "https://control.example.com" });
   assert.equal(await partial.hasConfig(), false);
   await assert.rejects(() => partial.config(), /mail\.to must contain at least one recipient/);
+  await assert.rejects(() => new AutomationService(storage, configToEnv(fixtureConfig)).config(), /CONTROL_PUBLIC_URL is required/);
   await assert.rejects(() => new AutomationService(storage, { ...env, CONTROL_PUBLIC_URL: "invalid" }).config(), /Invalid URL/);
 });
 

@@ -36,13 +36,16 @@ test("minimal Worker bindings use defaults and Durable Object storage", async ()
   assert.equal(config.poem.retryMinutes, 10);
 });
 
-test("built-in defaults match current production runtimeVars when plain vars are omitted", async () => {
+test("built-in defaults match current production runtimeVars when optional plain vars are omitted", async () => {
   const { runtimeVars } = await import("../cloudflare.config.ts");
   const varsOnly = {
+    CONTROL_PUBLIC_URL: runtimeVars.CONTROL_PUBLIC_URL,
     RNGDLE_EMAIL: "player@example.com",
     MAIL_FROM: "rngdle-automation@notify.moeblue.top",
     MAIL_TO: "receiver@example.com",
   };
+  await assert.rejects(workerConfig({ ...varsOnly, CONTROL_PUBLIC_URL: "" }), /CONTROL_PUBLIC_URL is required/);
+  assert.equal((await workerConfig({ ...varsOnly, CONTROL_PUBLIC_URL: "https://staging.example.com/" })).control.publicUrl, "https://staging.example.com");
   const config = await workerConfig(varsOnly, new MemoryStorage());
   assert.equal(config.control.publicUrl, runtimeVars.CONTROL_PUBLIC_URL);
   assert.equal(config.control.sessionDays, Number(runtimeVars.CONTROL_SESSION_DAYS));
@@ -68,7 +71,7 @@ test("mail sender overrides and multiple recipients are normalized", async () =>
 });
 
 test("missing required Worker bindings fail before a workflow can run", async () => {
-  for (const name of ["RNGDLE_EMAIL", "MAIL_FROM", "MAIL_TO"]) {
+  for (const name of Object.keys(required)) {
     await assert.rejects(workerConfig({ ...required, [name]: "" }), /required|non-empty|at least one recipient/);
   }
 });
