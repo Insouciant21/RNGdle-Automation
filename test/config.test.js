@@ -19,7 +19,7 @@ test("minimal Worker bindings use defaults and Durable Object storage", async ()
   for (const name of ["TZ", "SCHEDULE_TIME", "RNGDLE_BASE_URL", "HTTP_TIMEOUT_MS", "LLM_TIMEOUT_MS", "MAIL_FROM_NAME", "MAIL_SUBJECT_PREFIX"]) {
     assert.equal(name in configToEnv(config), false);
   }
-  assert.deepEqual(config.schedule, { time: "01:00", retryMinutes: 30, emailRetryMinutes: 1 });
+  assert.deepEqual(config.schedule, { time: "01:00", retryMinutes: 10, emailRetryMinutes: 1 });
   assert.deepEqual(config.control, { publicUrl: required.CONTROL_PUBLIC_URL, sessionDays: 7 });
   assert.deepEqual(config.storage, { adapter: storage });
   assert.equal(config.http.timeoutMs, 45_000);
@@ -31,8 +31,33 @@ test("minimal Worker bindings use defaults and Durable Object storage", async ()
   assert.deepEqual(config.mail.to, [required.MAIL_TO]);
   assert.equal(configToEnv(config).MAIL_FROM, required.MAIL_FROM);
   assert.equal(configToEnv(config).MAIL_TO, required.MAIL_TO);
-  assert.deepEqual(config.likes, { enabled: false, pollMinutes: 60, maxPerDay: 10, lookbackDays: 7 });
-  assert.equal(config.poem.enabled, false);
+  assert.deepEqual(config.likes, { enabled: true, pollMinutes: 60, maxPerDay: 10, lookbackDays: 7 });
+  assert.equal(config.poem.enabled, true);
+  assert.equal(config.poem.retryMinutes, 10);
+});
+
+test("built-in defaults match current production runtimeVars when plain vars are omitted", async () => {
+  const { runtimeVars } = await import("../cloudflare.config.ts");
+  const varsOnly = {
+    RNGDLE_EMAIL: "player@example.com",
+    MAIL_FROM: "rngdle-automation@notify.moeblue.top",
+    MAIL_TO: "receiver@example.com",
+  };
+  const config = await workerConfig(varsOnly, new MemoryStorage());
+  assert.equal(config.control.publicUrl, runtimeVars.CONTROL_PUBLIC_URL);
+  assert.equal(config.control.sessionDays, Number(runtimeVars.CONTROL_SESSION_DAYS));
+  assert.equal(config.schedule.retryMinutes, Number(runtimeVars.RETRY_MINUTES));
+  assert.equal(config.schedule.emailRetryMinutes, Number(runtimeVars.EMAIL_RETRY_MINUTES));
+  assert.equal(config.poem.enabled, runtimeVars.POEM_ENABLED === "true");
+  assert.equal(config.poem.retryMinutes, Number(runtimeVars.POEM_RETRY_MINUTES));
+  assert.equal(config.likes.enabled, runtimeVars.RETURN_LIKES_ENABLED === "true");
+  assert.equal(config.likes.pollMinutes, Number(runtimeVars.RETURN_LIKES_POLL_MINUTES));
+  assert.equal(config.likes.maxPerDay, Number(runtimeVars.RETURN_LIKES_MAX_PER_DAY));
+  assert.equal(config.likes.lookbackDays, Number(runtimeVars.RETURN_LIKES_LOOKBACK_DAYS));
+  assert.equal(config.llm.model, runtimeVars.LLM_MODEL);
+  assert.equal(config.llm.maxTokens, Number(runtimeVars.LLM_MAX_TOKENS));
+  assert.equal(config.llm.maxAttempts, Number(runtimeVars.LLM_MAX_ATTEMPTS));
+  assert.equal(config.llm.thinking, runtimeVars.LLM_THINKING);
 });
 
 test("mail sender overrides and multiple recipients are normalized", async () => {
@@ -43,7 +68,7 @@ test("mail sender overrides and multiple recipients are normalized", async () =>
 });
 
 test("missing required Worker bindings fail before a workflow can run", async () => {
-  for (const name of Object.keys(required)) {
+  for (const name of ["RNGDLE_EMAIL", "MAIL_FROM", "MAIL_TO"]) {
     await assert.rejects(workerConfig({ ...required, [name]: "" }), /required|non-empty|at least one recipient/);
   }
 });

@@ -16,7 +16,7 @@ Astro 控制台与 Cloudflare Workers 每日自动化服务。每天在 UTC `01:
 - 写操作与 Alarm 串行执行，对象重启后从已完成阶段恢复
 - 登录失效时暂停任务并提示重新认证，支持控制台手动提交 magic link 或通过 Cloudflare Email Routing（Outlook 规则转发）自动解析续期（仅在当前会话确实失效时才消费链接，避免抢占本人浏览器登录）
 - 结构化 JSON 日志输出至 Workers Observability，并在登录入口配置边缘 Rate Limiting 绑定（`LOGIN_RATE_LIMITER`）
-- 可选回赞：轮询新的 `heart_received` 通知，为对方最近 7 天内的 roll 回点一次心；首启建立基线（代码默认关闭，当前生产已在 `cloudflare.config.ts` 开启）
+- 回赞：轮询新的 `heart_received` 通知，为对方最近 7 天内的 roll 回点一次心；首启建立基线（内置默认开启，可通过 `RETURN_LIKES_ENABLED` 关闭）
 - 使用 Cloudflare Workers AI 原生 `AI` 绑定作诗（无需任何模型 API Key）：生成后先经词块/变体严格校验，再由独立上下文的模型审稿把关
 
 ## 本地开发
@@ -42,7 +42,7 @@ mise run build
 ## 运行行为
 
 - 每日任务固定在 UTC `01:00`（北京时间 `09:00`）执行，任务日期按 UTC 计算
-- 生产 RNGdle 失败 10 分钟重试，诗歌 10 分钟，邮件 1 分钟（代码内建回退默认分别为 30 / 5 / 1 分钟，生产值在 `cloudflare.config.ts` 中显式声明）
+- RNGdle 失败 10 分钟重试，诗歌 10 分钟，邮件 1 分钟（内置默认值已与当前生产 `runtimeVars` 对齐，生产值仍在 `cloudflare.config.ts` 中显式声明）
 - 邮件发件人名称固定为 `RNGdle Today`，标题前缀固定为 `[RNGdle]`
 - 已完成日期直接跳过；已有 roll 或诗歌会复用，不重复生成或提交
 - 回赞生产默认开启，每 60 分钟检查一次，每天最多 10 次；同一用户的多个通知只回赞一次，已有自己的心或 roll 过旧时跳过

@@ -36,15 +36,15 @@ export function normalizeConfig(raw) {
     throw new Error("Configuration field mail.to must contain at least one recipient");
   }
 
-  const controlPublicUrl = requiredString(raw.control?.publicUrl, "control.publicUrl").replace(
-    /\/$/,
-    "",
-  );
+  const rawControlUrl = typeof raw.control?.publicUrl === "string" && raw.control.publicUrl.trim() !== ""
+    ? raw.control.publicUrl.trim()
+    : "https://rngdle.moeblue.top";
+  const controlPublicUrl = rawControlUrl.replace(/\/$/, "");
   const config = {
     timezone: "UTC",
     schedule: {
       time: "01:00",
-      retryMinutes: positiveInteger(raw.schedule?.retryMinutes ?? 30, "schedule.retryMinutes"),
+      retryMinutes: positiveInteger(raw.schedule?.retryMinutes ?? 10, "schedule.retryMinutes"),
       emailRetryMinutes: positiveInteger(raw.schedule?.emailRetryMinutes ?? 1, "schedule.emailRetryMinutes"),
     },
     rngdle: {
@@ -65,11 +65,11 @@ export function normalizeConfig(raw) {
       to: recipients.map((recipient, index) => requiredString(recipient, `mail.to[${index}]`)),
     },
     poem: {
-      enabled: booleanValue(raw.poem?.enabled ?? false, "poem.enabled"),
-      retryMinutes: positiveInteger(raw.poem?.retryMinutes ?? 5, "poem.retryMinutes"),
+      enabled: booleanValue(raw.poem?.enabled ?? true, "poem.enabled"),
+      retryMinutes: positiveInteger(raw.poem?.retryMinutes ?? 10, "poem.retryMinutes"),
     },
     likes: {
-      enabled: booleanValue(raw.likes?.enabled ?? false, "likes.enabled"),
+      enabled: booleanValue(raw.likes?.enabled ?? true, "likes.enabled"),
       pollMinutes: positiveInteger(raw.likes?.pollMinutes ?? 60, "likes.pollMinutes"),
       maxPerDay: positiveInteger(raw.likes?.maxPerDay ?? 10, "likes.maxPerDay"),
       lookbackDays: positiveInteger(raw.likes?.lookbackDays ?? 7, "likes.lookbackDays"),

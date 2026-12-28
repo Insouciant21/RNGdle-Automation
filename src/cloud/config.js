@@ -68,11 +68,10 @@ export function splitWorkerBindings(env) {
 
 export async function workerConfig(env, storage) {
   const publicUrl = env.CONTROL_PUBLIC_URL?.trim();
-  if (!publicUrl) throw new Error("CONTROL_PUBLIC_URL is required");
   let config;
   try {
     const raw = rawFromEnv(env);
-    raw.control = { ...raw.control, publicUrl };
+    if (publicUrl) raw.control = { ...raw.control, publicUrl };
     config = normalizeConfig(raw);
   } catch (error) {
     throw new Error(`Worker configuration error: ${error.message}`);
