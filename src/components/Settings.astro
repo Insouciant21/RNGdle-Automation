@@ -6,13 +6,7 @@ const groups = [
   { key: 'poem', title: 'Poem & Workers AI', subtitle: 'Poem generation and model preferences' },
   { key: 'likes', title: 'Return likes', subtitle: 'Automatic heart-back behavior' },
 ];
-const groupFields = (key) => Object.entries(fields ?? {})
-  .filter(([, field]) => field.group === key)
-  .sort((a, b) => {
-    const preferred = ['POEM_ENABLED', 'POEM_RETRY_MINUTES', 'LLM_THINKING', 'LLM_MAX_TOKENS', 'RETRY_MINUTES', 'EMAIL_RETRY_MINUTES',
-      'RETURN_LIKES_ENABLED', 'RETURN_LIKES_POLL_MINUTES', 'RETURN_LIKES_MAX_PER_DAY', 'RETURN_LIKES_LOOKBACK_DAYS'];
-    return preferred.indexOf(a[0]) - preferred.indexOf(b[0]);
-  });
+const groupFields = (key) => Object.entries(fields ?? {}).filter(([, field]) => field.group === key);
 ---
 <section id="view-settings" class="view" data-settings-loaded={fields ? 'true' : 'false'}>
   <div class="view-header">
@@ -55,7 +49,7 @@ const groupFields = (key) => Object.entries(fields ?? {})
                     {field.unit && <span class="settings-unit">{field.unit}</span>}
                   </div>
                 )}
-                <button class="button quiet settings-reset" type="button" data-setting-reset={name} data-setting-source={name} hidden={field.source !== 'override'}>Reset</button>
+                <button class="button quiet settings-reset" type="button" data-setting-reset={name} hidden={field.source !== 'override'}>Reset</button>
               </div>
             </div>
           ))}

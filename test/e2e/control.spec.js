@@ -92,11 +92,26 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   await expect(page.locator("#preview-drawer")).toBeVisible();
   await page.locator("#history-reset").click();
   await expect(page.locator("#roll-number")).toHaveText("123456");
+  // Polling every 3s must keep identical badge/history DOM nodes (no rebuild churn).
+  const stableNodes = await page.evaluate(async () => {
+    const badge = document.querySelector("#badge-list")?.firstElementChild ?? null;
+    const historyRow = document.querySelector("#history-list")?.firstElementChild ?? null;
+    await new Promise((resolve) => setTimeout(resolve, 3400));
+    return {
+      badgeSame: badge === (document.querySelector("#badge-list")?.firstElementChild ?? null),
+      historySame: historyRow === (document.querySelector("#history-list")?.firstElementChild ?? null),
+    };
+  });
+  expect(stableNodes).toEqual({ badgeSame: true, historySame: true });
   await page.locator("#preview-toggle").click();
   await expect(page.locator("#preview-drawer")).toBeHidden();
 
   await page.getByRole("link", { name: "Logs", exact: true }).click();
   await expect(page).toHaveURL(/\/logs$/);
+  let overviewPolls = 0;
+  page.on("request", (req) => { if (new URL(req.url()).pathname === "/api/overview") overviewPolls++; });
+  await page.waitForTimeout(3200);
+  expect(overviewPolls).toBe(0);
   await expect(page.locator("#log-panel")).toContainText("Backup imported");
   await page.locator("#log-search").fill("Backup");
   await expect(page.locator("#log-panel")).toContainText("Backup imported");

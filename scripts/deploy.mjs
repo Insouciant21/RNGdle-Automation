@@ -41,7 +41,7 @@ export function verifyBuildOutput(root = projectRoot) {
   }
 }
 
-export function runDeploy(args = process.argv.slice(2), env = process.env) {
+function runDeploy(args = process.argv.slice(2), env = process.env) {
   const argv = args.filter((arg) => arg !== "--");
   const { values } = parseArgs({
     args: argv,

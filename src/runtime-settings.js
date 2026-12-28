@@ -31,17 +31,13 @@ export const RUNTIME_SETTING_SPECS = [
 
 const SPEC_BY_NAME = new Map(RUNTIME_SETTING_SPECS.map((spec) => [spec.name, spec]));
 
-export function isRuntimeSettingKey(name) {
-  return SPEC_BY_NAME.has(name);
-}
-
 function failValue(message) {
   throw Object.assign(new Error(message), { statusCode: 400 });
 }
 
 // Strictly validates one candidate value from the API, backup import, or
 // storage. Returns the canonical runtime value (boolean, integer, or string).
-export function validateSettingValue(name, value) {
+function validateSettingValue(name, value) {
   const spec = SPEC_BY_NAME.get(name);
   if (!spec) failValue(`Unknown runtime setting: ${name}`);
   if (spec.type === "boolean") {
@@ -149,7 +145,7 @@ export function settingsSnapshot(effectiveConfig, baseConfig, overrides) {
   return { fields };
 }
 
-const RETRY_FIELDS = ["nextRetryAt", "nextRngdleRetryAt", "nextPoemRetryAt", "nextEmailRetryAt"];
+const RETRY_FIELDS = ["nextRngdleRetryAt", "nextPoemRetryAt", "nextEmailRetryAt"];
 
 // Reconciles today's unfinished workflow state after runtime settings change
 // so that saved settings take effect on the very next alarm rather than
@@ -173,7 +169,7 @@ export function reconcileDayStateForSettings(state, previousConfig, nextConfig, 
     clearRetries();
     // Proceed to result delivery shortly after (still a separate I/O stage,
     // never inside this storage transaction) and never past UTC midnight.
-    day.nextRetryAt = day.nextEmailRetryAt = new Date(clampToday(now.getTime() + nextConfig.schedule.emailRetryMinutes * 60_000)).toISOString();
+    day.nextEmailRetryAt = new Date(clampToday(now.getTime() + nextConfig.schedule.emailRetryMinutes * 60_000)).toISOString();
     return true;
   }
   // Intentionally one-way for `email_pending`: once a day has reached result
@@ -198,7 +194,7 @@ export function reconcileDayStateForSettings(state, previousConfig, nextConfig, 
   if (stage && interval !== prevInterval) {
     day.status = stage === "rngdle" ? "failed" : `${stage}_pending`;
     const nowMs = now.getTime();
-    const prevDeadline = Date.parse(day[field] ?? day.nextRetryAt);
+    const prevDeadline = Date.parse(day[field]);
     const anchor = Number.isFinite(Date.parse(day.lastAttemptAt)) ? Date.parse(day.lastAttemptAt) : nowMs;
     const latestToday = clampToday(nowMs);
     const recomputed = clampToday(anchor + interval * 60_000);
@@ -206,7 +202,7 @@ export function reconcileDayStateForSettings(state, previousConfig, nextConfig, 
       ? Math.min(prevDeadline, Math.max(latestToday, recomputed))
       : Math.max(latestToday, recomputed);
     clearRetries();
-    day.nextRetryAt = day[field] = new Date(target).toISOString();
+    day[field] = new Date(target).toISOString();
     return true;
   }
   return false;

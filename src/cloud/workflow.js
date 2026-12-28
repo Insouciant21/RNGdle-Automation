@@ -2,7 +2,7 @@ import { getDailyRoll, AuthenticationRequiredError } from "../rngdle.js";
 import { composeDailyPoem } from "../poem-http.js";
 import { sendRollEmail, sendAuthenticationRequiredEmail } from "../mail.js";
 import { fetchAchievementsSummary } from "../achievements.js";
-import { nextRetryAt } from "../schedule.js";
+import { nextRetryAt, workflowRetryAt } from "../schedule.js";
 import { errorSummary, log } from "../logger.js";
 
 function pruneState(state, keep = 45) {
@@ -19,7 +19,7 @@ export async function advanceWorkflow(config, state, date, dependencies = {}) {
   const store = config.storage.adapter;
   const persist = () => store.put("state", state);
   const clearRetry = () => {
-    for (const field of ["nextRetryAt", "nextRngdleRetryAt", "nextPoemRetryAt", "nextEmailRetryAt"]) current[field] = null;
+    for (const field of ["nextRetryAt", "nextRngdleRetryAt", "nextPoemRetryAt", "nextEmailRetryAt"]) delete current[field];
   };
   const stage = !current.result ? "rngdle"
     : config.poem.enabled && !current.result.poem && current.status !== "email_pending" ? "poem" : "email";
@@ -31,14 +31,13 @@ export async function advanceWorkflow(config, state, date, dependencies = {}) {
   current.lastAttemptAt = now().toISOString();
   current.lastError = null;
   clearRetry();
-  current.nextRetryAt = current[retryField] = nextRetryAt(now(), retryMinutes);
+  current[retryField] = nextRetryAt(now(), retryMinutes);
   const attemptField = stage === "rngdle" ? "attempts" : `${stage}Attempts`;
   current[attemptField] = (current[attemptField] ?? 0) + 1;
-  current[stage === "rngdle" ? "lastRngdleAttemptAt" : stage === "poem" ? "lastPoemAttemptAt" : "lastEmailAttemptAt"] = now().toISOString();
   pruneState(state);
   // Save the recovery deadline before issuing any external side effect.
   await persist();
-  await store.setAlarm?.(Date.parse(current.nextRetryAt));
+  await store.setAlarm?.(Date.parse(current[retryField]));
   try {
     if (stage === "rngdle") {
       current.result = await getRoll(config);
@@ -67,12 +66,10 @@ export async function advanceWorkflow(config, state, date, dependencies = {}) {
         await persist();
       }
       if (!current.emailSentAt) {
-        const info = await sendRoll(config, date, current.result, { achievements: current.achievements ?? null });
+        await sendRoll(config, date, current.result, { achievements: current.achievements ?? null });
         current.emailSentAt = now().toISOString();
-        current.emailMessageId = info?.messageId ?? null;
       }
       current.status = "success";
-      current.completedAt = now().toISOString();
     }
     clearRetry();
     await persist();
@@ -94,11 +91,11 @@ export async function advanceWorkflow(config, state, date, dependencies = {}) {
       }
     } else {
       current.status = stage === "rngdle" ? "failed" : `${stage}_pending`;
-      current.nextRetryAt = current[retryField] = nextRetryAt(now(), retryMinutes);
+      current[retryField] = nextRetryAt(now(), retryMinutes);
       await persist();
     }
     log("error", "RNGdle workflow stage failed", {
-      date, stage, attempt: current[attemptField], nextRetryAt: current.nextRetryAt ?? null, error: current.lastError,
+      date, stage, attempt: current[attemptField], nextRetryAt: workflowRetryAt(current) ?? null, error: current.lastError,
     });
   }
 }

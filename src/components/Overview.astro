@@ -2,14 +2,14 @@
 import {
   formatCount,
   formatLocalTooltip,
-  formatRelativeHint,
   formatUtcTimestamp,
-  nextScheduledUtcIso,
   pipelineStages,
   rarityLabel,
   resolveBadgeRarity,
   resolveRarity,
   runStatusInfo,
+  scheduleHint,
+  stepSymbol,
 } from '../ui-format.js';
 
 const { overview } = Astro.props;
@@ -32,18 +32,8 @@ const rarity = result ? resolveRarity(result.rarity) : 'unknown';
 const badges = Array.isArray(result?.badges) ? result.badges : null;
 const statusMeta = runStatusInfo(latest?.status);
 const stages = pipelineStages(latest, schedule);
-const stepSymbol = (state) => (state === 'done' ? '✓' : state === 'active' ? '●' : state === 'failed' || state === 'waiting' ? '!' : state === 'disabled' ? '–' : '○');
 const tryUnit = (count) => (count === 1 ? 'try' : 'tries');
-const nextRunTarget = status?.state === 'authenticated'
-  ? (latest?.nextRetryAt ?? nextScheduledUtcIso(schedule?.time))
-  : null;
-const scheduleHint = status?.state === 'idle'
-  ? 'Paused'
-  : status?.state === 'waiting'
-    ? 'Paused for login'
-    : nextRunTarget
-      ? `Next ${formatRelativeHint(nextRunTarget)}`
-      : '';
+const nextScheduleHint = scheduleHint(status?.state, latest?.nextRetryAt, schedule?.time);
 const likesPct = likes?.maxPerDay ? Math.min(100, Math.round(((likes.todayCount ?? 0) / likes.maxPerDay) * 100)) : 0;
 ---
 <section id="view-overview" class="view">
@@ -66,7 +56,7 @@ const likesPct = likes?.maxPerDay ? Math.min(100, Math.round(((likes.todayCount 
     <div class="telemetry-cell schedule-cell">
       <span class="cell-label">Daily schedule</span>
       <span id="schedule-meta" class="schedule-primary">{schedule ? `${schedule.time} ${schedule.timezone}` : 'Loading schedule'}</span>
-      <span id="schedule-next" class="schedule-sub">{scheduleHint}</span>
+      <span id="schedule-next" class="schedule-sub">{nextScheduleHint}</span>
     </div>
 
     <div class="feature-pills">

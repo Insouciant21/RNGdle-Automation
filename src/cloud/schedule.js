@@ -16,7 +16,7 @@ function nextWorkflowWake(config, state, now) {
     : nextScheduled;
 }
 
-export function nextReturnLikeWake(config, social, now = new Date()) {
+function nextReturnLikeWake(config, social, now = new Date()) {
   if (!config.likes?.enabled) return Infinity;
   const interval = (config.likes.pollMinutes ?? 60) * 60_000;
   const last = Date.parse(social?.lastCheckedAt);

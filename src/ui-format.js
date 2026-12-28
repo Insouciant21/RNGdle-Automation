@@ -1,8 +1,7 @@
 import { badgeRarity, normalizeRarity, rarityLabel } from "./rarity.js";
+import { DAILY_RUN_TIME } from "./schedule.js";
 
 export { rarityLabel };
-
-export const RARITY_KEYS = ["trash", "common", "uncommon", "rare", "epic", "anomaly", "mythic"];
 
 const RUN_STATUS_META = {
   success: { label: "Completed", tone: "success" },
@@ -15,8 +14,7 @@ const RUN_STATUS_META = {
 };
 
 export function resolveRarity(value) {
-  const normalized = normalizeRarity(value);
-  return RARITY_KEYS.includes(normalized) ? normalized : "unknown";
+  return normalizeRarity(value);
 }
 
 export function resolveBadgeRarity(badge) {
@@ -77,13 +75,29 @@ export function runStatusInfo(status) {
   return RUN_STATUS_META[status] ?? { label: status || "No runs", tone: "neutral" };
 }
 
+export function stepSymbol(state) {
+  return state === "done" ? "✓" : state === "active" ? "●" : state === "failed" || state === "waiting" ? "!" : state === "disabled" ? "–" : "○";
+}
+
+function retryTargetIso(statusState, nextRetryAt, scheduleTime, nowMs = Date.now()) {
+  if (statusState !== "authenticated") return null;
+  return nextRetryAt ?? nextScheduledUtcIso(scheduleTime, nowMs);
+}
+
+export function scheduleHint(statusState, nextRetryAt, scheduleTime, nowMs = Date.now()) {
+  if (statusState === "idle") return "Paused";
+  if (statusState === "waiting") return "Paused for login";
+  const target = retryTargetIso(statusState, nextRetryAt, scheduleTime, nowMs);
+  return target ? `Next ${formatRelativeHint(target, nowMs)}` : "";
+}
+
 /**
  * Computes visual step state (`done` | `active` | `failed` | `waiting` | `disabled` | `pending`)
  * for each of the 3 workflow stages so SSR and client polling render identically.
  */
 export function pipelineStages(latest, schedule) {
   const poemEnabled = Boolean(schedule?.poemEnabled);
-  const scheduleLabel = `${schedule?.time ?? "01:00"} ${schedule?.timezone ?? "UTC"}`;
+  const scheduleLabel = `${schedule?.time ?? DAILY_RUN_TIME} ${schedule?.timezone ?? "UTC"}`;
   if (!latest) {
     return {
       roll: { state: "pending", note: `Awaiting ${scheduleLabel}` },

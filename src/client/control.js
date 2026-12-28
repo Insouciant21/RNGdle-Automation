@@ -1,14 +1,14 @@
 import {
   formatCount,
   formatLocalTooltip,
-  formatRelativeHint,
   formatUtcTimestamp,
-  nextScheduledUtcIso,
   pipelineStages,
   rarityLabel,
   resolveBadgeRarity,
   resolveRarity,
   runStatusInfo,
+  scheduleHint,
+  stepSymbol,
 } from "../ui-format.js";
 
 const byId = (id) => document.getElementById(id);
@@ -21,14 +21,9 @@ let selectedDate = null;
 let cachedLogs = [];
 let hasLoadedLogs = false;
 const expandedLogIds = new Set();
-
-function stepSymbol(state) {
-  if (state === "done") return "✓";
-  if (state === "active") return "●";
-  if (state === "failed" || state === "waiting") return "!";
-  if (state === "disabled") return "–";
-  return "○";
-}
+let lastHistorySignature = "";
+let lastBadgeSignature = "";
+let lastAchievementSignature = "";
 
 function setText(id, value, fallback = "-") {
   const element = byId(id);
@@ -76,6 +71,9 @@ function renderBadges(result) {
   if (!list) return;
   const badges = Array.isArray(result?.badges) ? result.badges : [];
   setText("badge-count-label", `${badges.length} badge${badges.length === 1 ? "" : "s"}`);
+  const signature = JSON.stringify([result?.date, badges]);
+  if (signature === lastBadgeSignature) return;
+  lastBadgeSignature = signature;
   list.replaceChildren();
   if (!badges.length) {
     const empty = document.createElement("div");
@@ -179,6 +177,9 @@ function renderAchievements(achievements) {
   setText("achievements-unlocked-count", String(unlocked.length));
   const list = byId("achievements-unlocked-list");
   if (!list) return;
+  const signature = JSON.stringify([selectedDate, unlocked]);
+  if (signature === lastAchievementSignature) return;
+  lastAchievementSignature = signature;
   list.replaceChildren();
   if (!unlocked.length) {
     const empty = document.createElement("div");
@@ -244,6 +245,9 @@ function renderHistory(data, activeDate) {
   if (!list) return;
   const history = Array.isArray(data?.history) ? data.history : [];
   setText("history-count", history.length ? `${history.length} day${history.length === 1 ? "" : "s"}` : "No history");
+  const signature = JSON.stringify([activeDate, history.map((day) => [day.date, day.status, day.result, day.achievements])]);
+  if (signature === lastHistorySignature) return;
+  lastHistorySignature = signature;
   list.replaceChildren();
   if (!history.length) {
     const empty = document.createElement("div");
@@ -329,17 +333,7 @@ function renderOverview(data) {
   setHidden("alert-banner", state !== "waiting");
 
   setText("schedule-meta", `${data.schedule.time} ${data.schedule.timezone}`);
-  const nextRunTarget = state === "authenticated"
-    ? (data.latest?.nextRetryAt ?? nextScheduledUtcIso(data.schedule.time))
-    : null;
-  const scheduleHint = state === "idle"
-    ? "Paused"
-    : state === "waiting"
-      ? "Paused for login"
-      : nextRunTarget
-        ? `Next ${formatRelativeHint(nextRunTarget)}`
-        : "";
-  setText("schedule-next", scheduleHint, "");
+  setText("schedule-next", scheduleHint(state, data.latest?.nextRetryAt, data.schedule.time), "");
 
   setClass("poem-feature-pill", `mini-pill ${data.schedule.poemEnabled ? "on" : ""}`);
   setText("poem-feature-pill", data.schedule.poemEnabled ? "Poem: On" : "Poem: Off");
@@ -599,6 +593,9 @@ function setup() {
   if (pollTimer) clearInterval(pollTimer);
   selectedDate = null;
   hasLoadedLogs = false;
+  lastHistorySignature = "";
+  lastBadgeSignature = "";
+  lastAchievementSignature = "";
 
   byId("history-reset")?.addEventListener("click", () => {
     selectedDate = null;
@@ -785,10 +782,14 @@ function setup() {
     } catch {}
   })();
 
-  pollTimer = setInterval(() => {
-    refreshOverview();
-    if (byId("log-auto")?.checked) loadLogs();
-  }, 3000);
+  // Overview owns the full 3s overview poller. Logs only polls logs when auto-refresh is enabled.
+  if (byId("view-overview")) {
+    pollTimer = setInterval(refreshOverview, 3000);
+  } else if (byId("log-panel")) {
+    pollTimer = setInterval(() => {
+      if (byId("log-auto")?.checked) loadLogs();
+    }, 3000);
+  }
 }
 
 document.addEventListener("astro:before-preparation", () => {

@@ -28,11 +28,8 @@ export function createReturnLikeState(now = new Date()) {
     lastCheckedAt: null,
     processedIds: [],
     actionsByDate: {},
-    baselineCount: 0,
     baselineCompleted: false,
-    lastActionAt: null,
     lastActor: null,
-    lastActivityId: null,
     heartActionId: null,
     heartActionExpiresAt: null,
     lastError: null,
@@ -128,9 +125,8 @@ function addProcessed(state, ids) {
   state.processedIds = [...current].slice(-MAX_PROCESSED_IDS);
 }
 
-function markGroup(state, group, reason) {
+function markGroup(state, group) {
   addProcessed(state, group.notifications.map((item) => item.id));
-  if (reason) state.lastSkippedReason = reason;
 }
 
 function groupNotifications(notifications, processed, initializedAt) {
@@ -169,11 +165,11 @@ export async function processReturnLikes(config, state, dependencies = {}) {
     const inbox = await getNotifications(session, NOTIFICATION_LIMIT);
     if (initialized) {
       addProcessed(state, inbox.notifications.map((item) => item.id));
-      state.baselineCount = inbox.notifications.length;
+      const baselineCount = inbox.notifications.length;
       state.baselineCompleted = true;
       state.lastCheckedAt = iso(now);
-      log("info", "Return-like baseline recorded", { notifications: state.baselineCount });
-      return { baseline: true, liked: 0, skipped: 0, checked: state.baselineCount };
+      log("info", "Return-like baseline recorded", { notifications: baselineCount });
+      return { baseline: true, liked: 0, skipped: 0, checked: baselineCount };
     }
 
     const viewer = await getViewer(session);
@@ -190,7 +186,7 @@ export async function processReturnLikes(config, state, dependencies = {}) {
         break;
       }
       if (group.displayName.toLowerCase() === viewer.displayName.toLowerCase()) {
-        markGroup(state, group, "self");
+        markGroup(state, group);
         skipped++;
         continue;
       }
@@ -201,16 +197,15 @@ export async function processReturnLikes(config, state, dependencies = {}) {
       } catch (error) {
         if (error instanceof AuthenticationRequiredError) throw error;
         state.lastError = errorSummary(error);
-        state.lastSkippedReason = "roll_lookup_failed";
         break;
       }
       if (!target) {
-        markGroup(state, group, "no_roll");
+        markGroup(state, group);
         skipped++;
         continue;
       }
       if (Date.parse(target.rolledAt) < now.getTime() - config.likes.lookbackDays * 24 * 60 * 60 * 1000) {
-        markGroup(state, group, "stale_roll");
+        markGroup(state, group);
         skipped++;
         continue;
       }
@@ -218,7 +213,7 @@ export async function processReturnLikes(config, state, dependencies = {}) {
       try {
         const hearts = await getHeartIds(session, target.activityId);
         if (hearts.has(viewer.id)) {
-          markGroup(state, group, "already_liked");
+          markGroup(state, group);
           skipped++;
           continue;
         }
@@ -246,17 +241,13 @@ export async function processReturnLikes(config, state, dependencies = {}) {
         state.heartActionId = null;
         state.heartActionExpiresAt = null;
         state.lastError = errorSummary(error);
-        state.lastSkippedReason = "heart_failed";
         break;
       }
 
       markGroup(state, group);
       liked++;
       state.actionsByDate[today] = (state.actionsByDate[today] ?? 0) + 1;
-      state.lastActionAt = iso(now);
       state.lastActor = group.displayName;
-      state.lastActivityId = target.activityId;
-      state.lastSkippedReason = null;
       log("info", "Returned a RNGdle heart", { actor: group.displayName, activityId: target.activityId, roll: target.number });
     }
 

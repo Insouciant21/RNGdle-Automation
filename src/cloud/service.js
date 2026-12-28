@@ -69,7 +69,6 @@ export class AutomationService {
   async readOverrides(store = this.storage) { return sanitizeStoredOverrides(await store.get(SETTINGS_STORAGE_KEY)); }
   async baseConfig() { return workerConfig(this.env, this.storage); }
   async config() { return workerConfig(this.env, this.storage, await this.readOverrides()); }
-  async hasConfig() { try { await this.config(); return true; } catch { return false; } }
 
   async settingsPayload() {
     const overrides = await this.readOverrides();
@@ -121,8 +120,11 @@ export class AutomationService {
 
   async schedule() {
     const meta = await this.meta();
-    if (meta.paused || meta.authenticated === false || !(await this.hasConfig())) return this.storage.deleteAlarm();
-    const at = nextWake(await this.config(), await this.state(), this.dependencies.now?.() ?? new Date(), await this.storage.get("social"));
+    if (meta.paused || meta.authenticated === false) return this.storage.deleteAlarm();
+    let config;
+    try { config = await this.config(); }
+    catch { return this.storage.deleteAlarm(); }
+    const at = nextWake(config, await this.state(), this.dependencies.now?.() ?? new Date(), await this.storage.get("social"));
     await this.storage.setAlarm(at);
   }
 
@@ -310,7 +312,7 @@ export class AutomationService {
     for (const day of Object.values(state.days)) {
       if (day.status === "auth_required") {
         day.status = day.result ? config.poem.enabled && !day.result.poem ? "poem_pending" : "email_pending" : "pending";
-        day.nextRetryAt = null;
+        for (const field of ["nextRngdleRetryAt", "nextPoemRetryAt", "nextEmailRetryAt"]) day[field] = null;
         day.authenticationNotifiedAt = null;
       }
     }

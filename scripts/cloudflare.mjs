@@ -9,10 +9,6 @@ import { workerConfig, configToEnv, splitWorkerBindings } from "../src/cloud/con
 import { isControlPasswordConfigured } from "../src/control-auth.js";
 
 const [command, ...args] = process.argv.slice(2);
-async function exists(file) {
-  try { await fs.access(file); return true; }
-  catch { return false; }
-}
 const credentialsPath = process.env.ADMIN_CREDENTIALS ?? "data/cloudflare-admin.json";
 async function privateFile(file, value) {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -30,9 +26,6 @@ function run(program, values, options = {}) {
   const result = spawnSync(program, values, { encoding: "utf8", ...options });
   if (result.status !== 0) throw new Error(result.stderr || result.stdout || result.error?.message || `${program} failed`);
   return result.stdout;
-}
-function cfCli(...values) {
-  return JSON.parse(run("pnpm", ["exec", "cf", ...values, "--quiet"], { env: process.env }));
 }
 async function uploadSecrets(secrets, workerName) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-secrets-"));
@@ -90,8 +83,6 @@ if (command === "init") {
   credentials.origin ??= config.control.publicUrl;
   await privateFile(credentialsPath, credentials);
   const bindings = { ...configToEnv(config), ADMIN_TOKEN: credentials.token };
-  if (typeof bindings.LLM_MODEL !== "string" || !bindings.LLM_MODEL.startsWith("@cf/")) delete bindings.LLM_MODEL;
-  if (!new Set(["disabled", "none", "low", "high", "max"]).has(bindings.LLM_THINKING)) delete bindings.LLM_THINKING;
   if (password !== undefined) bindings.CONTROL_PASSWORD = password;
   await privateFile("data/cloudflare-secrets.json", bindings);
   if (args.includes("--local")) {
@@ -122,36 +113,7 @@ if (command === "init") {
   const data = await endpoint("export");
   await privateFile(destination, data);
   console.log(JSON.stringify({ file: destination, days: Object.keys(data.state.days).length }));
-} else if (command === "preflight") {
-  const account = process.env.CLOUDFLARE_ACCOUNT_ID;
-  const zoneName = process.env.CLOUDFLARE_ZONE_NAME;
-  const hostname = process.env.CONTROL_HOSTNAME;
-  if (!account || !zoneName || !hostname) throw new Error("Set CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_ZONE_NAME, and CONTROL_HOSTNAME before preflight");
-  const zones = cfCli("zones", "list", "--name", zoneName, "--per-page", "100");
-  const workers = cfCli("workers", "list", "--per-page", "100");
-  let subscriptions = [];
-  let subscriptionAccess = true;
-  try { subscriptions = cfCli("accounts", "subscriptions", "get", "--per-page", "100"); }
-  catch { subscriptionAccess = false; }
-  const zone = zones[0];
-  let dns = [];
-  let dnsAccess = true;
-  try { dns = zone ? cfCli("dns", "records", "list", "--zone", zone.id, "--name", hostname, "--per-page", "100") : []; }
-  catch { dnsAccess = false; }
-  const domain = workers
-    .flatMap((worker) => (worker.references?.domains ?? []).map((entry) => ({ ...entry, service: worker.name })))
-    .filter((entry) => entry.hostname === hostname);
-  const sampleSubdomainUrl = workers.find((worker) => worker.subdomain?.url)?.subdomain.url;
-  const subdomainSuffix = sampleSubdomainUrl ? new URL(sampleSubdomainUrl).hostname.split(".").slice(1).join(".") : undefined;
-  const subdomain = subdomainSuffix ? { subdomain: subdomainSuffix, url: `https://${hostname}.${subdomainSuffix}` } : {};
-  // `cf` CLI exposes Custom Domains but not zone-level Workers Routes; report
-  // routes as unchecked rather than fabricating hostname/* patterns.
-  const routes = null;
-  await privateFile("data/cloudflare-preflight.json", { account, zone, domain, subscriptions, subdomain, dns, routes, routesChecked: false });
-  console.log(JSON.stringify({ account, zone: zone?.name, zoneId: zone?.id, existingWorkerDomains: domain,
-    subdomain: subdomain.subdomain, subscriptionAccess, dnsAccess, existingRoutes: routes, routesChecked: false,
-    plans: subscriptions.map((entry) => ({ name: entry.rate_plan?.public_name ?? entry.rate_plan?.id, status: entry.state })) }, null, 2));
 } else {
-  console.log("Commands: init <url>, secrets [config-or-backup.json] [--local], origin <url>, import <backup.json>, status, pause, resume, verify <email-binding|rngdle|poem|email>, backup [file], preflight");
+  console.log("Commands: init <url>, secrets [config-or-backup.json] [--local], origin <url>, import <backup.json>, status, pause, resume, verify <email-binding|rngdle|poem|email>, backup [file]");
   process.exitCode = command ? 1 : 0;
 }
