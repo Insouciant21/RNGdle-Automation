@@ -55,7 +55,6 @@ export function splitWorkerBindings(env) {
   const fields = [
     ...ENV_FIELDS,
     ["ADMIN_TOKEN", null, true],
-    ["MIGRATION_TOKEN", null, true],
     ["CONTROL_PASSWORD", null, true],
   ];
   for (const [name, , sensitive] of fields) {

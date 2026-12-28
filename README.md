@@ -52,7 +52,7 @@ mise run build
 
 ## 管理与备份
 
-管理工具通过 `/__admin/*` 和独立 Bearer Token 访问。Token 保存在被忽略的 `data/cloudflare-admin.json`，可用 `ADMIN_CREDENTIALS` 指定其他路径，`ADMIN_ORIGIN` 临时覆盖目标地址。旧版 `/__migration/*`、`MIGRATION_TOKEN`、`MIGRATION_CREDENTIALS` 和 `MIGRATION_ORIGIN` 仍作为兼容回退保留。
+管理工具通过 `/__admin/*` 和 `ADMIN_TOKEN` Secret（Bearer Token）访问。Token 保存在被忽略的 `data/cloudflare-admin.json`，可用 `ADMIN_CREDENTIALS` 指定其他路径，`ADMIN_ORIGIN` 临时覆盖目标地址。旧版 `/__migration/*` 路由与 `MIGRATION_TOKEN` / `MIGRATION_CREDENTIALS` / `MIGRATION_ORIGIN` 变量已不再支持。
 
 ```bash
 mise run cloudflare status

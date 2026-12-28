@@ -13,10 +13,7 @@ async function exists(file) {
   try { await fs.access(file); return true; }
   catch { return false; }
 }
-const credentialsPath = process.env.ADMIN_CREDENTIALS ?? process.env.MIGRATION_CREDENTIALS ??
-  (await exists("data/cloudflare-admin.json") || !(await exists("data/cloudflare-migration.json"))
-    ? "data/cloudflare-admin.json"
-    : "data/cloudflare-migration.json");
+const credentialsPath = process.env.ADMIN_CREDENTIALS ?? "data/cloudflare-admin.json";
 async function privateFile(file, value) {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   await fs.writeFile(file, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
@@ -50,7 +47,7 @@ async function uploadSecrets(secrets, workerName) {
 }
 async function endpoint(action, method = "GET", payload) {
   const credentials = await read(credentialsPath);
-  const origin = process.env.ADMIN_ORIGIN ?? process.env.MIGRATION_ORIGIN ?? credentials.origin;
+  const origin = process.env.ADMIN_ORIGIN ?? credentials.origin;
   if (!origin) throw new Error("Set ADMIN_ORIGIN to the deployed Worker URL");
   const response = await fetch(new URL(`/__admin/${action}`, origin), {
     method,

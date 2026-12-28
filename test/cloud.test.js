@@ -117,17 +117,19 @@ test("import requires a bearer token and empty storage, ignoring the old passwor
   const service = new AutomationService(storage, { ...fixtureBindings(), ADMIN_TOKEN: "admin-private", CONTROL_PUBLIC_URL: "https://control.example.com" });
   const data = await bundle();
   data.config = { ...data.config, timezone: "Asia/Shanghai", schedule: { ...data.config.schedule, time: "08:02" } };
-  assert.equal((await service.fetch(request("/__migration/import", data))).status, 404);
+  assert.equal((await service.fetch(request("/__admin/import", data))).status, 404);
+  assert.equal((await service.fetch(request("/__migration/import", data))).status, 401);
   const headers = { Authorization: "Bearer admin-private" };
-  assert.equal((await service.fetch(request("/__migration/import", data, headers))).status, 200);
+  assert.equal((await service.fetch(request("/__migration/import", data, headers))).status, 401);
+  assert.equal((await service.fetch(request("/__admin/import", data, headers))).status, 200);
   assert.equal(await service.storage.get("auth"), undefined);
   assert.equal((await service.storage.get("meta")).paused, true);
-  assert.equal((await service.fetch(request("/__migration/import", data, headers))).status, 409);
+  assert.equal((await service.fetch(request("/__admin/import", data, headers))).status, 409);
   const login = await service.fetch(request("/api/auth/login", { password: "control-test-password" }));
   assert.equal(login.status, 200);
   assert.match(login.headers.get("set-cookie"), /HttpOnly.*Secure/);
   assert.equal("password" in await service.storage.get("auth"), false);
-  const backup = await (await service.fetch(request("/__migration/export", undefined, headers))).json();
+  const backup = await (await service.fetch(request("/__admin/export", undefined, headers))).json();
   assert.equal(backup.config.timezone, "UTC");
   assert.equal(backup.config.schedule.time, "01:00");
   assert.equal("auth" in backup, false);
@@ -170,17 +172,17 @@ test("backups restore return-like history and daily limits without resetting the
     actionsByDate: { "2026-10-18": 3 },
   };
   const headers = { Authorization: "Bearer admin-private" };
-  assert.equal((await service.fetch(request("/__migration/import", data, headers))).status, 200);
-  const exported = await (await service.fetch(request("/__migration/export", undefined, headers))).json();
+  assert.equal((await service.fetch(request("/__admin/import", data, headers))).status, 200);
+  const exported = await (await service.fetch(request("/__admin/export", undefined, headers))).json();
   assert.deepEqual(exported.social, data.social);
   const target = new MemoryStorage();
   const restored = new AutomationService(target, env);
-  assert.equal((await restored.fetch(request("/__migration/import", exported, headers))).status, 200);
+  assert.equal((await restored.fetch(request("/__admin/import", exported, headers))).status, 200);
   assert.deepEqual(await restored.storage.get("social"), data.social);
 
   const invalid = new AutomationService(new MemoryStorage(), env);
   data.social.initializedAt = "invalid";
-  assert.equal((await invalid.fetch(request("/__migration/import", data, headers))).status, 400);
+  assert.equal((await invalid.fetch(request("/__admin/import", data, headers))).status, 400);
 });
 
 test("concurrent alarms serialize and never generate a second roll", async () => {

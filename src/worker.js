@@ -39,8 +39,7 @@ export default {
         );
       }
     }
-    if (pathname.startsWith("/api/") || pathname.startsWith("/preview/") ||
-        pathname.startsWith("/__admin/") || pathname.startsWith("/__migration/")) {
+    if (pathname.startsWith("/api/") || pathname.startsWith("/preview/") || pathname.startsWith("/__admin/")) {
       if (request.body) {
         const maximum = pathname.endsWith("/import") ? 2 * 1024 * 1024 : 32768;
         const payload = await readBoundedStream(request.body, maximum);
