@@ -1,6 +1,20 @@
 import { test, expect } from "@playwright/test";
 import { bundle } from "../helpers/cloud-fixture.js";
 
+// SSR renders overview into an application/json script; override that embedded
+// initial state to simulate specific SSR states without relying on client API calls.
+async function mockInitialOverview(page, transform) {
+  await page.route((url) => url.pathname === "/" || url.pathname === "/auth", async (route) => {
+    const response = await route.fetch();
+    let html = await response.text();
+    html = html.replace(/(<script type="application\/json" id="initial-overview">)([\s\S]*?)(<\/script>)/, (_match, open, json, close) => {
+      const data = transform(JSON.parse(json));
+      return `${open}${JSON.stringify(data).replace(/</g, "\\u003c")}${close}`;
+    });
+    await route.fulfill({ response, body: html });
+  });
+}
+
 test.beforeAll(async ({ request }) => {
   const data = await bundle();
   data.state.days["2026-10-17"] = {
@@ -57,14 +71,42 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto("/");
   await expect(page).toHaveURL(/\/login$/);
+  await expect(page.locator("#login-form")).toBeVisible();
+  await expect(page.locator("#setup-note")).toBeHidden();
+  const loginResponse = await page.context().request.get("/login");
+  expect(loginResponse.status()).toBe(200);
+  expect(loginResponse.headers()["cache-control"]).toBe("private, no-store");
+  expect(loginResponse.headers()["cdn-cache-control"]).toBe("no-store");
+  expect(loginResponse.headers()["x-content-type-options"]).toBe("nosniff");
   await page.locator("#password").fill("control-test-password");
   await page.locator("#password-toggle").click();
   await expect(page.locator("#password")).toHaveAttribute("type", "text");
   await page.locator("#password-toggle").click();
   await expect(page.locator("#password")).toHaveAttribute("type", "password");
   await page.screenshot({ path: "test-results/control-login.png" });
+  let sessionApiCalls = 0;
+  let overviewApiCalls = 0;
+  const trackApis = (req) => {
+    const pathname = new URL(req.url()).pathname;
+    if (pathname === "/api/auth/session") sessionApiCalls++;
+    if (pathname === "/api/overview") overviewApiCalls++;
+  };
+  page.on("request", trackApis);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.locator("#roll-number")).toHaveText("123456");
+  await expect(page).toHaveTitle("Overview · RNGdle Control");
+  // First paint reuses SSR session/CSRF and overview hydration without extra API calls.
+  await page.waitForTimeout(1500);
+  expect(sessionApiCalls).toBe(0);
+  expect(overviewApiCalls).toBe(0);
+
+  // Authenticated requests to login aliases redirect back to / at the server.
+  for (const path of ["/login", "/login/", "/login.html"]) {
+    const res = await page.context().request.get(path, { maxRedirects: 0 });
+    expect(res.status()).toBe(302);
+    expect(res.headers()["location"]).toBe("/");
+    expect(res.headers()["cdn-cache-control"]).toBe("no-store");
+  }
   const sansFont = await page.evaluate(async () => {
     await document.fonts.load('16px "Inter Variable"');
     return {
@@ -119,8 +161,17 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   await page.locator("#preview-toggle").click();
   await expect(page.locator("#preview-drawer")).toBeHidden();
 
+  overviewApiCalls = 0;
+  sessionApiCalls = 0;
   await page.getByRole("link", { name: "Logs", exact: true }).click();
   await expect(page).toHaveURL(/\/logs$/);
+  await expect(page).toHaveTitle("Logs · RNGdle Control");
+  await page.waitForTimeout(600);
+  expect(sessionApiCalls).toBe(0);
+  expect(overviewApiCalls).toBe(0);
+  const logsResponse = await page.context().request.get("/logs");
+  expect(logsResponse.headers()["cache-control"]).toBe("private, no-store");
+  expect(logsResponse.headers()["cdn-cache-control"]).toBe("no-store");
   let overviewPolls = 0;
   page.on("request", (req) => { if (new URL(req.url()).pathname === "/api/overview") overviewPolls++; });
   await page.waitForTimeout(3200);
@@ -138,12 +189,14 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   expect(logsHtml).toContain("Backup imported");
   await page.getByRole("link", { name: "Authentication", exact: true }).click();
   await expect(page).toHaveURL(/\/auth$/);
+  await expect(page).toHaveTitle("Authentication · RNGdle Control");
   await expect(page.locator("#rngdle-account")).toHaveText("player@example.com");
   await expect(page.locator("#auth-submit")).toBeEnabled();
   await expect(page.locator("#inbound-auth-tag")).toHaveText("Optional · Off");
   await expect(page.locator("#inbound-auth-from")).toHaveText("player@example.com");
   await page.getByRole("link", { name: "Settings", exact: true }).click();
   await expect(page).toHaveURL(/\/settings$/);
+  await expect(page).toHaveTitle("Settings · RNGdle Control");
   await expect(page.locator("#view-settings")).toHaveAttribute("data-settings-loaded", "true");
   await page.locator('input[name="POEM_ENABLED"]').uncheck();
   await page.getByRole("button", { name: "Save settings", exact: true }).click();
@@ -194,8 +247,16 @@ test("Workers rejects missing CSRF and removed endpoints, keeping deployment sec
   expect((await overview.json()).schedule).toMatchObject({ time: "01:00", timezone: "UTC" });
   const duplicate = await request.post("/__admin/import", { headers: { Authorization: "Bearer e2e-admin-token" }, data: await bundle() });
   expect(duplicate.status()).toBe(409);
+  expect(overview.headers()["x-content-type-options"]).toBe("nosniff");
+  expect(noCsrf.headers()["x-content-type-options"]).toBe("nosniff");
+  const statusRes = await request.get("/api/status");
+  expect(statusRes.status()).toBe(200);
+  expect(statusRes.headers()["cache-control"]).toBe("no-store");
+  expect(statusRes.headers()["x-content-type-options"]).toBe("nosniff");
   const oversized = await request.post("/api/auth/login", { data: { password: "x".repeat(40000) } });
   expect(oversized.status()).toBe(413);
+  expect(oversized.headers()["x-content-type-options"]).toBe("nosniff");
+  expect(oversized.headers()["cache-control"]).toBe("no-store");
 });
 
 test("Achievement card transitions from empty SSR to refreshed snapshot and reloads inline preview", async ({ page }) => {
@@ -207,8 +268,6 @@ test("Achievement card transitions from empty SSR to refreshed snapshot and relo
   await expect(page.locator("#roll-number")).toHaveText("123456");
 
   let hasSnapshot = false;
-  let releaseSession = null;
-  const sessionGate = new Promise((resolve) => { releaseSession = resolve; });
   const snapshot = {
     fetchedAt: "2026-10-18T00:04:00Z",
     displayName: "player",
@@ -223,7 +282,12 @@ test("Achievement card transitions from empty SSR to refreshed snapshot and relo
     },
   };
 
-  // Intercept browser-side overview and refresh calls to model an initially empty snapshot.
+  // Model an initially empty SSR overview, then browser-side overview/refresh calls.
+  await mockInitialOverview(page, (data) => {
+    data.achievements = null;
+    for (const day of data.history ?? []) day.achievements = null;
+    return data;
+  });
   await page.route("**/api/overview", async (route) => {
     const response = await route.fetch();
     const json = await response.json();
@@ -231,11 +295,9 @@ test("Achievement card transitions from empty SSR to refreshed snapshot and relo
     for (const day of json.history ?? []) day.achievements = hasSnapshot ? snapshot : null;
     await route.fulfill({ response, json });
   });
-  await page.route("**/api/auth/session", async (route) => {
-    await sessionGate;
-    await route.continue();
-  });
+  let refreshCsrfHeader = null;
   await page.route("**/api/achievements/refresh", async (route) => {
+    refreshCsrfHeader = route.request().headers()["x-csrf-token"] ?? null;
     const cookies = route.request().headers()["cookie"] ?? "";
     expect(cookies).toContain("rngdle_control_session");
     hasSnapshot = true;
@@ -248,7 +310,7 @@ test("Achievement card transitions from empty SSR to refreshed snapshot and relo
     await route.fulfill({ status: 200, contentType: "text/html", body });
   });
 
-  await page.reload();
+  await page.goto("/");
   await expect(page.locator("#roll-number")).toHaveText("123456");
   // Section and Refresh button are visible even with no snapshot yet.
   await expect(page.locator("#achievements-section")).toBeVisible();
@@ -256,18 +318,17 @@ test("Achievement card transitions from empty SSR to refreshed snapshot and relo
   await expect(page.locator("#achievements-body")).toBeHidden();
   await expect(page.locator("#achievements-empty")).toBeVisible();
 
-  // Open inline preview BEFORE snapshot exists, then click Refresh immediately while CSRF may still be pending.
+  // Open inline preview BEFORE snapshot exists, then click Refresh.
   await page.locator("#preview-toggle").click();
   await expect(page.locator("#preview-frame")).toBeVisible();
   await expect.poll(async () => (await page.locator("#preview-frame").contentFrame().locator("#mail-body").textContent()) ?? "").toContain("EMAIL WITHOUT");
 
-  // Trigger refresh while CSRF request is still gated; button must wait instead of sending a 403 request.
-  const refreshClick = page.locator("#achievements-refresh").click();
-  await expect(page.locator("#achievements-refresh")).toHaveText("Refreshing…");
-  releaseSession();
-  await refreshClick;
+  const expectedCsrf = await page.locator('meta[name="csrf-token"]').getAttribute("content");
+  expect(expectedCsrf).toBeTruthy();
+  await page.locator("#achievements-refresh").click();
 
   await expect(page.locator("#achievements-body")).toBeVisible();
+  expect(refreshCsrfHeader).toBe(expectedCsrf);
   await expect(page.locator("#achievements-poetry")).toBeVisible();
   await expect(page.locator("#poetry-total")).toHaveText("10");
   await expect(page.locator("#poetry-next-milestone")).toBeVisible();
@@ -300,6 +361,10 @@ test("Authentication page auto-refreshes status when login is renewed externally
 
   let renewed = false;
   let overviewCalls = 0;
+  await mockInitialOverview(page, (data) => {
+    data.status = { state: "waiting", label: "Waiting for RNGdle login" };
+    return data;
+  });
   await page.route("**/api/overview", async (route) => {
     overviewCalls++;
     const response = await route.fetch();

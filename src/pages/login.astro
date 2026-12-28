@@ -1,6 +1,7 @@
 ---
-export const prerender = true;
 import AuthLayout from '../layouts/AuthLayout.astro';
+
+const configured = Astro.locals.session?.configured !== false;
 ---
 <AuthLayout title="RNGdle Control sign in">
   <main class="login-shell">
@@ -12,7 +13,7 @@ import AuthLayout from '../layouts/AuthLayout.astro';
           <p class="login-subtitle">Private Operations Console</p>
         </div>
       </div>
-      <form id="login-form" class="login-form">
+      <form id="login-form" class="login-form" hidden={!configured}>
         <label class="field-label" for="password">Control password</label>
         <div class="password-field">
           <input id="password" type="password" autocomplete="current-password" placeholder="Enter control password" required autofocus />
@@ -21,7 +22,7 @@ import AuthLayout from '../layouts/AuthLayout.astro';
         <button id="submit" class="submit-btn" type="submit">Sign in</button>
         <div id="feedback" class="feedback" role="alert"></div>
       </form>
-      <div class="setup-note" id="setup-note" hidden>
+      <div class="setup-note" id="setup-note" hidden={configured}>
         <strong>Setup required</strong>
         <p>Set the <code>CONTROL_PASSWORD</code> Worker secret (8–512 characters) to enable console sign-in.</p>
       </div>

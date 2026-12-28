@@ -45,8 +45,15 @@ test("Worker control APIs expose results and previews without exposing credentia
   assert.deepEqual(overview.inboundAuth, { configured: false, maskedTo: null, allowedFrom: "player@example.com" });
   assert.equal(overview.achievements, null);
   assert.doesNotMatch(JSON.stringify(overview), /llm-private|private-admin-token|control-test-password/);
+  assert.equal((await authorized("/api/overview")).headers.get("x-content-type-options"), "nosniff");
+  assert.equal((await authorized("/api/overview")).headers.get("cache-control"), "no-store");
+  const unauthorized = await request("/api/overview");
+  assert.equal(unauthorized.status, 401);
+  assert.equal(unauthorized.headers.get("x-content-type-options"), "nosniff");
   const preview = await authorized("/preview/email?type=result");
   assert.equal(preview.status, 200);
+  assert.equal(preview.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(preview.headers.get("cache-control"), "no-store");
   assert.match(preview.headers.get("content-security-policy"), /default-src 'none'/);
   assert.match(await preview.text(), /123456/);
   assert.equal((await authorized("/preview/email?type=unknown")).status, 400);
