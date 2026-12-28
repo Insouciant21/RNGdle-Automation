@@ -35,6 +35,7 @@ function summarizeDay(date, day) {
     date,
     status: day.status,
     emailSent: Boolean(day.emailSentAt),
+    poemModel: day.poemModel ?? null,
     result,
     achievements: result ? day.achievements ?? null : null,
   };

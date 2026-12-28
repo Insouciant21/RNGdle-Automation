@@ -19,6 +19,7 @@ test.beforeAll(async ({ request }) => {
       badges: [{ id: "EVEN", label: "Even Steven", emoji: "⚖️", description: "Rolled an even number", score: 2500, rarity: "uncommon", isNew: true }],
       poem: "silver water",
     },
+    poemModel: "@cf/test/old-model",
     achievements: {
       fetchedAt: "2026-10-17T00:03:00Z",
       displayName: "player",
@@ -30,6 +31,7 @@ test.beforeAll(async ({ request }) => {
     },
   };
   data.state.days["2026-10-18"] = { status: "success", emailSentAt: "2026-10-18T00:05:00Z", attempts: 1,
+    poemModel: "@cf/test/new-model",
     result: { number: 123456, earnedEp: 100, totalEp: 200, badges: [], poem: "mountains rise" },
     achievements: {
       fetchedAt: "2026-10-18T00:04:00Z",
@@ -64,6 +66,7 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.locator("#roll-number")).toHaveText("123456");
   await expect(page.locator("#poem-text")).toHaveText("mountains rise");
+  await expect(page.locator("#poem-model-badge")).toHaveText("@cf/test/new-model");
   await expect(page.locator("#achievements-section")).toBeVisible();
   await expect(page.locator("#achievements-equipped")).toHaveText("Teller of Tales");
   await expect(page.locator("#achievements-unlocked-list")).toContainText("Troubadour");
@@ -81,6 +84,7 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   await page.locator('.history-row[data-date="2026-10-17"]').click();
   await expect(page.locator("#roll-number")).toHaveText("654322");
   await expect(page.locator("#poem-text")).toHaveText("silver water");
+  await expect(page.locator("#poem-model-badge")).toHaveText("@cf/test/old-model");
   await expect(page.locator("#badge-list")).toContainText("Even Steven");
   await expect(page.locator("#achievements-equipped")).toHaveText("Old Title");
   await expect(page.locator("#achievements-unlocked-list")).toContainText("No new achievements");
