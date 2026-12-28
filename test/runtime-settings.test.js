@@ -82,6 +82,8 @@ test("Control GET/PATCH settings persist in DO overrides with precedence over Wo
     { CONTROL_PUBLIC_URL: "https://evil.example.com" },
     { LLM_MODEL: "@cf/evil/model" },
     { LLM_MAX_ATTEMPTS: 5 },
+    { UNKNOWN_NULL: null },
+    { POEM_ENABLED: true, UNKNOWN_NULL: null },
     [],
     {},
   ]) {
@@ -139,6 +141,44 @@ test("saving settings reconciles today's unfinished stages and recomputes the al
   assert.equal(untouched.days["2026-10-18"].status, "success");
   assert.equal(untouched.days["2026-10-17"].status, "poem_pending");
   assert.equal(untouched.days["2026-10-17"].nextPoemRetryAt, "2026-10-17T03:00:00Z");
+});
+
+test("settings reconciliation never blocks email with model retries or crosses UTC midnight", async () => {
+  const { reconcileDayStateForSettings } = await import("../src/runtime-settings.js");
+  const prev = await new AutomationService(new MemoryStorage(), baseEnv()).config();
+  const nextPoemEnabled = { ...prev, poem: { ...prev.poem, enabled: true, retryMinutes: 10 } };
+  const nextPoemDisabled = { ...prev, poem: { ...prev.poem, enabled: false } };
+
+  const emailRetryState = {
+    version: 1,
+    days: { "2026-10-18": { status: "email_pending", result: { number: 123, poem: null }, emailAttempts: 2, lastAttemptAt: "2026-10-18T02:00:00Z", nextEmailRetryAt: "2026-10-18T02:01:00Z", nextRetryAt: "2026-10-18T02:01:00Z" } },
+  };
+  reconcileDayStateForSettings(emailRetryState, { ...prev, poem: { ...prev.poem, enabled: false } }, nextPoemEnabled, "2026-10-18", new Date("2026-10-18T02:00:30Z"));
+  assert.equal(emailRetryState.days["2026-10-18"].status, "email_pending");
+  assert.equal(emailRetryState.days["2026-10-18"].nextEmailRetryAt, "2026-10-18T02:01:00Z");
+
+  const lateNightState = {
+    version: 1,
+    days: { "2026-10-18": { status: "poem_pending", result: { number: 123, poem: null }, lastAttemptAt: "2026-10-18T23:30:00Z", nextPoemRetryAt: "2026-10-18T23:45:00Z", nextRetryAt: "2026-10-18T23:45:00Z" } },
+  };
+  const prevNight = { ...prev, poem: { ...prev.poem, enabled: true, retryMinutes: 15 }, schedule: { ...prev.schedule, emailRetryMinutes: 30 } };
+  reconcileDayStateForSettings(lateNightState, prevNight, { ...nextPoemDisabled, schedule: { ...prev.schedule, emailRetryMinutes: 30 } }, "2026-10-18", new Date("2026-10-18T23:40:00Z"));
+  const lateDay = lateNightState.days["2026-10-18"];
+  assert.equal(lateDay.status, "email_pending");
+  assert.ok(Date.parse(lateDay.nextEmailRetryAt) < Date.parse("2026-10-19T00:00:00Z"));
+
+  lateDay.nextEmailRetryAt = "2026-10-19T00:30:00Z";
+  lateDay.nextRetryAt = "2026-10-19T00:30:00Z";
+  reconcileDayStateForSettings(lateNightState, prevNight, { ...nextPoemDisabled, schedule: { ...prev.schedule, emailRetryMinutes: 5 } }, "2026-10-18", new Date("2026-10-18T23:55:00Z"));
+  assert.ok(Date.parse(lateNightState.days["2026-10-18"].nextEmailRetryAt) < Date.parse("2026-10-19T00:00:00Z"));
+});
+
+test("settings snapshot normalizes legacy env LLM_THINKING=disabled to a selectable option", async () => {
+  const { service } = await authedService(new MemoryStorage(), baseEnv({ LLM_THINKING: "disabled" }));
+  const full = await service.settingsPayload();
+  assert.equal(full.fields.LLM_THINKING.value, "none");
+  assert.equal(full.fields.LLM_THINKING.baseValue, "none");
+  assert.ok(full.fields.LLM_THINKING.options.includes(full.fields.LLM_THINKING.value));
 });
 
 test("runtime settings are included in backups and restored only into empty targets with validation", async () => {

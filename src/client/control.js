@@ -682,34 +682,50 @@ function setupSettings() {
   const form = byId("settings-form");
   if (!form || form.dataset.bound === "true") return;
   form.dataset.bound = "true";
+  const dirtyFields = new Set();
 
   const feedback = byId("settings-feedback");
   const saveButton = byId("settings-save");
   const resetAllButton = byId("settings-reset-all");
   const inputs = () => Array.from(form.querySelectorAll("[data-setting-input]"));
 
-  const updateRowSource = (name, source) => {
+  const updateRowSource = (name, field) => {
     const tag = form.querySelector(`[data-setting-source="${name}"]`);
     const reset = form.querySelector(`[data-setting-reset="${name}"]`);
-    const effective = source === "override";
+    const effective = field?.source === "override";
     if (tag) {
       tag.textContent = effective ? "Custom" : "Default";
       tag.classList.toggle("active", effective);
     }
     if (reset) reset.hidden = !effective;
+    const defaultLabel = form.querySelector(`[data-setting-default="${name}"]`);
+    if (defaultLabel && field) {
+      defaultLabel.textContent = `Default: ${typeof field.baseValue === "boolean" ? (field.baseValue ? "On" : "Off") : String(field.baseValue)}`;
+    }
   };
 
-  const applySnapshot = (snapshot) => {
-    if (!snapshot?.fields) return;
-    for (const [name, field] of Object.entries(snapshot.fields)) {
+  const writeFieldValue = (input, value) => {
+    if (input.dataset.settingType === "boolean") input.checked = Boolean(value);
+    else input.value = String(value);
+  };
+
+  const applyFields = (fields, onlyNames = null) => {
+    if (!fields) return;
+    for (const [name, field] of Object.entries(fields)) {
+      if (onlyNames && !onlyNames.has(name)) continue;
       const input = form.querySelector(`[data-setting-input="${name}"]`);
       if (!input) continue;
-      if (input.dataset.settingType === "boolean") input.checked = Boolean(field.value);
-      else input.value = String(field.value);
-      updateRowSource(name, field.source);
+      writeFieldValue(input, field.value);
+      dirtyFields.delete(name);
+      updateRowSource(name, field);
     }
     const tag = byId("settings-state-tag");
     if (tag) { tag.textContent = "Saved in DO"; tag.className = "tag success"; }
+  };
+
+  const applySnapshot = (snapshot, onlyNames = null) => {
+    if (!snapshot?.fields) return;
+    applyFields(snapshot.fields, onlyNames);
   };
 
   const ensureCsrf = async () => {
@@ -718,7 +734,7 @@ function setupSettings() {
     }
   };
 
-  const savePatch = async (patch, label) => {
+  const savePatch = async (patch, { label, onlyNames = null } = {}) => {
     saveButton.disabled = true;
     if (resetAllButton) resetAllButton.disabled = true;
     saveButton.textContent = "Saving…";
@@ -731,7 +747,9 @@ function setupSettings() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
-      applySnapshot(snapshot);
+      // Only overwrite inputs for fields included in this request; unsaved
+      // edits to other fields stay intact on screen.
+      applySnapshot(snapshot, onlyNames ?? new Set(Object.keys(patch)));
       feedback.className = "feedback ok";
       feedback.textContent = label || "Settings saved and applied.";
     } catch (error) {
@@ -744,23 +762,31 @@ function setupSettings() {
     }
   };
 
+  form.addEventListener("input", (event) => {
+    if (event.target?.name) dirtyFields.add(event.target.name);
+  });
+  form.addEventListener("change", (event) => {
+    if (event.target?.name) dirtyFields.add(event.target.name);
+  });
+
   for (const button of form.querySelectorAll("[data-setting-reset]")) {
     button.addEventListener("click", async () => {
       const name = button.getAttribute("data-setting-reset");
-      await savePatch({ [name]: null }, `${name} reset to default.`);
+      await savePatch({ [name]: null }, { label: `${name} reset to default.`, onlyNames: new Set([name]) });
     });
   }
 
   resetAllButton?.addEventListener("click", async () => {
     const patch = {};
     for (const input of inputs()) patch[input.name] = null;
-    await savePatch(patch, "All settings reset to defaults.");
+    await savePatch(patch, { label: "All settings reset to defaults." });
   });
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const patch = {};
     for (const input of inputs()) {
+      if (!dirtyFields.has(input.name)) continue;
       if (input.dataset.settingType === "boolean") patch[input.name] = input.checked;
       else if (input.dataset.settingType === "integer") {
         const value = Number(input.value);
@@ -771,6 +797,11 @@ function setupSettings() {
         }
         patch[input.name] = value;
       } else patch[input.name] = input.value;
+    }
+    if (!Object.keys(patch).length) {
+      feedback.className = "feedback";
+      feedback.textContent = "No unsaved changes.";
+      return;
     }
     await savePatch(patch);
   });

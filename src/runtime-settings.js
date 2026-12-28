@@ -95,6 +95,7 @@ export function applySettingsPatch(currentOverrides, patch) {
   if (keys.length === 0) failValue("Settings update must include at least one field");
   const next = { ...sanitizeStoredOverrides(currentOverrides) };
   for (const key of keys) {
+    if (!SPEC_BY_NAME.has(key)) failValue(`Unknown runtime setting: ${key}`);
     const value = patch[key];
     if (value === null) delete next[key];
     else next[key] = validateSettingValue(key, value);
@@ -128,8 +129,9 @@ export function settingsSnapshot(effectiveConfig, baseConfig, overrides) {
   const clean = sanitizeStoredOverrides(overrides);
   const fields = {};
   for (const spec of RUNTIME_SETTING_SPECS) {
-    const value = valueAtPath(effectiveConfig, spec.path);
-    const baseValue = valueAtPath(baseConfig, spec.path);
+    const normalizeDisplay = (val) => (spec.type === "enum" && val === "disabled" ? "none" : val);
+    const value = normalizeDisplay(valueAtPath(effectiveConfig, spec.path));
+    const baseValue = normalizeDisplay(valueAtPath(baseConfig, spec.path));
     fields[spec.name] = {
       value,
       baseValue,
@@ -160,26 +162,28 @@ export function reconcileDayStateForSettings(state, previousConfig, nextConfig, 
   const clearRetries = () => {
     for (const key of RETRY_FIELDS) day[key] = null;
   };
+  // UTC-day workflow retries never cross midnight into the next UTC day:
+  // clamp deadlines to just before 00:00 UTC so today's email/stage cannot be
+  // silently skipped by nextWorkflowWake rolling over to tomorrow.
+  const dayEnd = Date.parse(date) + 24 * 60 * 60 * 1000;
+  const clampToday = (timestampMs) => Math.min(timestampMs, dayEnd - 60_000);
 
   if (!nextConfig.poem.enabled && day.status === "poem_pending") {
     day.status = "email_pending";
     clearRetries();
     // Proceed to result delivery shortly after (still a separate I/O stage,
-    // never inside this storage transaction).
-    day.nextRetryAt = day.nextEmailRetryAt = new Date(now.getTime() + nextConfig.schedule.emailRetryMinutes * 60_000).toISOString();
+    // never inside this storage transaction) and never past UTC midnight.
+    day.nextRetryAt = day.nextEmailRetryAt = new Date(clampToday(now.getTime() + nextConfig.schedule.emailRetryMinutes * 60_000)).toISOString();
     return true;
   }
-  if (nextConfig.poem.enabled && prev.poem.enabled === false && day.status === "email_pending" &&
-      day.result && !day.result.poem && !day.emailSentAt && !(day.emailAttempts > 0)) {
-    day.status = "poem_pending";
-    clearRetries();
-    day.nextRetryAt = day.nextPoemRetryAt = new Date(now.getTime() + nextConfig.poem.retryMinutes * 60_000).toISOString();
-    return true;
-  }
+  // Intentionally one-way for `email_pending`: once a day has reached result
+  // delivery, re-enabling poems does NOT move it back to model generation
+  // (which could fail and block pending email retries). It takes effect on
+  // subsequent days or today's stages that have not entered email delivery yet.
 
   // Recompute pending retry deadlines for the active retry stage when its
   // interval changed: keep last-attempt + new interval if earlier than before,
-  // and never postpone an already scheduled attempt.
+  // and never postpone an already scheduled attempt or cross UTC midnight.
   let stage = null, interval = null, prevInterval = null, field = null;
   if ((day.status === "failed" || day.status === "pending" || day.status === "running") && !day.result) {
     stage = "rngdle"; field = "nextRngdleRetryAt";
@@ -196,8 +200,11 @@ export function reconcileDayStateForSettings(state, previousConfig, nextConfig, 
     const nowMs = now.getTime();
     const prevDeadline = Date.parse(day[field] ?? day.nextRetryAt);
     const anchor = Number.isFinite(Date.parse(day.lastAttemptAt)) ? Date.parse(day.lastAttemptAt) : nowMs;
-    const recomputed = anchor + interval * 60_000;
-    const target = Number.isFinite(prevDeadline) ? Math.min(prevDeadline, Math.max(nowMs, recomputed)) : Math.max(nowMs, recomputed);
+    const latestToday = clampToday(nowMs);
+    const recomputed = clampToday(anchor + interval * 60_000);
+    const target = Number.isFinite(prevDeadline)
+      ? Math.min(prevDeadline, Math.max(latestToday, recomputed))
+      : Math.max(latestToday, recomputed);
     clearRetries();
     day.nextRetryAt = day[field] = new Date(target).toISOString();
     return true;
