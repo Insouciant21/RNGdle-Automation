@@ -181,6 +181,45 @@ test("settings snapshot normalizes legacy env LLM_THINKING=disabled to a selecta
   assert.ok(full.fields.LLM_THINKING.options.includes(full.fields.LLM_THINKING.value));
 });
 
+test("tick never re-enters poem generation on an email_pending day after re-enabling poems", async () => {
+  const now = new Date("2026-10-18T02:00:00Z");
+  let poemCalls = 0, emailCalls = 0;
+  const storage = new MemoryStorage();
+  const deps = {
+    now: () => now,
+    getRoll: async () => { throw new Error("must not roll again"); },
+    composePoem: async () => { poemCalls++; throw new Error("model failed"); },
+    sendRoll: async () => {
+      emailCalls++;
+      if (emailCalls === 1) throw new Error("mail offline");
+      return { messageId: "sent" };
+    },
+  };
+  const { call, service } = await authedService(storage, baseEnv({ RETURN_LIKES_ENABLED: "false" }), deps);
+  await service.storage.put("meta", { paused: false, importedAt: now.toISOString(), authenticated: true });
+  await service.storage.put("state", {
+    version: 1,
+    days: { "2026-10-18": { status: "poem_pending", result: { number: 123, badges: [], poem: null }, attempts: 1, poemAttempts: 1, lastAttemptAt: "2026-10-18T01:50:00Z" } },
+  });
+
+  // Turn poem off -> switches today's day to email_pending.
+  assert.equal((await call("PATCH", "/api/settings", { POEM_ENABLED: false })).status, 200);
+  now.setTime(now.getTime() + 60_000);
+  await service.tick();
+  assert.equal(poemCalls, 0);
+  assert.equal(emailCalls, 1);
+  assert.equal((await service.storage.get("state")).days["2026-10-18"].status, "email_pending");
+
+  // Turn poem back on while email is still retrying -> next tick must send
+  // email, never call the model or block on model failure.
+  assert.equal((await call("PATCH", "/api/settings", { POEM_ENABLED: true })).status, 200);
+  now.setTime(now.getTime() + 60_000);
+  await service.tick();
+  assert.equal(poemCalls, 0);
+  assert.equal(emailCalls, 2);
+  assert.equal((await service.storage.get("state")).days["2026-10-18"].status, "success");
+});
+
 test("runtime settings are included in backups and restored only into empty targets with validation", async () => {
   const storage = new MemoryStorage();
   const { call } = await authedService(storage);
