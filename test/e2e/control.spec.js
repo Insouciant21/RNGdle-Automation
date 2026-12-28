@@ -26,7 +26,7 @@ test.beforeAll(async ({ request }) => {
   expect(response.status()).toBe(200);
 });
 
-test("Astro serves SSR data on routed views with transitions and no settings page", async ({ page }) => {
+test("Astro serves SSR data on routed views with transitions and editable DO settings", async ({ page }) => {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto("/");
@@ -80,10 +80,19 @@ test("Astro serves SSR data on routed views with transitions and no settings pag
   await expect(page.locator("#auth-submit")).toBeEnabled();
   await expect(page.locator("#inbound-auth-tag")).toHaveText("Optional · Off");
   await expect(page.locator("#inbound-auth-from")).toHaveText("player@example.com");
-  await expect(page.getByRole("link", { name: "Settings", exact: true })).toHaveCount(0);
+  await page.getByRole("link", { name: "Settings", exact: true }).click();
+  await expect(page).toHaveURL(/\/settings$/);
+  await expect(page.locator("#view-settings")).toHaveAttribute("data-settings-loaded", "true");
+  await page.locator('input[name="POEM_ENABLED"]').uncheck();
+  await page.getByRole("button", { name: "Save settings", exact: true }).click();
+  await expect(page.locator("#settings-feedback")).toContainText("Settings saved");
+  await expect(page.locator('[data-setting-source="POEM_ENABLED"]')).toHaveText("Custom");
+  await page.locator('[data-setting-row="POEM_ENABLED"] [data-setting-reset="POEM_ENABLED"]').click();
+  await expect(page.locator('[data-setting-source="POEM_ENABLED"]')).toHaveText("Default");
   await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished)));
   await page.screenshot({ path: "test-results/control-auth.png" });
-  await page.goBack();
+  await page.getByRole("link", { name: "Logs", exact: true }).click();
+  await expect(page).toHaveURL(/\/logs$/);
   await expect(page.locator("#log-panel")).toContainText("Backup imported");
   const preview = await page.context().request.get("/preview/email");
   expect(preview.status()).toBe(200);
@@ -110,6 +119,7 @@ test("Workers rejects missing CSRF and removed endpoints, keeping deployment sec
     const write = await request.put(removed, { headers: { "X-CSRF-Token": csrfToken }, data: {} });
     expect(write.status()).toBe(404);
   }
+  expect((await request.patch("/api/settings", { data: { POEM_ENABLED: false } })).status()).toBe(403);
   const overview = await request.get("/api/overview");
   const overviewText = await overview.text();
   expect(overviewText).not.toContain("llm-private");

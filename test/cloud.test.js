@@ -149,6 +149,7 @@ test("Control sessions, CSRF, and logs survive service recreation with config fi
   assert.equal((await service.fetch(authLink({ "x-csrf-token": session.csrfToken, Origin: "https://evil.invalid" }))).status, 403);
   const removed = (path) => new Request(`https://control.example.com${path}`, { method: "PUT", headers: { Cookie: cookie, "Content-Type": "application/json", "x-csrf-token": session.csrfToken }, body: "{}" });
   assert.equal((await service.fetch(removed("/api/settings"))).status, 404);
+  assert.equal((await service.fetch(new Request("https://control.example.com/api/settings", { headers: { Cookie: cookie } }))).status, 200);
   assert.equal((await service.fetch(removed("/api/auth/password"))).status, 404);
   assert.equal((await service.fetch(request("/__admin/pause", {}, { Authorization: "Bearer admin-private" }))).status, 200);
   service = new AutomationService(storage, env);

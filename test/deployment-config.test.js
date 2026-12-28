@@ -178,9 +178,10 @@ test("verifyBuildOutput accepts the committed configuration and rejects drift or
     (config) => { config.env.EXTRA_LOCAL_VAR = { type: "text", value: "leaked" }; },
     (config) => { config.env.RNGDLE_EMAIL = { type: "text", value: "baked@example.com" }; },
     (config) => { config.env.ADMIN_TOKEN = { type: "secret_text", text: "baked-token" }; },
-    (config) => { delete config.env.RETRY_MINUTES; },
-    (config) => { config.env.POEM_ENABLED = { type: "secret_text", text: "true" }; },
-    (config) => { config.env.LLM_MAX_TOKENS = { type: "text", value: 16384 }; },
+    (config) => { delete config.env.LLM_MODEL; },
+    (config) => { config.env.POEM_ENABLED = { type: "text", value: "true" }; },
+    (config) => { config.env.RETRY_MINUTES = { type: "text", value: "10" }; },
+    (config) => { config.env.LLM_MAX_TOKENS = { type: "text", value: "16384" }; },
     (config) => { delete config.env.AI; },
     (config) => { delete config.env.ASSETS; },
     (config) => { config.env.ASSETS = { type: "text", value: "bad" }; },
@@ -202,7 +203,6 @@ test("verifyBuildOutput accepts runtimeVars value edits without hardcoding produ
   const workerDir = path.join(directory, ".cloudflare/output/v1/workers/default");
   await fs.mkdir(workerDir, { recursive: true });
   const driftedValue = validWorkerConfig();
-  driftedValue.env.RETRY_MINUTES.value = "15";
   driftedValue.env.CONTROL_PUBLIC_URL.value = "https://staging.example.com";
   await fs.writeFile(path.join(workerDir, "worker.config.json"), JSON.stringify(driftedValue));
   assert.doesNotThrow(() => verifyBuildOutput(directory));

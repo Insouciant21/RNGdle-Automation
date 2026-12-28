@@ -653,6 +653,7 @@ function setup() {
 
   loadLogs();
   refreshOverview();
+  setupSettings();
   (async () => {
     try {
       const session = await request("/api/auth/session");
@@ -676,6 +677,104 @@ document.addEventListener("astro:before-preparation", () => {
     pollTimer = null;
   }
 });
+
+function setupSettings() {
+  const form = byId("settings-form");
+  if (!form || form.dataset.bound === "true") return;
+  form.dataset.bound = "true";
+
+  const feedback = byId("settings-feedback");
+  const saveButton = byId("settings-save");
+  const resetAllButton = byId("settings-reset-all");
+  const inputs = () => Array.from(form.querySelectorAll("[data-setting-input]"));
+
+  const updateRowSource = (name, source) => {
+    const tag = form.querySelector(`[data-setting-source="${name}"]`);
+    const reset = form.querySelector(`[data-setting-reset="${name}"]`);
+    const effective = source === "override";
+    if (tag) {
+      tag.textContent = effective ? "Custom" : "Default";
+      tag.classList.toggle("active", effective);
+    }
+    if (reset) reset.hidden = !effective;
+  };
+
+  const applySnapshot = (snapshot) => {
+    if (!snapshot?.fields) return;
+    for (const [name, field] of Object.entries(snapshot.fields)) {
+      const input = form.querySelector(`[data-setting-input="${name}"]`);
+      if (!input) continue;
+      if (input.dataset.settingType === "boolean") input.checked = Boolean(field.value);
+      else input.value = String(field.value);
+      updateRowSource(name, field.source);
+    }
+    const tag = byId("settings-state-tag");
+    if (tag) { tag.textContent = "Saved in DO"; tag.className = "tag success"; }
+  };
+
+  const ensureCsrf = async () => {
+    for (let i = 0; i < 40 && !csrfToken; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  };
+
+  const savePatch = async (patch, label) => {
+    saveButton.disabled = true;
+    if (resetAllButton) resetAllButton.disabled = true;
+    saveButton.textContent = "Saving…";
+    feedback.className = "feedback";
+    feedback.textContent = "Saving to Durable Object…";
+    try {
+      await ensureCsrf();
+      const snapshot = await request("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      applySnapshot(snapshot);
+      feedback.className = "feedback ok";
+      feedback.textContent = label || "Settings saved and applied.";
+    } catch (error) {
+      feedback.className = "feedback error";
+      feedback.textContent = error.message || "Failed to save settings";
+    } finally {
+      saveButton.disabled = false;
+      if (resetAllButton) resetAllButton.disabled = false;
+      saveButton.textContent = "Save settings";
+    }
+  };
+
+  for (const button of form.querySelectorAll("[data-setting-reset]")) {
+    button.addEventListener("click", async () => {
+      const name = button.getAttribute("data-setting-reset");
+      await savePatch({ [name]: null }, `${name} reset to default.`);
+    });
+  }
+
+  resetAllButton?.addEventListener("click", async () => {
+    const patch = {};
+    for (const input of inputs()) patch[input.name] = null;
+    await savePatch(patch, "All settings reset to defaults.");
+  });
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const patch = {};
+    for (const input of inputs()) {
+      if (input.dataset.settingType === "boolean") patch[input.name] = input.checked;
+      else if (input.dataset.settingType === "integer") {
+        const value = Number(input.value);
+        if (!Number.isInteger(value)) {
+          feedback.className = "feedback error";
+          feedback.textContent = `${input.name} must be a whole number.`;
+          return;
+        }
+        patch[input.name] = value;
+      } else patch[input.name] = input.value;
+    }
+    await savePatch(patch);
+  });
+}
 
 // Fires on the initial load and after every ClientRouter navigation.
 document.addEventListener("astro:page-load", setup);

@@ -19,13 +19,8 @@ export function verifyBuildOutput(root = projectRoot) {
   ]);
   const textVarsMatch =
     Object.keys(env).every((name) => expectedEnvKeys.has(name)) &&
-    Object.entries(env)
-      .filter(([, binding]) => binding.type === "text")
-      .map(([name]) => name)
-      .sort()
-      .join("\0") === Object.keys(runtimeVars).sort().join("\0") &&
     Object.keys(runtimeVars).every(
-      (name) => typeof env[name]?.value === "string",
+      (name) => env[name]?.type === "text" && typeof env[name]?.value === "string",
     );
   if (
     built.name !== "rngdle-automation" ||

@@ -36,10 +36,9 @@ test("minimal Worker bindings use defaults and Durable Object storage", async ()
   assert.equal(config.poem.retryMinutes, 10);
 });
 
-test("built-in defaults match current production runtimeVars when optional plain vars are omitted", async () => {
-  const { runtimeVars } = await import("../cloudflare.config.ts");
+test("built-in defaults cover DO-managed runtime settings when omitted from Worker vars", async () => {
   const varsOnly = {
-    CONTROL_PUBLIC_URL: runtimeVars.CONTROL_PUBLIC_URL,
+    CONTROL_PUBLIC_URL: "https://rngdle.moeblue.top",
     RNGDLE_EMAIL: "player@example.com",
     MAIL_FROM: "rngdle-automation@notify.moeblue.top",
     MAIL_TO: "receiver@example.com",
@@ -47,20 +46,20 @@ test("built-in defaults match current production runtimeVars when optional plain
   await assert.rejects(workerConfig({ ...varsOnly, CONTROL_PUBLIC_URL: "" }), /CONTROL_PUBLIC_URL is required/);
   assert.equal((await workerConfig({ ...varsOnly, CONTROL_PUBLIC_URL: "https://staging.example.com/" })).control.publicUrl, "https://staging.example.com");
   const config = await workerConfig(varsOnly, new MemoryStorage());
-  assert.equal(config.control.publicUrl, runtimeVars.CONTROL_PUBLIC_URL);
-  assert.equal(config.control.sessionDays, Number(runtimeVars.CONTROL_SESSION_DAYS));
-  assert.equal(config.schedule.retryMinutes, Number(runtimeVars.RETRY_MINUTES));
-  assert.equal(config.schedule.emailRetryMinutes, Number(runtimeVars.EMAIL_RETRY_MINUTES));
-  assert.equal(config.poem.enabled, runtimeVars.POEM_ENABLED === "true");
-  assert.equal(config.poem.retryMinutes, Number(runtimeVars.POEM_RETRY_MINUTES));
-  assert.equal(config.likes.enabled, runtimeVars.RETURN_LIKES_ENABLED === "true");
-  assert.equal(config.likes.pollMinutes, Number(runtimeVars.RETURN_LIKES_POLL_MINUTES));
-  assert.equal(config.likes.maxPerDay, Number(runtimeVars.RETURN_LIKES_MAX_PER_DAY));
-  assert.equal(config.likes.lookbackDays, Number(runtimeVars.RETURN_LIKES_LOOKBACK_DAYS));
-  assert.equal(config.llm.model, runtimeVars.LLM_MODEL);
-  assert.equal(config.llm.maxTokens, Number(runtimeVars.LLM_MAX_TOKENS));
-  assert.equal(config.llm.maxAttempts, Number(runtimeVars.LLM_MAX_ATTEMPTS));
-  assert.equal(config.llm.thinking, runtimeVars.LLM_THINKING);
+  assert.equal(config.control.publicUrl, "https://rngdle.moeblue.top");
+  assert.equal(config.control.sessionDays, 7);
+  assert.equal(config.schedule.retryMinutes, 10);
+  assert.equal(config.schedule.emailRetryMinutes, 1);
+  assert.equal(config.poem.enabled, true);
+  assert.equal(config.poem.retryMinutes, 10);
+  assert.equal(config.likes.enabled, true);
+  assert.equal(config.likes.pollMinutes, 60);
+  assert.equal(config.likes.maxPerDay, 10);
+  assert.equal(config.likes.lookbackDays, 7);
+  assert.equal(config.llm.model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
+  assert.equal(config.llm.maxTokens, 16384);
+  assert.equal(config.llm.maxAttempts, 3);
+  assert.equal(config.llm.thinking, "max");
 });
 
 test("mail sender overrides and multiple recipients are normalized", async () => {
