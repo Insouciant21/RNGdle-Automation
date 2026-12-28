@@ -1,6 +1,7 @@
 import { getDailyRoll, AuthenticationRequiredError } from "../rngdle.js";
 import { composeDailyPoem } from "../poem-http.js";
 import { sendRollEmail, sendAuthenticationRequiredEmail } from "../mail.js";
+import { fetchAchievementsSummary } from "../achievements.js";
 import { nextRetryAt } from "../schedule.js";
 import { errorSummary, log } from "../logger.js";
 
@@ -11,7 +12,8 @@ function pruneState(state, keep = 45) {
 
 export async function advanceWorkflow(config, state, date, dependencies = {}) {
   const { getRoll = getDailyRoll, composePoem = composeDailyPoem, sendRoll = sendRollEmail,
-    sendAuthentication = sendAuthenticationRequiredEmail, now = () => new Date() } = dependencies;
+    sendAuthentication = sendAuthenticationRequiredEmail, fetchAchievements = fetchAchievementsSummary,
+    now = () => new Date() } = dependencies;
   const current = state.days[date] ??= { status: "pending", attempts: 0, emailAttempts: 0 };
   if (current.status === "success" || current.status === "auth_required") return;
   const store = config.storage.adapter;
@@ -53,8 +55,17 @@ export async function advanceWorkflow(config, state, date, dependencies = {}) {
       delete current.poemDraft;
       current.status = "email_pending";
     } else {
+      if (!current.achievements && !current.achievementsCheckedAt) {
+        try {
+          current.achievements = await fetchAchievements(config, { date });
+        } catch (error) {
+          log("info", "Achievement snapshot unavailable; continuing result email", { error: errorSummary(error) });
+        }
+        current.achievementsCheckedAt = now().toISOString();
+        await persist();
+      }
       if (!current.emailSentAt) {
-        const info = await sendRoll(config, date, current.result);
+        const info = await sendRoll(config, date, current.result, { achievements: current.achievements ?? null });
         current.emailSentAt = now().toISOString();
         current.emailMessageId = info?.messageId ?? null;
       }

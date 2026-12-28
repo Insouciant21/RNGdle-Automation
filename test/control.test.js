@@ -42,6 +42,7 @@ test("Worker control APIs expose results and previews without exposing credentia
   assert.equal(overview.history[0].date, "2026-10-18");
   assert.equal(overview.likes.enabled, false);
   assert.deepEqual(overview.inboundAuth, { configured: false, maskedTo: null, allowedFrom: "player@example.com" });
+  assert.equal(overview.achievements, null);
   assert.doesNotMatch(JSON.stringify(overview), /llm-private|private-admin-token|control-test-password/);
   const preview = await authorized("/preview/email?type=result");
   assert.equal(preview.status, 200);
@@ -55,6 +56,73 @@ test("Worker control APIs expose results and previews without exposing credentia
   assert.equal((await authorized("/api/email/send", {
     method: "POST", headers: { Origin: "https://evil.invalid" }, body: "{}",
   })).status, 403);
+});
+
+test("Control achievements refresh validates CSRF and input and updates day snapshot without sending mail", async () => {
+  const { request, authorized, sent } = await setup();
+  assert.equal((await request("/api/achievements/refresh", { method: "POST", body: "{}" })).status, 401);
+  assert.equal((await authorized("/api/achievements/refresh", {
+    method: "POST", headers: { "X-CSRF-Token": "wrong", "Content-Type": "application/json" }, body: "{}",
+  })).status, 403);
+  for (const body of [{ date: "2026/12/28" }, { date: 123 }]) {
+    assert.equal((await authorized("/api/achievements/refresh", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    })).status, 400);
+  }
+  assert.equal((await authorized("/api/achievements/refresh", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ date: "2000-01-01" }),
+  })).status, 404);
+
+  const snapshot = {
+    fetchedAt: "2026-12-28T01:05:00.000Z",
+    displayName: "player",
+    profileUrl: "https://www.rngdle.com/u/player#achievements",
+    equippedTitle: "Troubadour",
+    totalAwards: 39,
+    newlyUnlocked: [{ key: "poet:100:lifetime", name: "Poetry Collection", symbol: "❧", label: "100 poems", title: "Troubadour" }],
+    poetry: { total: 102, currentRun: 2, bestRun: 98 },
+  };
+  const storage = new MemoryStorage();
+  const serviceSent = [];
+  const service = new AutomationService(storage, {
+    ...configToEnv(fixtureConfig), CONTROL_PASSWORD: "control-test-password", CONTROL_PUBLIC_URL: "https://control.example.com", ADMIN_TOKEN: "private-admin-token",
+  }, {
+    fetchAchievements: async () => snapshot,
+    sendRoll: async (_config, date, result, options) => { serviceSent.push({ date, number: result.number, achievements: options?.achievements ?? null }); },
+  });
+  const rawRequest = (path, options = {}) => service.fetch(new Request(`https://control.example.com${path}`, options));
+  const data = await bundle();
+  data.state.days["2026-10-18"] = {
+    status: "success", emailSentAt: "2026-10-18T00:05:00Z",
+    result: { number: 123456, earnedEp: 42, totalEp: 900, badges: [], poem: "saved" },
+  };
+  await rawRequest("/__admin/import", { method: "POST", headers: { Authorization: "Bearer private-admin-token" }, body: JSON.stringify(data) });
+  const login = await rawRequest("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: "control-test-password" }) });
+  const cookie = login.headers.get("set-cookie").split(";")[0];
+  const { csrfToken } = await login.json();
+  const call = (path, options = {}) => rawRequest(path, {
+    ...options, headers: { Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json", ...options.headers },
+  });
+  const beforePreview = await (await call("/preview/email?type=result")).text();
+  assert.doesNotMatch(beforePreview, /Achievements/);
+
+  const refreshed = await call("/api/achievements/refresh", { method: "POST", body: "{}" });
+  assert.equal(refreshed.status, 200);
+  assert.equal((await refreshed.json()).date, "2026-10-18");
+  assert.deepEqual(sent, []);
+  assert.deepEqual(serviceSent, []);
+
+  const overview = await (await call("/api/overview")).json();
+  assert.equal(overview.achievements.equippedTitle, "Troubadour");
+  assert.equal(overview.history[0].achievements.totalAwards, 39);
+  const preview = await (await call("/preview/email?type=result")).text();
+  assert.match(preview, /Achievements/);
+  assert.match(preview, /Troubadour/);
+
+  // Manual result email includes the stored achievement snapshot.
+  assert.equal((await call("/api/email/send", { method: "POST", body: JSON.stringify({ type: "result" }) })).status, 200);
+  assert.equal(serviceSent.length, 1);
+  assert.equal(serviceSent[0].achievements?.equippedTitle, "Troubadour");
 });
 
 test("Worker authentication links and email requests reject invalid input", async () => {

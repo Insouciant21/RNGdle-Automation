@@ -131,6 +131,72 @@ function emailPreviewUrl(date) {
   return date ? `/preview/email?type=result&date=${encodeURIComponent(date)}` : "/preview/email?type=result";
 }
 
+function renderAchievements(achievements) {
+  setHidden("achievements-empty", Boolean(achievements));
+  setHidden("achievements-body", !achievements);
+  if (!achievements) {
+    setText("achievements-meta", "");
+    return;
+  }
+
+  setText("achievements-meta", Number.isFinite(Number(achievements.totalAwards)) ? `${achievements.totalAwards} unlocked` : "");
+  setHidden("achievements-title-row", !achievements.equippedTitle);
+  setText("achievements-equipped", achievements.equippedTitle, "");
+  const equippedLink = byId("achievements-equipped");
+  if (equippedLink) equippedLink.href = achievements.profileUrl || "#";
+
+  const poetry = achievements.poetry;
+  setHidden("achievements-poetry", !poetry);
+  if (poetry) {
+    setText("poetry-total", formatCount(poetry.total));
+    setText("poetry-current-run", formatCount(poetry.currentRun));
+    setText("poetry-best-run", formatCount(poetry.bestRun));
+    setHidden("poetry-next-milestone", !poetry.nextMilestone);
+    setText("poetry-next-milestone", poetry.nextMilestone ? `${poetry.nextMilestone.remaining} more poems for ${poetry.nextMilestone.label}` : "", "");
+    setHidden("poetry-next-streak", !poetry.nextStreakTitle);
+    setText("poetry-next-streak", poetry.nextStreakTitle ? `${poetry.nextStreakTitle.remaining} more in a row for title ${poetry.nextStreakTitle.title}` : "", "");
+  }
+
+  const unlocked = Array.isArray(achievements.newlyUnlocked) ? achievements.newlyUnlocked : [];
+  setText("achievements-unlocked-count", String(unlocked.length));
+  const list = byId("achievements-unlocked-list");
+  if (!list) return;
+  list.replaceChildren();
+  if (!unlocked.length) {
+    const empty = document.createElement("div");
+    empty.className = "badge-empty";
+    empty.textContent = "No new achievements unlocked today";
+    list.append(empty);
+    return;
+  }
+  for (const item of unlocked) {
+    const row = document.createElement("div");
+    row.className = "achievement-item";
+    const symbol = document.createElement("span");
+    symbol.className = "achievement-symbol";
+    symbol.textContent = item.symbol || "✦";
+    const copy = document.createElement("div");
+    const name = document.createElement("div");
+    name.className = "achievement-name";
+    name.textContent = item.name || "Achievement";
+    if (item.label) {
+      const label = document.createElement("span");
+      label.className = "achievement-label";
+      label.textContent = ` · ${item.label}`;
+      name.append(label);
+    }
+    copy.append(name);
+    if (item.title) {
+      const title = document.createElement("div");
+      title.className = "achievement-title";
+      title.textContent = `Title unlocked: ${item.title}`;
+      copy.append(title);
+    }
+    row.append(symbol, copy);
+    list.append(row);
+  }
+}
+
 function activeResultEntry(data) {
   const history = Array.isArray(data?.history) ? data.history : [];
   if (selectedDate) {
@@ -141,6 +207,7 @@ function activeResultEntry(data) {
         result: { ...matched.result, poemModel: matched.poemModel ?? null },
         emailSent: matched.emailSent,
         isLatest: matched.date === data.result?.date,
+        achievements: matched.achievements ?? null,
       };
     }
     selectedDate = null;
@@ -150,6 +217,7 @@ function activeResultEntry(data) {
     result: data?.result ?? null,
     emailSent: data?.latest?.date === data?.result?.date ? Boolean(data?.latest?.emailSent) : null,
     isLatest: true,
+    achievements: data?.achievements ?? null,
   };
 }
 
@@ -327,6 +395,7 @@ function renderOverview(data) {
   setHidden("poem-model-badge", !result?.poemModel);
   setText("poem-model-badge", result?.poemModel, "");
   renderBadges(result);
+  renderAchievements(result ? selected.achievements : null);
   renderHistory(data, selected.date);
 
   // Email delivery controls
@@ -640,6 +709,35 @@ function setup() {
         frame.src = href;
         frame.dataset.loadedHref = href;
       }
+    }
+  });
+
+  byId("achievements-refresh")?.addEventListener("click", async () => {
+    const button = byId("achievements-refresh");
+    const message = byId("achievements-message");
+    button.disabled = true;
+    button.textContent = "Refreshing…";
+    if (message) {
+      message.className = "feedback achievement-feedback";
+      message.textContent = "";
+    }
+    try {
+      const payload = selectedDate ? { date: selectedDate } : {};
+      const data = await request("/api/achievements/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (message) message.textContent = `Snapshot updated for ${data.date}.`;
+      await refreshOverview();
+    } catch (error) {
+      if (message) {
+        message.className = "feedback achievement-feedback error";
+        message.textContent = error.message || "Refresh failed";
+      }
+    } finally {
+      button.disabled = false;
+      button.textContent = "Refresh";
     }
   });
 

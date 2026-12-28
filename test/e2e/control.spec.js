@@ -19,9 +19,33 @@ test.beforeAll(async ({ request }) => {
       badges: [{ id: "EVEN", label: "Even Steven", emoji: "⚖️", description: "Rolled an even number", score: 2500, rarity: "uncommon", isNew: true }],
       poem: "silver water",
     },
+    achievements: {
+      fetchedAt: "2026-10-17T00:03:00Z",
+      displayName: "player",
+      profileUrl: "https://www.rngdle.com/u/player#achievements",
+      equippedTitle: "Old Title",
+      totalAwards: 12,
+      newlyUnlocked: [],
+      poetry: { total: 40, currentRun: 5, bestRun: 20 },
+    },
   };
   data.state.days["2026-10-18"] = { status: "success", emailSentAt: "2026-10-18T00:05:00Z", attempts: 1,
-    result: { number: 123456, earnedEp: 100, totalEp: 200, badges: [], poem: "mountains rise" } };
+    result: { number: 123456, earnedEp: 100, totalEp: 200, badges: [], poem: "mountains rise" },
+    achievements: {
+      fetchedAt: "2026-10-18T00:04:00Z",
+      displayName: "player",
+      profileUrl: "https://www.rngdle.com/u/player#achievements",
+      equippedTitle: "Teller of Tales",
+      totalAwards: 39,
+      newlyUnlocked: [
+        { key: "poet:100:lifetime", name: "Poetry Collection", symbol: "❧", label: "100 poems", title: "Troubadour" },
+      ],
+      poetry: {
+        total: 102, currentRun: 2, bestRun: 98,
+        nextMilestone: { target: 1000, label: "1,000 poems", remaining: 898 },
+        nextStreakTitle: { title: "The Unbroken Line", target: 100, remaining: 98 },
+      },
+    } };
   const response = await request.post("/__admin/import", { headers: { Authorization: "Bearer e2e-admin-token" }, data });
   expect(response.status()).toBe(200);
 });
@@ -40,6 +64,12 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.locator("#roll-number")).toHaveText("123456");
   await expect(page.locator("#poem-text")).toHaveText("mountains rise");
+  await expect(page.locator("#achievements-section")).toBeVisible();
+  await expect(page.locator("#achievements-equipped")).toHaveText("Teller of Tales");
+  await expect(page.locator("#achievements-unlocked-list")).toContainText("Troubadour");
+  await expect(page.locator("#poetry-total")).toHaveText("102");
+  await expect(page.locator("#poetry-best-run")).toHaveText("98");
+  await expect(page.locator("#poetry-next-streak")).toContainText("98 more in a row");
   await expect(page.locator("#schedule-meta")).toHaveText("01:00 UTC");
   await expect(page.locator("#history-reset")).toBeHidden();
   await expect(page.locator("#likes-meter")).toBeHidden();
@@ -52,7 +82,11 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   await expect(page.locator("#roll-number")).toHaveText("654322");
   await expect(page.locator("#poem-text")).toHaveText("silver water");
   await expect(page.locator("#badge-list")).toContainText("Even Steven");
+  await expect(page.locator("#achievements-equipped")).toHaveText("Old Title");
+  await expect(page.locator("#achievements-unlocked-list")).toContainText("No new achievements");
   await expect(page.locator("#preview-open")).toHaveAttribute("href", "/preview/email?type=result&date=2026-10-17");
+  const oldPreview = await page.context().request.get("/preview/email?type=result&date=2026-10-17");
+  expect(await oldPreview.text()).toContain("Old Title");
   await expect(page.locator("#history-reset")).toBeVisible();
   await page.locator("#preview-toggle").click();
   await expect(page.locator("#preview-drawer")).toBeVisible();

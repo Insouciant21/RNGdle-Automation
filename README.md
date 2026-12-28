@@ -18,6 +18,7 @@ Astro 控制台与 Cloudflare Workers 每日自动化服务。每天在 UTC `01:
 - 结构化 JSON 日志输出至 Workers Observability，并在登录入口配置边缘 Rate Limiting 绑定（`LOGIN_RATE_LIMITER`）
 - 回赞：轮询新的 `heart_received` 通知，为对方最近 7 天内的 roll 回点一次心；首启建立基线（内置默认开启，可通过 `RETURN_LIKES_ENABLED` 关闭）
 - 使用 Cloudflare Workers AI 原生 `AI` 绑定作诗（无需任何模型 API Key）：生成后先经词块/变体严格校验，再由独立上下文的模型审稿把关
+- 成就与称号：只读拉取 `GET /api/users/<displayName>/achievements`，在日报邮件与 Control `Overview` 卡片展示当前佩戴称号、今日新解锁成就（排除 `backfill` 历史补发）、诗歌累计与连续天数进度（零 Workers AI 消耗）
 
 ## 本地开发
 
@@ -45,6 +46,7 @@ mise run build
 - RNGdle 失败 10 分钟重试，诗歌 10 分钟，邮件 1 分钟（默认重试间隔，可在 Control `Settings` 页面实时修改）
 - 邮件发件人名称固定为 `RNGdle Today`，标题前缀固定为 `[RNGdle]`
 - 已完成日期直接跳过；已有 roll 或诗歌会复用，不重复生成或提交
+- 成就快照在工作流发邮件前只读拉取一次并写入当日 `state.days[date].achievements`，邮件重试复用同一份快照；拉取失败或超时（最多 10 秒）只记录日志、不阻塞日报发送。Control `Overview` 的成就区块可点击 `Refresh`（`POST /api/achievements/refresh`）手动刷新当天或所选日期的快照，该操作只更新本地快照、不重发邮件也不触发 roll/作诗
 - 回赞生产默认开启，每 60 分钟检查一次，每天最多 10 次；同一用户的多个通知只回赞一次，已有自己的心或 roll 过旧时跳过
 - 4 个部署普通变量（`CONTROL_PUBLIC_URL`、`CONTROL_SESSION_DAYS`、`LLM_MODEL`、`LLM_MAX_ATTEMPTS`）在 `cloudflare.config.ts` 声明并随部署同步；其余 10 个运行参数存储在 Durable Object SQLite 中，直接在 Control `Settings` 页面修改并立即生效；敏感凭证由 Workers Secrets 提供
 - Control Session 使用 Secure、HttpOnly Cookie，写操作要求同源和 CSRF Token

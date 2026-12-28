@@ -20,6 +20,9 @@ const latest = overview?.latest ?? null;
 const mail = overview?.mail ?? null;
 const history = Array.isArray(overview?.history) ? overview.history : [];
 const likes = overview?.likes ?? null;
+const achievements = result ? overview?.achievements ?? null : null;
+const achievementsPoetry = achievements?.poetry ?? null;
+const newAchievements = Array.isArray(achievements?.newlyUnlocked) ? achievements.newlyUnlocked : [];
 
 const rarity = result ? resolveRarity(result.rarity) : 'unknown';
 const badges = Array.isArray(result?.badges) ? result.badges : null;
@@ -145,6 +148,67 @@ const likesPct = likes?.maxPerDay ? Math.min(100, Math.round(((likes.todayCount 
                 );
               }) : <div class="badge-empty">{result ? 'No badges earned' : 'No badge data'}</div>}
             </div>
+          </div>
+
+          <div id="achievements-section" class="achievements-section" hidden={!result}>
+            <div class="badge-breakdown-heading">
+              <span>Achievements</span>
+              <span class="achievements-heading-right">
+                <span id="achievements-meta" class="section-meta">{achievements ? `${achievements.totalAwards} unlocked` : '-'}</span>
+                <button id="achievements-refresh" class="button quiet compact" type="button" hidden={!result}>Refresh</button>
+              </span>
+            </div>
+            <div id="achievements-message" class="feedback achievement-feedback" role="status"></div>
+            <div id="achievements-body" class="achievements-body" hidden={!achievements}>
+              <div id="achievements-title-row" class="achievements-title-row" hidden={!achievements?.equippedTitle}>
+                <span class="achievements-label">Wearing title</span>
+                <a id="achievements-equipped" class="achievement-title-pill" href={achievements?.profileUrl || '#'} target="_blank" rel="noopener noreferrer">{achievements?.equippedTitle ?? ''}</a>
+              </div>
+              {achievementsPoetry && (
+                <div id="achievements-poetry" class="achievements-poetry">
+                  <div class="achievements-poetry-stats">
+                    <div class="achievement-poetry-stat">
+                      <strong id="poetry-total">{achievementsPoetry.total}</strong>
+                      <span>Saved poems</span>
+                    </div>
+                    <div class="achievement-poetry-stat">
+                      <strong id="poetry-current-run">{achievementsPoetry.currentRun}</strong>
+                      <span>Current streak</span>
+                    </div>
+                    <div class="achievement-poetry-stat">
+                      <strong id="poetry-best-run">{achievementsPoetry.bestRun}</strong>
+                      <span>Best streak</span>
+                    </div>
+                  </div>
+                  <div class="achievements-poetry-notes">
+                    {achievementsPoetry.nextMilestone && (
+                      <span id="poetry-next-milestone">{`${achievementsPoetry.nextMilestone.remaining} more poems for ${achievementsPoetry.nextMilestone.label}`}</span>
+                    )}
+                    {achievementsPoetry.nextStreakTitle && (
+                      <span id="poetry-next-streak">{`${achievementsPoetry.nextStreakTitle.remaining} more in a row for title ${achievementsPoetry.nextStreakTitle.title}`}</span>
+                    )}
+                  </div>
+                </div>
+              )}
+              <div id="achievements-unlocked-block" class="achievements-unlocked-block">
+                <div class="achievements-subheading">
+                  <span>Unlocked today</span>
+                  <span id="achievements-unlocked-count" class="section-meta">{`${newAchievements.length}`}</span>
+                </div>
+                <div id="achievements-unlocked-list" class="achievements-list">
+                  {newAchievements.length ? newAchievements.map((item) => (
+                    <div class="achievement-item">
+                      <span class="achievement-symbol">{item.symbol || '✦'}</span>
+                      <div class="achievement-copy">
+                        <div class="achievement-name">{item.name}{item.label && <span class="achievement-label"> · {item.label}</span>}</div>
+                        {item.title && <div class="achievement-title">Title unlocked: {item.title}</div>}
+                      </div>
+                    </div>
+                  )) : <div class="badge-empty">No new achievements unlocked today</div>}
+                </div>
+              </div>
+            </div>
+            <div id="achievements-empty" class="badge-empty" hidden={Boolean(achievements) || !result}>Achievement snapshot not fetched yet</div>
           </div>
         </div>
       </section>
