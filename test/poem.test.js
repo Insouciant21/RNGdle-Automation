@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildPoemMessages, filterWordsByBadge, generatePoem, renderPoem, selectPoemWords, validatePoemSelection } from "../src/poem.js";
+import { buildPoemMessages, generatePoem, renderPoem, selectPoemWords, validatePoemSelection } from "../src/poem.js";
 
 const wordBank = [
   { id: "MOUNTAIN_0", word: "mountain", variants: ["mountains"], badgeId: "MOUNTAIN", category: "word" },
@@ -19,7 +19,6 @@ test("poem prompt contains the complete bank, allowed variants, and non-scoring 
   const data = JSON.parse(messages[1].content);
   assert.deepEqual(data.wordBank, wordBank);
   assert.deepEqual(data.wordsFromBadges[0].tileIds, ["MOUNTAIN_0", "MOUNTAIN_5"]);
-  assert.deepEqual(filterWordsByBadge(wordBank, "MOUNTAIN"), [wordBank[0], wordBank[2]]);
   assert.match(messages[0].content, /Each tile ID may be used only once/);
 });
 

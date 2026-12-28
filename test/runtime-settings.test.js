@@ -106,7 +106,7 @@ test("saving settings reconciles today's unfinished stages and recomputes the al
     days: {
       "2026-10-18": {
         status: "poem_pending", result: { number: 123456, poem: null }, attempts: 1, poemAttempts: 1,
-        lastAttemptAt: "2026-10-18T01:50:00Z", nextPoemRetryAt: "2026-10-18T02:20:00Z", nextRetryAt: "2026-10-18T02:20:00Z",
+        lastAttemptAt: "2026-10-18T01:50:00Z", nextPoemRetryAt: "2026-10-18T02:20:00Z",
       },
     },
   });
@@ -121,7 +121,6 @@ test("saving settings reconciles today's unfinished stages and recomputes the al
   assert.equal(await service.storage.getAlarm(), Date.parse("2026-10-18T02:01:00Z"));
 
   day.nextEmailRetryAt = "2026-10-18T02:45:00Z";
-  day.nextRetryAt = "2026-10-18T02:45:00Z";
   day.lastAttemptAt = "2026-10-18T01:55:00Z";
   await service.storage.put("state", { version: 1, days: { "2026-10-18": day } });
   await call("PATCH", "/api/settings", { EMAIL_RETRY_MINUTES: 10 });
@@ -151,7 +150,7 @@ test("settings reconciliation never blocks email with model retries or crosses U
 
   const emailRetryState = {
     version: 1,
-    days: { "2026-10-18": { status: "email_pending", result: { number: 123, poem: null }, emailAttempts: 2, lastAttemptAt: "2026-10-18T02:00:00Z", nextEmailRetryAt: "2026-10-18T02:01:00Z", nextRetryAt: "2026-10-18T02:01:00Z" } },
+    days: { "2026-10-18": { status: "email_pending", result: { number: 123, poem: null }, emailAttempts: 2, lastAttemptAt: "2026-10-18T02:00:00Z", nextEmailRetryAt: "2026-10-18T02:01:00Z" } },
   };
   reconcileDayStateForSettings(emailRetryState, { ...prev, poem: { ...prev.poem, enabled: false } }, nextPoemEnabled, "2026-10-18", new Date("2026-10-18T02:00:30Z"));
   assert.equal(emailRetryState.days["2026-10-18"].status, "email_pending");
@@ -159,7 +158,7 @@ test("settings reconciliation never blocks email with model retries or crosses U
 
   const lateNightState = {
     version: 1,
-    days: { "2026-10-18": { status: "poem_pending", result: { number: 123, poem: null }, lastAttemptAt: "2026-10-18T23:30:00Z", nextPoemRetryAt: "2026-10-18T23:45:00Z", nextRetryAt: "2026-10-18T23:45:00Z" } },
+    days: { "2026-10-18": { status: "poem_pending", result: { number: 123, poem: null }, lastAttemptAt: "2026-10-18T23:30:00Z", nextPoemRetryAt: "2026-10-18T23:45:00Z" } },
   };
   const prevNight = { ...prev, poem: { ...prev.poem, enabled: true, retryMinutes: 15 }, schedule: { ...prev.schedule, emailRetryMinutes: 30 } };
   reconcileDayStateForSettings(lateNightState, prevNight, { ...nextPoemDisabled, schedule: { ...prev.schedule, emailRetryMinutes: 30 } }, "2026-10-18", new Date("2026-10-18T23:40:00Z"));
@@ -168,7 +167,6 @@ test("settings reconciliation never blocks email with model retries or crosses U
   assert.ok(Date.parse(lateDay.nextEmailRetryAt) < Date.parse("2026-10-19T00:00:00Z"));
 
   lateDay.nextEmailRetryAt = "2026-10-19T00:30:00Z";
-  lateDay.nextRetryAt = "2026-10-19T00:30:00Z";
   reconcileDayStateForSettings(lateNightState, prevNight, { ...nextPoemDisabled, schedule: { ...prev.schedule, emailRetryMinutes: 5 } }, "2026-10-18", new Date("2026-10-18T23:55:00Z"));
   assert.ok(Date.parse(lateNightState.days["2026-10-18"].nextEmailRetryAt) < Date.parse("2026-10-19T00:00:00Z"));
 });

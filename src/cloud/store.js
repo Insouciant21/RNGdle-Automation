@@ -23,11 +23,11 @@ function sqlOne(cursor) {
 }
 
 /**
- * Wraps a Durable Object storage handle (with `sql`) in a relational SQLite
- * store that preserves KV compatibility and migrates legacy KV keys once.
+ * Wraps a Durable Object SQLite storage handle in a relational store that
+ * migrates legacy KV keys once on first access.
  */
 export function createCloudStore(storage) {
-  if (!storage?.sql) return fallbackStore(storage);
+  if (!storage?.sql) throw new Error("SQLite Durable Object storage is required");
 
   let ready = null;
   const sql = storage.sql;
@@ -185,22 +185,12 @@ export function createCloudStore(storage) {
     async get(key) {
       await ensureReady();
       if (key === "state") return readDays();
-      if (key === "logs") {
-        const entries = queryLogs({ limit: 250 });
-        const last = sqlOne(sql.exec("SELECT COALESCE(MAX(id), 0) AS max_id FROM logs"));
-        return entries.length ? { nextId: Number(last?.max_id ?? 0) + 1, entries } : undefined;
-      }
       return readMeta(key);
     },
     async put(key, value) {
       await ensureReady();
       if (key === "state") {
         writeDays(value);
-        return;
-      }
-      if (key === "logs") {
-        sql.exec("DELETE FROM logs");
-        insertLogs(value?.entries ?? []);
         return;
       }
       writeMeta(key, value);
@@ -210,10 +200,6 @@ export function createCloudStore(storage) {
       if (key === "state") {
         sql.exec("DELETE FROM days");
         deleteMeta("state_present");
-        return;
-      }
-      if (key === "logs") {
-        sql.exec("DELETE FROM logs");
         return;
       }
       deleteMeta(key);
@@ -265,38 +251,4 @@ export function createCloudStore(storage) {
   };
 
   return adapter;
-}
-
-function fallbackStore(storage) {
-  return {
-    get: (key) => storage.get(key),
-    put: (key, value) => storage.put(key, value),
-    delete: (key) => storage.delete(key),
-    transaction: (operation) => storage.transaction(operation),
-    setAlarm: (at) => storage.setAlarm?.(at),
-    getAlarm: () => storage.getAlarm?.(),
-    deleteAlarm: () => storage.deleteAlarm?.(),
-    async appendLogs(entries) {
-      if (!entries?.length) return;
-      const journal = (await storage.get("logs")) ?? { nextId: 1, entries: [] };
-      journal.entries.push(...entries.map((entry) => ({ ...entry, id: journal.nextId++ })));
-      journal.entries = journal.entries.slice(-250);
-      await storage.put("logs", journal);
-    },
-    async queryLogs({ level = "all", after = 0, limit = 100, query = "" } = {}) {
-      const journal = await storage.get("logs");
-      const trimmed = String(query ?? "").trim().toLowerCase();
-      return (journal?.entries ?? [])
-        .filter((entry) => {
-          if (entry.id <= Number(after ?? 0)) return false;
-          if (level !== "all" && entry.level !== level) return false;
-          if (!trimmed) return true;
-          return (
-            String(entry.message ?? "").toLowerCase().includes(trimmed) ||
-            JSON.stringify(entry.fields ?? {}).toLowerCase().includes(trimmed)
-          );
-        })
-        .slice(-Math.max(1, Math.min(500, Number(limit) || 100)));
-    },
-  };
 }

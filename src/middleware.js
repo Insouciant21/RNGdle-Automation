@@ -9,19 +9,17 @@ function secureHeaders(response) {
   return response;
 }
 
-export const onRequest = defineMiddleware(async ({ request, url, redirect, locals }, next) => {
+export const onRequest = defineMiddleware(async ({ request, url, redirect }, next) => {
   // Prerendering at build time has no runtime bindings; the login page defers
   // its runtime state (configured/authenticated) to a client-side check.
   // Its static response carries the same headers via the assets _headers file.
   if (!env.AUTOMATION) {
-    locals.session = null;
     return next();
   }
   const response = await env.AUTOMATION.getByName("primary").fetch(new Request(new URL("/api/auth/session", url), {
     headers: { cookie: request.headers.get("cookie") ?? "" },
   }));
   const session = await response.json();
-  locals.session = session;
   const publicPage = url.pathname === "/login";
   if (!publicPage && !session.authenticated) return secureHeaders(redirect("/login", 302));
   if (publicPage && session.authenticated) return secureHeaders(redirect("/", 302));

@@ -3,7 +3,7 @@ import test from "node:test";
 import { AutomationService } from "../src/cloud/service.js";
 import { configToEnv } from "../src/cloud/config.js";
 import { advanceWorkflow } from "../src/cloud/workflow.js";
-import { nextReturnLikeWake, nextWake } from "../src/cloud/schedule.js";
+import { nextWake } from "../src/cloud/schedule.js";
 import { AuthenticationRequiredError } from "../src/rngdle.js";
 import { utcDate } from "../src/schedule.js";
 import { createReturnLikeState } from "../src/rngdle-likes.js";
@@ -60,7 +60,8 @@ test("cloud mail failures retry only delivery, preserving completed roll and poe
   const pending = (await storage.get("state")).days["2026-10-18"];
   assert.equal(pending.status, "email_pending");
   assert.ok(pending.nextEmailRetryAt);
-  assert.equal(pending.nextPoemRetryAt, null);
+  assert.equal("nextPoemRetryAt" in pending, false);
+  assert.equal("nextRetryAt" in pending, false);
   await advanceWorkflow(config, await storage.get("state"), "2026-10-18", {
     getRoll: () => assert.fail("must not roll"), composePoem: () => assert.fail("must not compose"), fetchAchievements: noAchievements, sendRoll: async () => ({ messageId: "retry" }),
   });
@@ -76,7 +77,8 @@ test("authentication failure pauses the stage and sends one notification", async
   await advanceWorkflow(config, state, "2026-10-18", deps);
   assert.equal(state.days["2026-10-18"].status, "auth_required");
   assert.equal(notifications, 1);
-  assert.equal(state.days["2026-10-18"].nextRetryAt, null);
+  assert.equal("nextRngdleRetryAt" in state.days["2026-10-18"], false);
+  assert.equal("nextRetryAt" in state.days["2026-10-18"], false);
 });
 
 test("alarms run at 01:00 UTC, recover unfinished work, and respect stage retry deadlines", () => {
@@ -89,9 +91,7 @@ test("alarms run at 01:00 UTC, recover unfinished work, and respect stage retry 
   assert.equal(nextWake(config, state, new Date("2026-10-18T01:01:00Z")), Date.parse("2026-10-18T01:01:01Z"));
   state.days["2026-10-18"] = { status: "success" };
   assert.equal(nextWake(config, state, new Date("2026-10-18T01:03:00Z")), Date.parse("2026-10-19T01:00:00Z"));
-  state.days["2026-10-18"] = { status: "email_pending", lastAttemptAt: "2026-10-18T01:02:00Z", nextEmailRetryAt: "2026-10-18T01:04:23Z", nextRetryAt: "2026-10-18T01:04:23Z" };
-  assert.equal(nextWake(config, state, new Date("2026-10-18T01:03:00Z")), Date.parse("2026-10-18T01:04:23Z"));
-  state.days["2026-10-18"].nextRetryAt = null;
+  state.days["2026-10-18"] = { status: "email_pending", lastAttemptAt: "2026-10-18T01:02:00Z", nextEmailRetryAt: "2026-10-18T01:04:23Z" };
   assert.equal(nextWake(config, state, new Date("2026-10-18T01:03:00Z")), Date.parse("2026-10-18T01:04:23Z"));
 });
 
@@ -99,11 +99,11 @@ test("return-like polling chooses an independent short alarm and resets after th
   const { config } = setup();
   config.likes = { enabled: true, pollMinutes: 10, maxPerDay: 10, lookbackDays: 7 };
   const now = new Date("2026-10-18T12:00:00Z");
-  assert.equal(nextReturnLikeWake(config, null, now), now.getTime() + 1000);
-  assert.equal(nextReturnLikeWake(config, { lastCheckedAt: "2026-10-18T11:55:00Z" }, now), Date.parse("2026-10-18T12:05:00Z"));
-  assert.ok(nextWake(config, empty(), now, { lastCheckedAt: "2026-10-18T11:55:00Z" }) <= Date.parse("2026-10-18T12:05:00Z"));
+  const completed = { version: 1, days: { "2026-10-18": { status: "success" } } };
+  assert.equal(nextWake(config, completed, now, null), now.getTime() + 1000);
+  assert.equal(nextWake(config, completed, now, { lastCheckedAt: "2026-10-18T11:55:00Z" }), Date.parse("2026-10-18T12:05:00Z"));
   config.likes.enabled = false;
-  assert.equal(nextReturnLikeWake(config, null, now), Infinity);
+  assert.equal(nextWake(config, completed, now, null), Date.parse("2026-10-19T01:00:00Z"));
 });
 
 test("a stage retry after midnight cannot delay the next UTC day", () => {
@@ -262,7 +262,10 @@ test("individual environment variables round-trip through the config and missing
   assert.deepEqual(Object.keys(config.control).sort(), ["publicUrl", "sessionDays"]);
 
   const partial = new AutomationService(storage, { CONTROL_PUBLIC_URL: "https://control.example.com" });
-  assert.equal(await partial.hasConfig(), false);
+  await assert.rejects(() => partial.config(), /mail\.to must contain at least one recipient/);
+  await partial.storage.put("meta", { paused: false, authenticated: true });
+  await partial.schedule();
+  assert.equal(await storage.getAlarm(), null);
   await assert.rejects(() => partial.config(), /mail\.to must contain at least one recipient/);
   await assert.rejects(() => new AutomationService(storage, configToEnv(fixtureConfig)).config(), /CONTROL_PUBLIC_URL is required/);
   await assert.rejects(() => new AutomationService(storage, { ...env, CONTROL_PUBLIC_URL: "invalid" }).config(), /Invalid URL/);

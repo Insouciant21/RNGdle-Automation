@@ -30,14 +30,14 @@ test("successful days do not rerun and failed days respect next retry", () => {
   assert.equal(
     isWorkflowDue({
       ...base,
-      dayState: { lastAttemptAt: "2026-07-29T01:45:00Z", nextRetryAt: "2026-07-29T02:15:00Z" },
+      dayState: { status: "failed", lastAttemptAt: "2026-07-29T01:45:00Z", nextRngdleRetryAt: "2026-07-29T02:15:00Z" },
     }),
     false,
   );
   assert.equal(
     isWorkflowDue({
       ...base,
-      dayState: { lastAttemptAt: "2026-07-29T01:20:00Z", nextRetryAt: "2026-07-29T01:50:00Z" },
+      dayState: { status: "failed", lastAttemptAt: "2026-07-29T01:20:00Z", nextRngdleRetryAt: "2026-07-29T01:50:00Z" },
     }),
     true,
   );
@@ -70,6 +70,17 @@ test("email-pending days use the email retry timestamp", () => {
       },
     }),
     false,
+  );
+});
+
+test("retry deadlines never fall back to legacy or non-active stage fields", () => {
+  const base = { now: new Date("2026-07-29T02:00:00Z") };
+  assert.equal(
+    isWorkflowDue({
+      ...base,
+      dayState: { status: "email_pending", lastAttemptAt: "2026-07-29T01:45:00Z", nextRngdleRetryAt: "2026-07-29T03:00:00Z", nextRetryAt: "2026-07-29T03:00:00Z" },
+    }),
+    true,
   );
 });
 

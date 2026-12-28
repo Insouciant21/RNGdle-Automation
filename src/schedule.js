@@ -10,10 +10,10 @@ export function scheduledRunAt(date, scheduleTime = DAILY_RUN_TIME) {
 
 export function workflowRetryAt(dayState) {
   return dayState?.status === "poem_pending"
-    ? dayState.nextPoemRetryAt ?? dayState.nextRetryAt
+    ? dayState.nextPoemRetryAt
     : dayState?.status === "email_pending"
-    ? dayState.nextEmailRetryAt ?? dayState.nextRetryAt
-    : dayState?.nextRngdleRetryAt ?? dayState?.nextRetryAt;
+    ? dayState.nextEmailRetryAt
+    : dayState?.nextRngdleRetryAt;
 }
 
 export function isWorkflowDue({ now, dayState, scheduleTime = DAILY_RUN_TIME }) {

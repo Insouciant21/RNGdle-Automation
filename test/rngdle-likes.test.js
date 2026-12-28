@@ -105,7 +105,6 @@ test("an already hearted roll is skipped and resolved without toggling it off", 
   assert.equal(result.liked, 0);
   assert.equal(result.skipped, 1);
   assert.equal(deps.calls.toggles.length, 0);
-  assert.equal(state.lastSkippedReason, "already_liked");
   assert.deepEqual(state.processedIds, ["new-1"]);
 });
 

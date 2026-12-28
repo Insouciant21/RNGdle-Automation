@@ -51,10 +51,6 @@ const REVIEW_RESPONSE_FORMAT = {
   },
 };
 
-export function filterWordsByBadge(wordBank, badgeId) {
-  return wordBank.filter((tile) => tile.badgeId === badgeId);
-}
-
 export function buildPoemMessages({ number, badges, wordBank }) {
   return [
     {
@@ -84,7 +80,7 @@ export function buildPoemMessages({ number, badges, wordBank }) {
         wordBank,
         wordsFromBadges: badges.map(({ id, label, description }) => ({
           id, label, description,
-          tileIds: filterWordsByBadge(wordBank, id).map((tile) => tile.id),
+          tileIds: wordBank.filter((tile) => tile.badgeId === id).map((tile) => tile.id),
         })),
       }),
     },

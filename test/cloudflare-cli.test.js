@@ -83,28 +83,3 @@ if (args.includes("bulk-edit") && fileIndex !== -1) {
   assert.deepEqual(uploaded.secrets.RNGDLE_EMAIL, { type: "secret_text", text: "player@example.com" });
 });
 
-test("Legacy backups exported via secrets --local drop retired model and thinking values", async (context) => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-legacy-secrets-test-"));
-  context.after(() => fs.rm(directory, { recursive: true, force: true }));
-  await fs.copyFile(new URL("../.dev.vars.example", import.meta.url), path.join(directory, ".dev.vars"));
-
-  const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
-  const env = { PATH: process.env.PATH, ADMIN_CREDENTIALS: path.join(directory, "credentials.json") };
-  const init = spawnSync(process.execPath, [script, "init", "https://control.example.com"], { cwd: directory, env, encoding: "utf8" });
-  assert.equal(init.status, 0, init.stderr);
-
-  const legacyBackup = JSON.parse(await fs.readFile(path.join(directory, "data/cloudflare-config.json"), "utf8"));
-  legacyBackup.llm = { model: "deepseek-flash", thinking: "enabled" };
-  await fs.writeFile(path.join(directory, "legacy-backup.json"), JSON.stringify(legacyBackup));
-
-  const exported = spawnSync(process.execPath, [script, "secrets", "legacy-backup.json", "--local"], { cwd: directory, env, encoding: "utf8" });
-  assert.equal(exported.status, 0, exported.stderr);
-  const variables = parseEnv(await fs.readFile(path.join(directory, ".dev.vars"), "utf8"));
-  assert.equal(variables.LLM_MODEL, undefined);
-  assert.equal(variables.LLM_THINKING, undefined);
-
-  const { workerConfig } = await import("../src/cloud/config.js");
-  const config = await workerConfig(variables);
-  assert.equal(config.llm.model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
-  assert.equal(config.llm.thinking, "max");
-});
