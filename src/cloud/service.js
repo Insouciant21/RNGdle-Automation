@@ -14,6 +14,15 @@ import { createCloudStore } from "./store.js";
 import { advanceWorkflow } from "./workflow.js";
 import { createReturnLikeState, isReturnLikeState, processReturnLikes } from "../rngdle-likes.js";
 import { parseInboundAuthEmail } from "../inbound-auth.js";
+import {
+  SETTINGS_STORAGE_KEY,
+  RUNTIME_SETTING_SPECS,
+  sanitizeStoredOverrides,
+  validateOverridesObject,
+  applySettingsPatch,
+  settingsSnapshot,
+  reconcileDayStateForSettings,
+} from "../runtime-settings.js";
 
 const EMPTY_STATE = () => ({ version: 1, days: {} });
 const json = (data, status = 200, headers = {}) => Response.json(data, { status, headers: { "Cache-Control": "no-store", ...headers } });
@@ -56,8 +65,48 @@ export class AutomationService {
 
   async meta() { return await this.storage.get("meta") ?? { paused: true }; }
   async state() { return await this.storage.get("state") ?? EMPTY_STATE(); }
-  async config() { return workerConfig(this.env, this.storage); }
+  async readOverrides(store = this.storage) { return sanitizeStoredOverrides(await store.get(SETTINGS_STORAGE_KEY)); }
+  async baseConfig() { return workerConfig(this.env, this.storage); }
+  async config() { return workerConfig(this.env, this.storage, await this.readOverrides()); }
   async hasConfig() { try { await this.config(); return true; } catch { return false; } }
+
+  async settingsPayload() {
+    const overrides = await this.readOverrides();
+    const baseConfig = await this.baseConfig();
+    const config = await workerConfig(this.env, this.storage, overrides);
+    return settingsSnapshot(config, baseConfig, overrides);
+  }
+
+  async updateSettings(patch) {
+    const currentOverrides = await this.readOverrides();
+    const nextOverrides = applySettingsPatch(currentOverrides, patch);
+    // Validate the candidate configuration before persisting anything so an
+    // invalid combination can never lock the Control console.
+    const previousConfig = await this.config();
+    const nextConfig = await workerConfig(this.env, this.storage, nextOverrides);
+    const now = this.dependencies.now?.() ?? new Date();
+    const date = utcDate(now);
+
+    await this.storage.transaction(async (tx) => {
+      if (Object.keys(nextOverrides).length) await tx.put(SETTINGS_STORAGE_KEY, nextOverrides);
+      else await tx.delete(SETTINGS_STORAGE_KEY);
+      const state = await tx.get("state");
+      if (state && reconcileDayStateForSettings(state, previousConfig, nextConfig, date, now)) {
+        await tx.put("state", state);
+      }
+    });
+    try {
+      await this.schedule();
+    } catch (error) {
+      log("error", "Settings saved but scheduling failed", { error: errorSummary(error) });
+      fail("Settings were saved, but re-arming the schedule failed. Save again to retry.", 503);
+    }
+    log("info", "Control runtime settings updated", {
+      updated: Object.keys(patch).filter((key) => nextOverrides[key] !== undefined),
+      reset: Object.keys(patch).filter((key) => nextOverrides[key] === undefined),
+    });
+    return this.settingsPayload();
+  }
 
   async status() {
     const meta = await this.meta();
@@ -72,7 +121,7 @@ export class AutomationService {
   async schedule() {
     const meta = await this.meta();
     if (meta.paused || meta.authenticated === false || !(await this.hasConfig())) return this.storage.deleteAlarm();
-    const at = nextWake(await this.config(), await this.state(), new Date(), await this.storage.get("social"));
+    const at = nextWake(await this.config(), await this.state(), this.dependencies.now?.() ?? new Date(), await this.storage.get("social"));
     await this.storage.setAlarm(at);
   }
 
@@ -178,6 +227,10 @@ export class AutomationService {
         return json({ authenticated: false }, 200, { "Set-Cookie": expiredSessionCookie() });
       case "GET /api/overview":
         return json(overviewPayload(config, await this.status(), await this.state(), await this.storage.get("social")));
+      case "GET /api/settings":
+        return json(await this.settingsPayload());
+      case "PATCH /api/settings":
+        return json(await this.updateSettings(await readJson(request)));
       case "GET /api/logs": {
         const level = url.searchParams.get("level") ?? "all";
         if (!["all", "info", "error"].includes(level)) fail("Invalid log level");
@@ -300,6 +353,7 @@ export class AutomationService {
     if (request.method === "GET" && action === "export") {
       const { storage: _storage, ...config } = await this.config();
       return json({ version: 1, exportedAt: new Date().toISOString(), config,
+        runtimeOverrides: await this.readOverrides(),
         state: await this.state(), cookies: await this.storage.get("cookies"),
         social: await this.storage.get("social") ?? null,
         meta: await this.meta() });
@@ -310,11 +364,22 @@ export class AutomationService {
       if (data.version !== 1 || data.state?.version !== 1 || !data.state.days || Array.isArray(data.state.days) ||
           data.cookies?.version !== 1 || !data.cookies.cookies) fail("Unsupported backup format");
       if (data.social != null && !isReturnLikeState(data.social)) fail("Unsupported return-like state");
+      let runtimeOverrides = {};
+      try { runtimeOverrides = validateOverridesObject(data.runtimeOverrides); }
+      catch (error) { fail(error.message); }
+      // Validate that restored overrides produce a valid runtime configuration
+      // together with this environment's Secrets and deployment settings.
+      try { await workerConfig(this.env, this.storage, runtimeOverrides); }
+      catch (error) { fail(error.message); }
       await this.storage.transaction(async (transaction) => {
-        if ((await transaction.get("meta"))?.importedAt || await transaction.get("state")) fail("Import requires an empty target", 409);
+        if ((await transaction.get("meta"))?.importedAt || await transaction.get("state") ||
+            Object.keys(sanitizeStoredOverrides(await transaction.get(SETTINGS_STORAGE_KEY))).length) {
+          fail("Import requires an empty target", 409);
+        }
         await transaction.put("state", data.state);
         await transaction.put("cookies", data.cookies);
         if (data.social != null) await transaction.put("social", data.social);
+        if (Object.keys(runtimeOverrides).length) await transaction.put(SETTINGS_STORAGE_KEY, runtimeOverrides);
         await transaction.delete("auth");
         await transaction.put("meta", { paused: true, importedAt: new Date().toISOString(), authenticated: null });
       });

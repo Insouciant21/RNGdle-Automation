@@ -20,7 +20,7 @@ export async function advanceWorkflow(config, state, date, dependencies = {}) {
     for (const field of ["nextRetryAt", "nextRngdleRetryAt", "nextPoemRetryAt", "nextEmailRetryAt"]) current[field] = null;
   };
   const stage = !current.result ? "rngdle"
-    : config.poem.enabled && !current.result.poem ? "poem" : "email";
+    : config.poem.enabled && !current.result.poem && current.status !== "email_pending" ? "poem" : "email";
   const retryMinutes = stage === "rngdle" ? config.schedule.retryMinutes
     : stage === "poem" ? config.poem.retryMinutes : config.schedule.emailRetryMinutes;
   const retryField = stage === "rngdle" ? "nextRngdleRetryAt" : stage === "poem" ? "nextPoemRetryAt" : "nextEmailRetryAt";

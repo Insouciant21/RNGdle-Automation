@@ -89,18 +89,12 @@ Next-Action: 409a75baa9c4fca99f605d7ddc6021fe422e0cea7f
 
 通过 Worker 的 `AI` 绑定（`cloudflare.config.ts` 中 `bindings.ai({ dev: { remote: true } })`）直接调用 Cloudflare Workers AI，不使用 `openai` SDK、也不需要 `LLM_API_KEY` 或 `LLM_ENDPOINT`（旧环境变量会被忽略且不会上传为 Secret）。默认模型为 `@cf/deepseek-ai/deepseek-v4.1-flash-1214`，通过 `response_format: { type: "json_schema", json_schema: { strict: true, ... } }` 约束 JSON 输出，`reasoning_effort` 由 `LLM_THINKING` 控制（`disabled`/`none` 映射为 `none`）。
 
-请求以流式（`stream: true`）发起，只拼接 `delta.content` 正文并忽略推理 token；单次请求通过 `AbortSignal.timeout` 设置 **120 秒**超时。生产普通变量在 `cloudflare.config.ts` 的 `runtimeVars` 中声明：
+请求以流式（`stream: true`）发起，只拼接 `delta.content` 正文并忽略推理 token；单次请求通过 `AbortSignal.timeout` 设置 **120 秒**超时。
 
-```ts
-POEM_ENABLED: "true",
-POEM_RETRY_MINUTES: "10",
-LLM_MODEL: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
-LLM_MAX_TOKENS: "16384",
-LLM_MAX_ATTEMPTS: "3",
-LLM_THINKING: "max",
-```
+- **Control `Settings` 页面实时管理（存 DO SQLite）**：`POEM_ENABLED`（开关，默认 `true`）、`POEM_RETRY_MINUTES`（默认 `10` 分钟，5–180）、`LLM_THINKING`（`none`/`low`/`high`/`max`，默认 `max`）、`LLM_MAX_TOKENS`（默认 `16384`，范围 2048–16384）。保存后立即生效且不会被重新部署覆盖；优先级为 DO 覆盖值 > 本地 `env` > 代码内置默认值。
+- **`cloudflare.config.ts` 的 `runtimeVars` 声明（修改需重新部署）**：`LLM_MODEL: "@cf/deepseek-ai/deepseek-v4.1-flash-1214"`（必须以 `@cf/` 开头）与 `LLM_MAX_ATTEMPTS: "3"`（1–5）。
 
-修改普通变量请编辑 `cloudflare.config.ts` 后重新运行 `pnpm run deploy` 部署（控制台临时修改会在下次部署被覆盖）。`LLM_MODEL` 必须以 `@cf/` 开头，`LLM_THINKING` 仅允许 `disabled`、`none`、`low`、`high`、`max`。本地 `astro dev` 默认在 `.dev.vars` 中设 `POEM_ENABLED=false`；本地显式开启时会通过远端绑定消耗账号 Workers AI 配额，而 `astro build`、`cf build` 和预览测试完全离线运行、不连接远端模型。
+本地 `astro dev` 默认在 `.dev.vars` 中设 `POEM_ENABLED=false`（本地 DO 尚未设置覆盖时生效）；本地显式开启时会通过远端绑定消耗账号 Workers AI 配额，而 `astro build`、`cf build` 和预览测试完全离线运行、不连接远端模型。
 
 ## 操作与验证
 

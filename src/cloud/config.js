@@ -1,4 +1,5 @@
 import { normalizeConfig } from "../config.js";
+import { applyOverridesToRaw } from "../runtime-settings.js";
 
 // Worker variable names, configuration paths, and secret classification.
 const ENV_FIELDS = [
@@ -66,12 +67,13 @@ export function splitWorkerBindings(env) {
   return { vars, secrets };
 }
 
-export async function workerConfig(env, storage) {
+export async function workerConfig(env, storage, overrides = {}) {
   const publicUrl = env.CONTROL_PUBLIC_URL?.trim();
   if (!publicUrl) throw new Error("CONTROL_PUBLIC_URL is required");
   let config;
   try {
     const raw = rawFromEnv(env);
+    applyOverridesToRaw(raw, overrides);
     raw.control = { ...raw.control, publicUrl };
     config = normalizeConfig(raw);
   } catch (error) {

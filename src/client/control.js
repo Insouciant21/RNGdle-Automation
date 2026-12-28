@@ -653,6 +653,7 @@ function setup() {
 
   loadLogs();
   refreshOverview();
+  setupSettings();
   (async () => {
     try {
       const session = await request("/api/auth/session");
@@ -676,6 +677,135 @@ document.addEventListener("astro:before-preparation", () => {
     pollTimer = null;
   }
 });
+
+function setupSettings() {
+  const form = byId("settings-form");
+  if (!form || form.dataset.bound === "true") return;
+  form.dataset.bound = "true";
+  const dirtyFields = new Set();
+
+  const feedback = byId("settings-feedback");
+  const saveButton = byId("settings-save");
+  const resetAllButton = byId("settings-reset-all");
+  const inputs = () => Array.from(form.querySelectorAll("[data-setting-input]"));
+
+  const updateRowSource = (name, field) => {
+    const tag = form.querySelector(`[data-setting-source="${name}"]`);
+    const reset = form.querySelector(`[data-setting-reset="${name}"]`);
+    const effective = field?.source === "override";
+    if (tag) {
+      tag.textContent = effective ? "Custom" : "Default";
+      tag.classList.toggle("active", effective);
+    }
+    if (reset) reset.hidden = !effective;
+    const defaultLabel = form.querySelector(`[data-setting-default="${name}"]`);
+    if (defaultLabel && field) {
+      defaultLabel.textContent = `Default: ${typeof field.baseValue === "boolean" ? (field.baseValue ? "On" : "Off") : String(field.baseValue)}`;
+    }
+  };
+
+  const writeFieldValue = (input, value) => {
+    if (input.dataset.settingType === "boolean") input.checked = Boolean(value);
+    else input.value = String(value);
+  };
+
+  const applyFields = (fields, onlyNames = null) => {
+    if (!fields) return;
+    for (const [name, field] of Object.entries(fields)) {
+      if (onlyNames && !onlyNames.has(name)) continue;
+      const input = form.querySelector(`[data-setting-input="${name}"]`);
+      if (!input) continue;
+      writeFieldValue(input, field.value);
+      dirtyFields.delete(name);
+      updateRowSource(name, field);
+    }
+    const tag = byId("settings-state-tag");
+    if (tag) { tag.textContent = "Saved in DO"; tag.className = "tag success"; }
+  };
+
+  const applySnapshot = (snapshot, onlyNames = null) => {
+    if (!snapshot?.fields) return;
+    applyFields(snapshot.fields, onlyNames);
+  };
+
+  const ensureCsrf = async () => {
+    for (let i = 0; i < 40 && !csrfToken; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  };
+
+  const savePatch = async (patch, { label, onlyNames = null } = {}) => {
+    saveButton.disabled = true;
+    if (resetAllButton) resetAllButton.disabled = true;
+    saveButton.textContent = "Saving…";
+    feedback.className = "feedback";
+    feedback.textContent = "Saving to Durable Object…";
+    try {
+      await ensureCsrf();
+      const snapshot = await request("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      // Only overwrite inputs for fields included in this request; unsaved
+      // edits to other fields stay intact on screen.
+      applySnapshot(snapshot, onlyNames ?? new Set(Object.keys(patch)));
+      feedback.className = "feedback ok";
+      feedback.textContent = label || "Settings saved and applied.";
+    } catch (error) {
+      feedback.className = "feedback error";
+      feedback.textContent = error.message || "Failed to save settings";
+    } finally {
+      saveButton.disabled = false;
+      if (resetAllButton) resetAllButton.disabled = false;
+      saveButton.textContent = "Save settings";
+    }
+  };
+
+  form.addEventListener("input", (event) => {
+    if (event.target?.name) dirtyFields.add(event.target.name);
+  });
+  form.addEventListener("change", (event) => {
+    if (event.target?.name) dirtyFields.add(event.target.name);
+  });
+
+  for (const button of form.querySelectorAll("[data-setting-reset]")) {
+    button.addEventListener("click", async () => {
+      const name = button.getAttribute("data-setting-reset");
+      await savePatch({ [name]: null }, { label: `${name} reset to default.`, onlyNames: new Set([name]) });
+    });
+  }
+
+  resetAllButton?.addEventListener("click", async () => {
+    const patch = {};
+    for (const input of inputs()) patch[input.name] = null;
+    await savePatch(patch, { label: "All settings reset to defaults." });
+  });
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const patch = {};
+    for (const input of inputs()) {
+      if (!dirtyFields.has(input.name)) continue;
+      if (input.dataset.settingType === "boolean") patch[input.name] = input.checked;
+      else if (input.dataset.settingType === "integer") {
+        const value = Number(input.value);
+        if (!Number.isInteger(value)) {
+          feedback.className = "feedback error";
+          feedback.textContent = `${input.name} must be a whole number.`;
+          return;
+        }
+        patch[input.name] = value;
+      } else patch[input.name] = input.value;
+    }
+    if (!Object.keys(patch).length) {
+      feedback.className = "feedback";
+      feedback.textContent = "No unsaved changes.";
+      return;
+    }
+    await savePatch(patch);
+  });
+}
 
 // Fires on the initial load and after every ClientRouter navigation.
 document.addEventListener("astro:page-load", setup);

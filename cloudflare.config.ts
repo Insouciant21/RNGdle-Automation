@@ -6,18 +6,8 @@ import { parseEnv } from "node:util";
 export const runtimeVars = {
   CONTROL_PUBLIC_URL: "https://rngdle.moeblue.top",
   CONTROL_SESSION_DAYS: "7",
-  RETRY_MINUTES: "10",
-  EMAIL_RETRY_MINUTES: "1",
-  POEM_ENABLED: "true",
-  POEM_RETRY_MINUTES: "10",
   LLM_MODEL: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
-  LLM_MAX_TOKENS: "16384",
   LLM_MAX_ATTEMPTS: "3",
-  LLM_THINKING: "max",
-  RETURN_LIKES_ENABLED: "true",
-  RETURN_LIKES_POLL_MINUTES: "60",
-  RETURN_LIKES_MAX_PER_DAY: "10",
-  RETURN_LIKES_LOOKBACK_DAYS: "7",
 };
 
 function readLocalDevVars() {

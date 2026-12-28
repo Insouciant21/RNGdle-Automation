@@ -11,8 +11,8 @@ ADMIN_TOKEN=replace-with-a-random-32-byte-hex-string
 CONTROL_PUBLIC_URL=http://localhost:4321
 
 # Optional overrides for local development (production values are in cloudflare.config.ts):
-# Built-in default matches production (true); keep this explicit local override
-# to avoid spending remote Workers AI quota during local development.
+# Local dev seed/default only (DO Settings overrides take precedence once set).
+# Keep POEM_ENABLED=false locally to avoid spending remote Workers AI quota.
 POEM_ENABLED=false
 # RETURN_LIKES_ENABLED=false
 # INBOUND_AUTH_TO=rngdle-auth-secret@inbox.example.com

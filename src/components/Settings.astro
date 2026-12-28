@@ -1,0 +1,83 @@
+---
+const { settings } = Astro.props;
+const fields = settings?.fields ?? null;
+const groups = [
+  { key: 'workflow', title: 'Workflow', subtitle: 'Retries for daily roll and result email delivery' },
+  { key: 'poem', title: 'Poem & Workers AI', subtitle: 'Poem toggle, retry interval, and model reasoning budget' },
+  { key: 'likes', title: 'Return likes', subtitle: 'Automatic heart-back behavior (history and dedupe records are kept)' },
+];
+const groupFields = (key) => Object.entries(fields ?? {})
+  .filter(([, field]) => field.group === key)
+  .sort((a, b) => {
+    const preferred = ['POEM_ENABLED', 'POEM_RETRY_MINUTES', 'LLM_THINKING', 'LLM_MAX_TOKENS', 'RETRY_MINUTES', 'EMAIL_RETRY_MINUTES',
+      'RETURN_LIKES_ENABLED', 'RETURN_LIKES_POLL_MINUTES', 'RETURN_LIKES_MAX_PER_DAY', 'RETURN_LIKES_LOOKBACK_DAYS'];
+    return preferred.indexOf(a[0]) - preferred.indexOf(b[0]);
+  });
+---
+<section id="view-settings" class="view" data-settings-loaded={fields ? 'true' : 'false'}>
+  <div class="view-header">
+    <div>
+      <h1 class="view-title">Settings</h1>
+      <p class="view-kicker">Runtime parameters stored in Durable Object SQLite · applied immediately without redeploying</p>
+    </div>
+    <span id="settings-state-tag" class={`tag ${fields ? 'success' : 'warning'}`}>{fields ? 'Saved in DO' : 'Unavailable'}</span>
+  </div>
+
+  <p class="settings-note">
+    These 10 parameters live in the <code>Automation</code> Durable Object, not as Worker <code>plain_text</code> bindings.
+    <code>CONTROL_PUBLIC_URL</code>, <code>LLM_MODEL</code>, <code>CONTROL_SESSION_DAYS</code>, and <code>LLM_MAX_ATTEMPTS</code> remain managed in <code>cloudflare.config.ts</code>.
+  </p>
+
+  <form id="settings-form" class="settings-form" autocomplete="off">
+    {groups.map((group) => (
+      <section class="section" data-settings-group={group.key}>
+        <div class="section-heading">
+          <h2>{group.title}</h2>
+          <span class="section-meta">{group.subtitle}</span>
+        </div>
+        <div class="panel settings-panel">
+          {groupFields(group.key).map(([name, field]) => (
+            <div class="settings-row" data-setting-row={name}>
+              <div class="settings-copy">
+                <label class="settings-label" for={`setting-${name}`}>{field.label}</label>
+                <p class="settings-desc">{field.description}</p>
+                <p class="settings-meta">
+                  <code>{name}</code>
+                  <span class={`tag settings-source-tag ${field.source === 'override' ? 'active' : ''}`} data-setting-source={name}>
+                    {field.source === 'override' ? 'Custom' : 'Default'}
+                  </span>
+                  <span class="settings-default" data-setting-default={name}>
+                    Default: {typeof field.baseValue === 'boolean' ? (field.baseValue ? 'On' : 'Off') : String(field.baseValue)}
+                  </span>
+                </p>
+              </div>
+              <div class="settings-control">
+                {field.type === 'boolean' ? (
+                  <input class="settings-checkbox" type="checkbox" id={`setting-${name}`} name={name} data-setting-input={name} data-setting-type="boolean" checked={Boolean(field.value)} />
+                ) : field.type === 'enum' ? (
+                  <select class="select settings-select" id={`setting-${name}`} name={name} data-setting-input={name} data-setting-type="enum">
+                    {(field.options ?? []).map((option) => <option value={option} selected={option === field.value}>{option}</option>)}
+                  </select>
+                ) : (
+                  <div class="settings-number-wrap">
+                    <input class="input settings-number" type="number" step="1" min={field.min} max={field.max} id={`setting-${name}`} name={name} data-setting-input={name} data-setting-type="integer" value={field.value} />
+                    {field.unit && <span class="settings-unit">{field.unit}</span>}
+                  </div>
+                )}
+                <button class="button quiet settings-reset" type="button" data-setting-reset={name} hidden={field.source !== 'override'}>Reset</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+    ))}
+
+    <div class="settings-actions">
+      <div id="settings-feedback" class="feedback" role="status" aria-live="polite"></div>
+      <div class="settings-buttons">
+        <button id="settings-reset-all" class="button secondary" type="button">Reset all to defaults</button>
+        <button id="settings-save" class="button" type="submit">Save settings</button>
+      </div>
+    </div>
+  </form>
+</section>
