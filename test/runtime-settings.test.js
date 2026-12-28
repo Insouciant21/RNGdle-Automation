@@ -196,6 +196,7 @@ test("tick never re-enters poem generation on an email_pending day after re-enab
     },
   };
   const { call, service } = await authedService(storage, baseEnv({ RETURN_LIKES_ENABLED: "false" }), deps);
+  service.dependencies.fetchAchievements ??= async () => { throw new Error("achievements disabled in unit test"); };
   await service.storage.put("meta", { paused: false, importedAt: now.toISOString(), authenticated: true });
   await service.storage.put("state", {
     version: 1,

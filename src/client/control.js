@@ -131,6 +131,90 @@ function emailPreviewUrl(date) {
   return date ? `/preview/email?type=result&date=${encodeURIComponent(date)}` : "/preview/email?type=result";
 }
 
+function syncEmailPreviewFrame(previewHref, previewKey) {
+  const drawer = byId("preview-drawer");
+  const frame = byId("preview-frame");
+  if (!drawer || drawer.hidden || !frame) return;
+  if (frame.dataset.loadedKey !== previewKey) {
+    frame.src = previewHref;
+    frame.dataset.loadedKey = previewKey;
+    frame.dataset.loadedHref = previewHref;
+  }
+}
+
+function renderAchievements(achievements) {
+  setHidden("achievements-empty", Boolean(achievements));
+  setHidden("achievements-body", !achievements);
+  const fetchedDay = achievements?.fetchedAt ? String(achievements.fetchedAt).slice(0, 10) : null;
+  const selectedDay = selectedDate ?? latestOverview?.result?.date ?? null;
+  const liveNote = achievements && fetchedDay && selectedDay && fetchedDay !== selectedDay
+    ? `Live totals & title as of ${fetchedDay} UTC`
+    : "";
+  setHidden("achievements-live-note", !liveNote);
+  setText("achievements-live-note", liveNote, "");
+  if (!achievements) {
+    setText("achievements-meta", "");
+    return;
+  }
+
+  setText("achievements-meta", Number.isFinite(Number(achievements.totalAwards)) ? `${achievements.totalAwards} unlocked` : "");
+  setHidden("achievements-title-row", !achievements.equippedTitle);
+  setText("achievements-equipped", achievements.equippedTitle, "");
+  const equippedLink = byId("achievements-equipped");
+  if (equippedLink) equippedLink.href = achievements.profileUrl || "#";
+
+  const poetry = achievements.poetry;
+  setHidden("achievements-poetry", !poetry);
+  if (poetry) {
+    setText("poetry-total", formatCount(poetry.total));
+    setText("poetry-current-run", formatCount(poetry.currentRun));
+    setText("poetry-best-run", formatCount(poetry.bestRun));
+    setHidden("poetry-next-milestone", !poetry.nextMilestone);
+    setText("poetry-next-milestone", poetry.nextMilestone ? `${poetry.nextMilestone.remaining} more poems for ${poetry.nextMilestone.label}` : "", "");
+    setHidden("poetry-next-streak", !poetry.nextStreakTitle);
+    setText("poetry-next-streak", poetry.nextStreakTitle ? `${poetry.nextStreakTitle.remaining} more in a row for title ${poetry.nextStreakTitle.title}` : "", "");
+  }
+
+  const unlocked = Array.isArray(achievements.newlyUnlocked) ? achievements.newlyUnlocked : [];
+  setText("achievements-unlocked-count", String(unlocked.length));
+  const list = byId("achievements-unlocked-list");
+  if (!list) return;
+  list.replaceChildren();
+  if (!unlocked.length) {
+    const empty = document.createElement("div");
+    empty.className = "badge-empty";
+    empty.textContent = "No new achievements unlocked today";
+    list.append(empty);
+    return;
+  }
+  for (const item of unlocked) {
+    const row = document.createElement("div");
+    row.className = "achievement-item";
+    const symbol = document.createElement("span");
+    symbol.className = "achievement-symbol";
+    symbol.textContent = item.symbol || "✦";
+    const copy = document.createElement("div");
+    const name = document.createElement("div");
+    name.className = "achievement-name";
+    name.textContent = item.name || "Achievement";
+    if (item.label) {
+      const label = document.createElement("span");
+      label.className = "achievement-label";
+      label.textContent = ` · ${item.label}`;
+      name.append(label);
+    }
+    copy.append(name);
+    if (item.title) {
+      const title = document.createElement("div");
+      title.className = "achievement-title";
+      title.textContent = `Title unlocked: ${item.title}`;
+      copy.append(title);
+    }
+    row.append(symbol, copy);
+    list.append(row);
+  }
+}
+
 function activeResultEntry(data) {
   const history = Array.isArray(data?.history) ? data.history : [];
   if (selectedDate) {
@@ -141,6 +225,7 @@ function activeResultEntry(data) {
         result: { ...matched.result, poemModel: matched.poemModel ?? null },
         emailSent: matched.emailSent,
         isLatest: matched.date === data.result?.date,
+        achievements: matched.achievements ?? null,
       };
     }
     selectedDate = null;
@@ -150,6 +235,7 @@ function activeResultEntry(data) {
     result: data?.result ?? null,
     emailSent: data?.latest?.date === data?.result?.date ? Boolean(data?.latest?.emailSent) : null,
     isLatest: true,
+    achievements: data?.achievements ?? null,
   };
 }
 
@@ -326,23 +412,23 @@ function renderOverview(data) {
   setText("poem-text", result?.poem, "");
   setHidden("poem-model-badge", !result?.poemModel);
   setText("poem-model-badge", result?.poemModel, "");
+  setHidden("achievements-section", !result);
+  const refreshBtn = byId("achievements-refresh");
+  if (refreshBtn) refreshBtn.hidden = !result;
   renderBadges(result);
+  renderAchievements(result ? selected.achievements : null);
   renderHistory(data, selected.date);
 
   // Email delivery controls
   const previewHref = emailPreviewUrl(selected.isLatest ? null : selected.date);
+  const previewKey = `${previewHref}|${selected.achievements?.fetchedAt ?? ""}`;
   setText("email-target-label", selected.date ?? "Result delivery");
   setHref("preview-open", previewHref);
   const sendBtn = byId("email-send");
   const toggleBtn = byId("preview-toggle");
   if (sendBtn) sendBtn.disabled = !result;
   if (toggleBtn) toggleBtn.disabled = !result;
-  const drawer = byId("preview-drawer");
-  const frame = byId("preview-frame");
-  if (drawer && !drawer.hidden && frame && frame.dataset.loadedHref !== previewHref) {
-    frame.src = previewHref;
-    frame.dataset.loadedHref = previewHref;
-  }
+  syncEmailPreviewFrame(previewHref, previewKey);
 
   // Pipeline (Run State)
   const latest = data.latest;
@@ -636,10 +722,44 @@ function setup() {
     button.textContent = nextHidden ? "Show inline preview" : "Hide inline preview";
     if (!nextHidden) {
       const href = emailPreviewUrl(selectedDate);
-      if (frame.dataset.loadedHref !== href) {
-        frame.src = href;
-        frame.dataset.loadedHref = href;
+      const latest = latestOverview;
+      const entryAchievements = selectedDate
+        ? latest?.history?.find((item) => item.date === selectedDate)?.achievements
+        : latest?.achievements;
+      syncEmailPreviewFrame(href, `${href}|${entryAchievements?.fetchedAt ?? ""}`);
+    }
+  });
+
+  byId("achievements-refresh")?.addEventListener("click", async () => {
+    const button = byId("achievements-refresh");
+    const message = byId("achievements-message");
+    button.disabled = true;
+    button.textContent = "Refreshing…";
+    if (message) {
+      message.className = "feedback achievement-feedback";
+      message.textContent = "";
+    }
+    try {
+      for (let i = 0; i < 40 && !csrfToken; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
       }
+      if (!csrfToken) throw new Error("Session is still loading; try again in a moment.");
+      const payload = selectedDate ? { date: selectedDate } : {};
+      const data = await request("/api/achievements/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (message) message.textContent = `Snapshot updated for ${data.date}.`;
+      await refreshOverview();
+    } catch (error) {
+      if (message) {
+        message.className = "feedback achievement-feedback error";
+        message.textContent = error.message || "Refresh failed";
+      }
+    } finally {
+      button.disabled = false;
+      button.textContent = "Refresh";
     }
   });
 

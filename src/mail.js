@@ -79,7 +79,65 @@ function badgeEmailRows(badges) {
     .join("");
 }
 
-export function buildRollMessage(config, date, result) {
+function achievementMailContent(achievements, date) {
+  if (!achievements || typeof achievements !== "object") return null;
+  const poetry = achievements.poetry ?? {};
+  const unlocked = Array.isArray(achievements.newlyUnlocked) ? achievements.newlyUnlocked : [];
+  const totalAwards = Number.isFinite(Number(achievements.totalAwards)) ? Number(achievements.totalAwards) : null;
+  const safeProfileUrl = escapeHtml(achievements.profileUrl || "");
+  const fetchedMs = Date.parse(achievements.fetchedAt);
+  const liveNote = Number.isFinite(fetchedMs) && date && new Date(fetchedMs).toISOString().slice(0, 10) !== date
+    ? `Live totals and title as of ${new Date(fetchedMs).toISOString().slice(0, 10)} UTC (fetched later than this roll date)`
+    : null;
+
+  const summaryParts = [];
+  summaryParts.push(`Poems: ${poetry.total ?? "-"}`);
+  summaryParts.push(`Streak: ${poetry.currentRun ?? "-"} current · ${poetry.bestRun ?? "-"} best`);
+  if (poetry.nextMilestone) summaryParts.push(`${poetry.nextMilestone.remaining} to ${poetry.nextMilestone.label}`);
+  if (poetry.nextStreakTitle) summaryParts.push(`${poetry.nextStreakTitle.remaining} more consecutive poem days for ${poetry.nextStreakTitle.title}`);
+
+  const html = `
+    <tr><td style="padding:0 0 12px;border-top:1px solid #e5e7eb;"></td></tr>
+    <tr><td align="center" style="padding:0 0 10px;font-family:${EMAIL_FONT};font-size:18px;line-height:24px;font-weight:700;color:#111827;">Achievements</td></tr>
+    ${liveNote ? `<tr><td align="center" style="padding:0 0 10px;font-family:${EMAIL_FONT};font-size:11px;line-height:16px;color:#6b7280;">${escapeHtml(liveNote)}</td></tr>` : ""}
+    ${achievements.equippedTitle ? `<tr><td align="center" style="padding:0 0 12px;font-family:${EMAIL_FONT};font-size:13px;line-height:20px;color:#4b5563;">Wearing title: <strong style="color:#111827;">${escapeHtml(achievements.equippedTitle)}</strong></td></tr>` : ""}
+    <tr><td style="padding:0 0 14px;">
+      <div style="padding:12px 14px;border:1px solid #e5e7eb;border-radius:8px;background:#ffffff;font-family:${EMAIL_FONT};font-size:12px;line-height:19px;color:#374151;">
+        <div style="font-weight:700;color:#111827;padding-bottom:4px;">Poetry progress</div>
+        ${poetry.total !== undefined ? `<div>Saved poems: <strong>${escapeHtml(poetry.total)}</strong>${poetry.nextMilestone ? ` · ${escapeHtml(poetry.nextMilestone.remaining)} more to ${escapeHtml(poetry.nextMilestone.label)}` : " · All collection tiers unlocked"}</div>` : ""}
+        ${poetry.currentRun !== undefined || poetry.bestRun !== undefined ? `<div>Poem streak: <strong>${escapeHtml(poetry.currentRun ?? "-")}</strong> in a row · Best <strong>${escapeHtml(poetry.bestRun ?? "-")}</strong>${poetry.nextStreakMilestone ? ` · ${escapeHtml(poetry.nextStreakMilestone.remaining)} more in a row for ${escapeHtml(poetry.nextStreakMilestone.label)}` : ""}</div>` : ""}
+        ${poetry.nextCollectionTitle ? `<div style="color:#6b7280;">Next collection title: ${escapeHtml(poetry.nextCollectionTitle.title)} (${escapeHtml(poetry.nextCollectionTitle.target)} poems)</div>` : ""}
+        ${poetry.nextStreakTitle ? `<div style="color:#6b7280;">Next streak title: ${escapeHtml(poetry.nextStreakTitle.title)} (${escapeHtml(poetry.nextStreakTitle.target)}-day best run)</div>` : ""}
+      </div>
+    </td></tr>
+    <tr><td style="padding:0 0 8px;font-family:${EMAIL_FONT};font-size:11px;line-height:16px;font-weight:700;letter-spacing:.04em;color:#4b5563;text-transform:uppercase;">Unlocked today (${unlocked.length})</td></tr>
+    <tr><td>${unlocked.length ? unlocked.map((item) => `
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;border:1px solid #fde68a;border-left:4px solid #f59e0b;border-radius:8px;background:#fffbeb;margin:0 0 8px;">
+          <tr>
+            <td style="width:32px;padding:10px 0 10px 12px;font-size:18px;line-height:22px;vertical-align:top;">${escapeHtml(item.symbol || "✦")}</td>
+            <td style="padding:10px 12px 10px 4px;vertical-align:middle;">
+              <div style="font-family:${EMAIL_FONT};font-size:14px;line-height:20px;font-weight:600;color:#111827;">${escapeHtml(item.name)}${item.label ? ` <span style="color:#92400e;font-size:12px;font-weight:600;">· ${escapeHtml(item.label)}</span>` : ""}</div>
+              ${item.title ? `<div style="padding-top:2px;font-family:${EMAIL_FONT};font-size:12px;line-height:17px;color:#b45309;">Title unlocked: <strong>${escapeHtml(item.title)}</strong></div>` : ""}
+            </td>
+          </tr>
+        </table>`).join("") : `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0"><tr><td style="padding:12px 14px;border:1px solid #e5e7eb;border-radius:8px;background:#ffffff;color:#6b7280;font-family:${EMAIL_FONT};font-size:12px;line-height:18px;">No new achievements unlocked today${totalAwards !== null ? ` · ${totalAwards} unlocked in total` : ""}.</td></tr></table>`}</td></tr>
+    ${achievements.profileUrl ? `<tr><td align="center" style="padding:4px 0 22px;"><a href="${safeProfileUrl}" style="font-family:${EMAIL_FONT};font-size:12px;line-height:16px;color:#4b5563;text-decoration:underline;">View achievement wall →</a></td></tr>` : `<tr><td style="padding-bottom:22px;"></td></tr>`}`;
+
+  const text = [
+    "Achievements:",
+    ...(liveNote ? [`- Note: ${liveNote}`] : []),
+    ...(achievements.equippedTitle ? [`- Wearing title: ${achievements.equippedTitle}`] : []),
+    `- ${summaryParts.join(" · ")}`,
+    `- New today (${unlocked.length}):`,
+    ...(unlocked.length
+      ? unlocked.map((item) => `  - ${item.symbol ? `${item.symbol} ` : ""}${item.name}${item.label ? ` · ${item.label}` : ""}${item.title ? ` (title: ${item.title})` : ""}`)
+      : [`  - None${totalAwards !== null ? ` (${totalAwards} total unlocked)` : ""}`]),
+  ];
+
+  return { html, text };
+}
+
+export function buildRollMessage(config, date, result, { achievements = null } = {}) {
   const badgeLines = result.badges.map(
     (badge) => `${badge.emoji ? `${badge.emoji} ` : ""}${badge.label} (+${badge.score} EP)`,
   );
@@ -90,6 +148,7 @@ export function buildRollMessage(config, date, result) {
   const rollRarity = result.rarity && result.rarity !== "unknown" ? result.rarity : cardRarity(result.earnedEp);
   const rollPalette = rarityPalette(rollRarity);
   const safeBaseUrl = escapeHtml(config.rngdle.baseUrl);
+  const achievementSection = achievementMailContent(achievements, date);
   const content = `
     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
       <tr><td align="center">
@@ -104,7 +163,8 @@ export function buildRollMessage(config, date, result) {
       <tr><td align="center" style="padding:0 0 10px;font-family:${EMAIL_FONT};font-size:18px;line-height:24px;font-weight:700;color:#111827;">Badge Breakdown</td></tr>
       <tr><td align="center" style="padding:0 0 12px;font-family:${EMAIL_FONT};font-size:11px;line-height:16px;color:#4b5563;letter-spacing:.04em;text-transform:uppercase;">${badgeCountLabel}</td></tr>
       <tr><td><table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">${badgeRows}</table></td></tr>
-      <tr><td align="center" style="padding:22px 0 0;"><a href="${safeBaseUrl}" style="display:inline-block;padding:10px 18px;border:2px solid #111827;border-radius:6px;color:#111827;font-family:Inter,Arial,Helvetica,sans-serif;font-size:12px;line-height:16px;font-weight:700;letter-spacing:.06em;text-decoration:none;text-transform:uppercase;">OPEN RNGdle</a></td></tr>
+      ${achievementSection ? achievementSection.html : `<tr><td style="padding-top:22px;"></td></tr>`}
+      <tr><td align="center" style="${achievementSection ? "padding:4px 0 0;" : "padding:22px 0 0;"}"><a href="${safeBaseUrl}" style="display:inline-block;padding:10px 18px;border:2px solid #111827;border-radius:6px;color:#111827;font-family:Inter,Arial,Helvetica,sans-serif;font-size:12px;line-height:16px;font-weight:700;letter-spacing:.06em;text-decoration:none;text-transform:uppercase;">OPEN RNGdle</a></td></tr>
     </table>`;
 
   return {
@@ -126,6 +186,7 @@ export function buildRollMessage(config, date, result) {
             return `- ${line} [${rarityLabel(rarity)}]`;
           })
         : ["- No badges"]),
+      ...(achievementSection ? ["", ...achievementSection.text] : []),
       "",
       config.rngdle.baseUrl,
     ].join("\n"),
@@ -157,8 +218,8 @@ export function buildAuthenticationRequiredMessage(config) {
   };
 }
 
-export async function sendRollEmail(config, date, result) {
-  return mailer(config).send(buildRollMessage(config, date, result));
+export async function sendRollEmail(config, date, result, options = {}) {
+  return mailer(config).send(buildRollMessage(config, date, result, options));
 }
 
 export async function sendAuthenticationRequiredEmail(config) {

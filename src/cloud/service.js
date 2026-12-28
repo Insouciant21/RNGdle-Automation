@@ -5,6 +5,7 @@ import { buildAuthenticationRequiredMessage, buildRollMessage, sendAuthenticatio
 import { createRngdleSession, isRngdleUrl } from "../rngdle-http.js";
 import { AuthenticationRequiredError, fetchHome, followAuthenticationLink } from "../rngdle.js";
 import { inspectPoem } from "../poem-http.js";
+import { fetchAchievementsSummary } from "../achievements.js";
 import { generatePoem } from "../poem.js";
 import { utcDate, isWorkflowDue } from "../schedule.js";
 import { errorSummary, log, withLogSink } from "../logger.js";
@@ -244,7 +245,7 @@ export class AutomationService {
         if (!["result", "authentication"].includes(type)) fail("Invalid email preview type");
         const selected = await this.selectedResult(url.searchParams.get("date"));
         const html = type === "authentication" ? buildAuthenticationRequiredMessage(config).html
-          : selected ? buildRollMessage(config, selected.date, selected.day.result).html : "<p>No roll result is available.</p>";
+          : selected ? buildRollMessage(config, selected.date, selected.day.result, { achievements: selected.day.achievements ?? null }).html : "<p>No roll result is available.</p>";
         return new Response(html, { status: type === "result" && !selected ? 404 : 200, headers: {
           "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
           "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
@@ -258,7 +259,7 @@ export class AutomationService {
         if (type === "result" && !selected) fail("No roll result is available to send.", 404);
         try {
           if (type === "authentication") await (this.dependencies.sendAuthentication ?? sendAuthenticationRequiredEmail)(config);
-          else await (this.dependencies.sendRoll ?? sendRollEmail)(config, selected.date, selected.day.result);
+          else await (this.dependencies.sendRoll ?? sendRollEmail)(config, selected.date, selected.day.result, { achievements: selected.day.achievements ?? null });
           log("info", "Control email sent", { type, date: selected?.date ?? null });
           return json({ message: `${type === "result" ? "Result" : "Login required"} email sent.`, type, date: selected?.date ?? null });
         } catch (error) { log("error", "Control email send failed", { error: errorSummary(error) }); fail(`Email send failed: ${errorSummary(error)}`, 502); }
@@ -269,6 +270,31 @@ export class AutomationService {
         if (typeof link !== "string" || !link.startsWith("https://") || !isRngdleUrl(link, config.rngdle.baseUrl)) fail("Enter a valid HTTPS RNGdle magic-link URL.");
         await this.authenticateLink(config, link, "control");
         return json({ message: "RNGdle authentication verified." }, 202);
+      }
+      case "POST /api/achievements/refresh": {
+        const body = await readJson(request);
+        const requestedDate = body.date ?? null;
+        if (requestedDate !== null && (typeof requestedDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(requestedDate))) {
+          fail("Achievements date must use YYYY-MM-DD format");
+        }
+        const state = await this.state();
+        const selected = requestedDate
+          ? (state.days[requestedDate]?.result ? { date: requestedDate, day: state.days[requestedDate] } : null)
+          : newestDay(state, (day) => Boolean(day.result));
+        if (!selected) fail("No roll result is available to attach achievements to.", 404);
+        const fetchSummary = this.dependencies.fetchAchievements ?? fetchAchievementsSummary;
+        let summary;
+        try {
+          summary = await fetchSummary(config, { date: selected.date });
+        } catch (error) {
+          log("error", "Control achievements refresh failed", { error: errorSummary(error) });
+          fail(`Achievements refresh failed: ${errorSummary(error)}`, 502);
+        }
+        state.days[selected.date].achievements = summary;
+        state.days[selected.date].achievementsCheckedAt = summary.fetchedAt ?? new Date().toISOString();
+        await this.storage.put("state", state);
+        log("info", "Control achievements snapshot refreshed", { date: selected.date, newToday: summary.newlyUnlocked?.length ?? 0 });
+        return json({ date: selected.date, achievements: summary });
       }
       default: return json({ message: "Not found" }, 404);
     }
@@ -422,7 +448,7 @@ export class AutomationService {
       if (type === "email") {
         const selected = await this.selectedResult();
         if (!selected) fail("No roll result is available", 404);
-        const info = await sendRollEmail(config, selected.date, selected.day.result);
+        const info = await sendRollEmail(config, selected.date, selected.day.result, { achievements: selected.day.achievements ?? null });
         return json({ sent: true, messageId: info.messageId });
       }
       fail("Unknown verification type");

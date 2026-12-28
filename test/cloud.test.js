@@ -34,6 +34,7 @@ test("cloud workflow persists each stage and restores a poem draft after a failu
       if (!draft) { await onDraft({ text: "mountains rise" }); throw new Error("submission interrupted"); }
       return draft;
     },
+    fetchAchievements: async () => { throw new Error("achievements disabled in unit test"); },
     sendRoll: async () => { calls.push("email"); return { messageId: "ok" }; },
   };
   await advanceWorkflow(config, state, "2026-10-18", dependencies);
@@ -54,13 +55,14 @@ test("cloud workflow persists each stage and restores a poem draft after a failu
 test("cloud mail failures retry only delivery, preserving completed roll and poem", async () => {
   const { config, storage } = setup();
   const state = { version: 1, days: { "2026-10-18": { result: { ...roll, poem: "saved" }, status: "email_pending" } } };
-  await advanceWorkflow(config, state, "2026-10-18", { sendRoll: async () => { throw new Error("mail offline"); } });
+  const noAchievements = async () => { throw new Error("achievements disabled in unit test"); };
+  await advanceWorkflow(config, state, "2026-10-18", { fetchAchievements: noAchievements, sendRoll: async () => { throw new Error("mail offline"); } });
   const pending = (await storage.get("state")).days["2026-10-18"];
   assert.equal(pending.status, "email_pending");
   assert.ok(pending.nextEmailRetryAt);
   assert.equal(pending.nextPoemRetryAt, null);
   await advanceWorkflow(config, await storage.get("state"), "2026-10-18", {
-    getRoll: () => assert.fail("must not roll"), composePoem: () => assert.fail("must not compose"), sendRoll: async () => ({ messageId: "retry" }),
+    getRoll: () => assert.fail("must not roll"), composePoem: () => assert.fail("must not compose"), fetchAchievements: noAchievements, sendRoll: async () => ({ messageId: "retry" }),
   });
   assert.equal((await storage.get("state")).days["2026-10-18"].emailAttempts, 2);
 });
@@ -194,7 +196,9 @@ test("concurrent alarms serialize and never generate a second roll", async () =>
   const fixedNow = new Date("2026-10-18T02:00:00Z");
   const service = new AutomationService(storage, { ...fixtureBindings(config), CONTROL_PUBLIC_URL: "https://control.example.com" }, {
     now: () => new Date(fixedNow),
-    getRoll: async () => { rolls++; await new Promise((resolve) => setTimeout(resolve, 15)); return { ...roll }; }, sendRoll: async () => ({ messageId: "concurrent" }),
+    getRoll: async () => { rolls++; await new Promise((resolve) => setTimeout(resolve, 15)); return { ...roll }; },
+    fetchAchievements: async () => { throw new Error("achievements disabled in unit test"); },
+    sendRoll: async () => ({ messageId: "concurrent" }),
   });
   await Promise.all([service.tick(), service.tick(), service.tick()]);
   assert.equal(rolls, 1);
@@ -312,7 +316,10 @@ test("the Worker keeps only the latest 45 daily records", async () => {
     const date = new Date(Date.parse(today) - offset * 86_400_000).toISOString().slice(0, 10);
     state.days[date] = { status: "success" };
   }
-  await advanceWorkflow(config, state, today, { getRoll: async () => ({ ...roll }) });
+  await advanceWorkflow(config, state, today, {
+    getRoll: async () => ({ ...roll }),
+    fetchAchievements: async () => { throw new Error("achievements disabled in unit test"); },
+  });
   const saved = await storage.get("state");
   assert.equal(Object.keys(saved.days).length, 45);
   assert.equal(saved.days[today].result.number, roll.number);

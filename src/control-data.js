@@ -29,6 +29,7 @@ function summarizeResult(date, result) {
 }
 
 function summarizeDay(date, day) {
+  const result = summarizeResult(date, day.result);
   return {
     date,
     status: day.status,
@@ -42,7 +43,8 @@ function summarizeDay(date, day) {
     completedAt: day.completedAt ?? null,
     lastError: day.lastError ?? null,
     poemModel: day.poemModel ?? null,
-    result: summarizeResult(date, day.result),
+    result,
+    achievements: result ? day.achievements ?? null : null,
   };
 }
 
@@ -113,6 +115,7 @@ export function overviewPayload(config, status, state, social = null) {
         }
       : null,
     result: resultSummary,
+    achievements: latestResult ? latestResult.day.achievements ?? null : null,
     history,
     likes: {
       enabled: likesConfig.enabled ?? false,
