@@ -131,9 +131,27 @@ function emailPreviewUrl(date) {
   return date ? `/preview/email?type=result&date=${encodeURIComponent(date)}` : "/preview/email?type=result";
 }
 
+function syncEmailPreviewFrame(previewHref, previewKey) {
+  const drawer = byId("preview-drawer");
+  const frame = byId("preview-frame");
+  if (!drawer || drawer.hidden || !frame) return;
+  if (frame.dataset.loadedKey !== previewKey) {
+    frame.src = previewHref;
+    frame.dataset.loadedKey = previewKey;
+    frame.dataset.loadedHref = previewHref;
+  }
+}
+
 function renderAchievements(achievements) {
   setHidden("achievements-empty", Boolean(achievements));
   setHidden("achievements-body", !achievements);
+  const fetchedDay = achievements?.fetchedAt ? String(achievements.fetchedAt).slice(0, 10) : null;
+  const selectedDay = selectedDate ?? latestOverview?.result?.date ?? null;
+  const liveNote = achievements && fetchedDay && selectedDay && fetchedDay !== selectedDay
+    ? `Live totals & title as of ${fetchedDay} UTC`
+    : "";
+  setHidden("achievements-live-note", !liveNote);
+  setText("achievements-live-note", liveNote, "");
   if (!achievements) {
     setText("achievements-meta", "");
     return;
@@ -394,24 +412,23 @@ function renderOverview(data) {
   setText("poem-text", result?.poem, "");
   setHidden("poem-model-badge", !result?.poemModel);
   setText("poem-model-badge", result?.poemModel, "");
+  setHidden("achievements-section", !result);
+  const refreshBtn = byId("achievements-refresh");
+  if (refreshBtn) refreshBtn.hidden = !result;
   renderBadges(result);
   renderAchievements(result ? selected.achievements : null);
   renderHistory(data, selected.date);
 
   // Email delivery controls
   const previewHref = emailPreviewUrl(selected.isLatest ? null : selected.date);
+  const previewKey = `${previewHref}|${selected.achievements?.fetchedAt ?? ""}`;
   setText("email-target-label", selected.date ?? "Result delivery");
   setHref("preview-open", previewHref);
   const sendBtn = byId("email-send");
   const toggleBtn = byId("preview-toggle");
   if (sendBtn) sendBtn.disabled = !result;
   if (toggleBtn) toggleBtn.disabled = !result;
-  const drawer = byId("preview-drawer");
-  const frame = byId("preview-frame");
-  if (drawer && !drawer.hidden && frame && frame.dataset.loadedHref !== previewHref) {
-    frame.src = previewHref;
-    frame.dataset.loadedHref = previewHref;
-  }
+  syncEmailPreviewFrame(previewHref, previewKey);
 
   // Pipeline (Run State)
   const latest = data.latest;
@@ -705,10 +722,11 @@ function setup() {
     button.textContent = nextHidden ? "Show inline preview" : "Hide inline preview";
     if (!nextHidden) {
       const href = emailPreviewUrl(selectedDate);
-      if (frame.dataset.loadedHref !== href) {
-        frame.src = href;
-        frame.dataset.loadedHref = href;
-      }
+      const latest = latestOverview;
+      const entryAchievements = selectedDate
+        ? latest?.history?.find((item) => item.date === selectedDate)?.achievements
+        : latest?.achievements;
+      syncEmailPreviewFrame(href, `${href}|${entryAchievements?.fetchedAt ?? ""}`);
     }
   });
 
@@ -722,6 +740,10 @@ function setup() {
       message.textContent = "";
     }
     try {
+      for (let i = 0; i < 40 && !csrfToken; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      if (!csrfToken) throw new Error("Session is still loading; try again in a moment.");
       const payload = selectedDate ? { date: selectedDate } : {};
       const data = await request("/api/achievements/refresh", {
         method: "POST",

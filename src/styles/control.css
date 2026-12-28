@@ -660,6 +660,7 @@ a { color: inherit; }
 .achievements-heading-right { display: inline-flex; align-items: center; gap: 8px; }
 .achievement-feedback { margin: -4px 2px 8px; min-height: 0; }
 .achievement-feedback:empty { display: none; }
+.achievements-live-note { margin: -4px 2px 8px; color: var(--prose-3); font: 11px/1.4 var(--font-sans); }
 .achievements-body { display: grid; gap: 10px; }
 .achievements-title-row {
   display: flex;

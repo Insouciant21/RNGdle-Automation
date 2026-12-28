@@ -169,3 +169,95 @@ test("Workers rejects missing CSRF and removed endpoints, keeping deployment sec
   const oversized = await request.post("/api/auth/login", { data: { password: "x".repeat(40000) } });
   expect(oversized.status()).toBe(413);
 });
+
+test("Achievement card transitions from empty SSR to refreshed snapshot and reloads inline preview", async ({ page }) => {
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto("/login");
+  await page.locator("#password").fill("control-test-password");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.locator("#roll-number")).toHaveText("123456");
+
+  let hasSnapshot = false;
+  let releaseSession = null;
+  const sessionGate = new Promise((resolve) => { releaseSession = resolve; });
+  const snapshot = {
+    fetchedAt: "2026-10-18T00:04:00Z",
+    displayName: "player",
+    profileUrl: "https://www.rngdle.com/u/player#achievements",
+    equippedTitle: "Wordsmith",
+    totalAwards: 40,
+    newlyUnlocked: [{ key: "poet:10:lifetime", name: "Poetry Collection", symbol: "❧", label: "10 poems", title: "Wordsmith" }],
+    poetry: {
+      total: 10, currentRun: 1, bestRun: 5,
+      nextMilestone: { target: 30, label: "30 poems", remaining: 20 },
+      nextStreakTitle: { title: "Ink-Stained", target: 7, remaining: 6 },
+    },
+  };
+
+  // Intercept browser-side overview and refresh calls to model an initially empty snapshot.
+  await page.route("**/api/overview", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.achievements = hasSnapshot ? snapshot : null;
+    for (const day of json.history ?? []) day.achievements = hasSnapshot ? snapshot : null;
+    await route.fulfill({ response, json });
+  });
+  await page.route("**/api/auth/session", async (route) => {
+    await sessionGate;
+    await route.continue();
+  });
+  await page.route("**/api/achievements/refresh", async (route) => {
+    const cookies = route.request().headers()["cookie"] ?? "";
+    expect(cookies).toContain("rngdle_control_session");
+    hasSnapshot = true;
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ date: "2026-10-18", achievements: snapshot }) });
+  });
+  await page.route("**/preview/email?*", async (route) => {
+    const body = hasSnapshot
+      ? "<html><body id='mail-body'>EMAIL WITH WORDSMITH TROUBADOUR</body></html>"
+      : "<html><body id='mail-body'>EMAIL WITHOUT ACHIEVEMENTS</body></html>";
+    await route.fulfill({ status: 200, contentType: "text/html", body });
+  });
+
+  await page.reload();
+  await expect(page.locator("#roll-number")).toHaveText("123456");
+  // Section and Refresh button are visible even with no snapshot yet.
+  await expect(page.locator("#achievements-section")).toBeVisible();
+  await expect(page.locator("#achievements-refresh")).toBeVisible();
+  await expect(page.locator("#achievements-body")).toBeHidden();
+  await expect(page.locator("#achievements-empty")).toBeVisible();
+
+  // Open inline preview BEFORE snapshot exists, then click Refresh immediately while CSRF may still be pending.
+  await page.locator("#preview-toggle").click();
+  await expect(page.locator("#preview-frame")).toBeVisible();
+  await expect.poll(async () => (await page.locator("#preview-frame").contentFrame().locator("#mail-body").textContent()) ?? "").toContain("EMAIL WITHOUT");
+
+  // Trigger refresh while CSRF request is still gated; button must wait instead of sending a 403 request.
+  const refreshClick = page.locator("#achievements-refresh").click();
+  await expect(page.locator("#achievements-refresh")).toHaveText("Refreshing…");
+  releaseSession();
+  await refreshClick;
+
+  await expect(page.locator("#achievements-body")).toBeVisible();
+  await expect(page.locator("#achievements-poetry")).toBeVisible();
+  await expect(page.locator("#poetry-total")).toHaveText("10");
+  await expect(page.locator("#poetry-next-milestone")).toBeVisible();
+  await expect(page.locator("#poetry-next-milestone")).toHaveText("20 more poems for 30 poems");
+  await expect(page.locator("#poetry-next-streak")).toHaveText("6 more in a row for title Ink-Stained");
+  await expect(page.locator("#achievements-equipped")).toHaveText("Wordsmith");
+  await expect(page.locator("#achievements-live-note")).toBeHidden();
+
+  // Simulated cross-day refresh on the historical roll shows the live-totals note.
+  snapshot.fetchedAt = "2026-12-28T04:00:00Z";
+  await page.locator("#achievements-refresh").click();
+  await expect(page.locator("#achievements-live-note")).toBeVisible();
+  await expect(page.locator("#achievements-live-note")).toContainText("as of 2026-12-28 UTC");
+
+  // Close and reopen preview -> new snapshot version causes iframe reload with updated content.
+  await page.locator("#preview-toggle").click();
+  await expect(page.locator("#preview-drawer")).toBeHidden();
+  await page.locator("#preview-toggle").click();
+  await expect.poll(async () => (await page.locator("#preview-frame").contentFrame().locator("#mail-body").textContent()) ?? "").toContain("EMAIL WITH WORDSMITH");
+  expect(errors).toEqual([]);
+});

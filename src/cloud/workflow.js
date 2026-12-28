@@ -53,6 +53,8 @@ export async function advanceWorkflow(config, state, date, dependencies = {}) {
       current.poemSubmittedAt = now().toISOString();
       current.poemModel = poem.model ?? current.poemDraft?.model ?? null;
       delete current.poemDraft;
+      delete current.achievements;
+      delete current.achievementsCheckedAt;
       current.status = "email_pending";
     } else {
       if (!current.achievements && !current.achievementsCheckedAt) {

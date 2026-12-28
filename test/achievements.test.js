@@ -191,6 +191,47 @@ test("workflow retry during email does not re-fetch achievements", async () => {
   assert.equal(fetches, 1);
 });
 
+test("a snapshot taken before poem submission is refreshed after poem completes", async () => {
+  const storage = new MemoryStorage();
+  const config = { ...fixtureConfig, storage: { adapter: storage } };
+  let fetches = 0;
+  const snapshots = [
+    summarizeAchievements(samplePayload, { date: "2026-12-28", displayName: "tester", baseUrl: "https://www.rngdle.com" }),
+    summarizeAchievements({
+      collection: {
+        awards: [...samplePayload.collection.awards, award({ definitionId: "poet", tier: 10 })],
+        selection: { title: "poet:10:lifetime" },
+        stats: { "poet:lifetime": { value: 10 }, "poem-run:lifetime": { value: 1, current: 1 } },
+      },
+    }, { date: "2026-12-28", displayName: "tester", baseUrl: "https://www.rngdle.com" }),
+  ];
+  let sentSnapshot = null;
+  const deps = {
+    getRoll: async () => ({ number: 77, earnedEp: 50, totalEp: 60, badges: [], poem: null }),
+    composePoem: async () => ({ text: "tenth poem" }),
+    fetchAchievements: async () => { fetches++; return snapshots.shift(); },
+    sendRoll: async (_cfg, _date, _result, { achievements }) => { sentSnapshot = achievements; return { messageId: "ok" }; },
+  };
+  const state = { version: 1, days: {} };
+  await advanceWorkflow(config, state, "2026-12-28", deps); // roll
+  // Simulate a manual Refresh during poem_pending (pre-poem snapshot persisted on day).
+  state.days["2026-12-28"].achievements = await deps.fetchAchievements();
+  state.days["2026-12-28"].achievementsCheckedAt = new Date().toISOString();
+  await advanceWorkflow(config, state, "2026-12-28", deps); // poem -> invalidates pre-poem snapshot
+  assert.equal(state.days["2026-12-28"].achievements, undefined);
+  await advanceWorkflow(config, state, "2026-12-28", deps); // email re-fetches after poem
+  assert.equal(fetches, 2);
+  assert.equal(sentSnapshot.poetry.total, 10);
+});
+
+test("email labels live totals with fetch date when snapshot comes from another day", () => {
+  const summary = summarizeAchievements(samplePayload, { date: "2026-12-28", displayName: "tester", baseUrl: "https://www.rngdle.com" });
+  summary.fetchedAt = "2026-12-28T04:00:00.000Z";
+  const message = buildRollMessage(fixtureConfig, "2026-10-18", { number: 1, earnedEp: 1, totalEp: 1, badges: [] }, { achievements: summary });
+  assert.match(message.text, /as of 2026-12-28 UTC/);
+  assert.match(message.html, /as of 2026-12-28 UTC/);
+});
+
 test("buildRollMessage renders achievement blocks safely and omits them when absent", () => {
   const config = { ...fixtureConfig, mail: fixtureConfig.mail };
   const summary = summarizeAchievements(samplePayload, { date: "2026-12-28", displayName: "tester", baseUrl: "https://www.rngdle.com" });

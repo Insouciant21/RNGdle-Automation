@@ -79,12 +79,16 @@ function badgeEmailRows(badges) {
     .join("");
 }
 
-function achievementMailContent(achievements) {
+function achievementMailContent(achievements, date) {
   if (!achievements || typeof achievements !== "object") return null;
   const poetry = achievements.poetry ?? {};
   const unlocked = Array.isArray(achievements.newlyUnlocked) ? achievements.newlyUnlocked : [];
   const totalAwards = Number.isFinite(Number(achievements.totalAwards)) ? Number(achievements.totalAwards) : null;
   const safeProfileUrl = escapeHtml(achievements.profileUrl || "");
+  const fetchedMs = Date.parse(achievements.fetchedAt);
+  const liveNote = Number.isFinite(fetchedMs) && date && new Date(fetchedMs).toISOString().slice(0, 10) !== date
+    ? `Live totals and title as of ${new Date(fetchedMs).toISOString().slice(0, 10)} UTC (fetched later than this roll date)`
+    : null;
 
   const summaryParts = [];
   summaryParts.push(`Poems: ${poetry.total ?? "-"}`);
@@ -95,6 +99,7 @@ function achievementMailContent(achievements) {
   const html = `
     <tr><td style="padding:0 0 12px;border-top:1px solid #e5e7eb;"></td></tr>
     <tr><td align="center" style="padding:0 0 10px;font-family:${EMAIL_FONT};font-size:18px;line-height:24px;font-weight:700;color:#111827;">Achievements</td></tr>
+    ${liveNote ? `<tr><td align="center" style="padding:0 0 10px;font-family:${EMAIL_FONT};font-size:11px;line-height:16px;color:#6b7280;">${escapeHtml(liveNote)}</td></tr>` : ""}
     ${achievements.equippedTitle ? `<tr><td align="center" style="padding:0 0 12px;font-family:${EMAIL_FONT};font-size:13px;line-height:20px;color:#4b5563;">Wearing title: <strong style="color:#111827;">${escapeHtml(achievements.equippedTitle)}</strong></td></tr>` : ""}
     <tr><td style="padding:0 0 14px;">
       <div style="padding:12px 14px;border:1px solid #e5e7eb;border-radius:8px;background:#ffffff;font-family:${EMAIL_FONT};font-size:12px;line-height:19px;color:#374151;">
@@ -120,6 +125,7 @@ function achievementMailContent(achievements) {
 
   const text = [
     "Achievements:",
+    ...(liveNote ? [`- Note: ${liveNote}`] : []),
     ...(achievements.equippedTitle ? [`- Wearing title: ${achievements.equippedTitle}`] : []),
     `- ${summaryParts.join(" · ")}`,
     `- New today (${unlocked.length}):`,
@@ -142,7 +148,7 @@ export function buildRollMessage(config, date, result, { achievements = null } =
   const rollRarity = result.rarity && result.rarity !== "unknown" ? result.rarity : cardRarity(result.earnedEp);
   const rollPalette = rarityPalette(rollRarity);
   const safeBaseUrl = escapeHtml(config.rngdle.baseUrl);
-  const achievementSection = achievementMailContent(achievements);
+  const achievementSection = achievementMailContent(achievements, date);
   const content = `
     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
       <tr><td align="center">

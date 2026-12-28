@@ -287,11 +287,6 @@ export class AutomationService {
         try {
           summary = await fetchSummary(config, { date: selected.date });
         } catch (error) {
-          if (error instanceof AuthenticationRequiredError) {
-            const meta = await this.meta();
-            meta.authenticated = false;
-            await this.storage.put("meta", meta);
-          }
           log("error", "Control achievements refresh failed", { error: errorSummary(error) });
           fail(`Achievements refresh failed: ${errorSummary(error)}`, 502);
         }

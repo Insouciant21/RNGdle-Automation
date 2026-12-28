@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { AutomationService } from "../src/cloud/service.js";
 import { configToEnv } from "../src/cloud/config.js";
+import { AuthenticationRequiredError } from "../src/rngdle.js";
 import { MemoryStorage, fixtureConfig, bundle } from "./helpers/cloud-fixture.js";
 
 async function setup() {
@@ -118,6 +119,20 @@ test("Control achievements refresh validates CSRF and input and updates day snap
   const preview = await (await call("/preview/email?type=result")).text();
   assert.match(preview, /Achievements/);
   assert.match(preview, /Troubadour/);
+
+  // Expired session on manual refresh must never write meta.authenticated = false.
+  await service.storage.put("meta", { paused: false, authenticated: true });
+  const failingService = new AutomationService(service.storage, {
+    ...configToEnv(fixtureConfig), CONTROL_PASSWORD: "control-test-password", CONTROL_PUBLIC_URL: "https://control.example.com",
+  }, {
+    fetchAchievements: async () => { throw new AuthenticationRequiredError(); },
+  });
+  const failedRefresh = await failingService.fetch(new Request("https://control.example.com/api/achievements/refresh", {
+    method: "POST", headers: { Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json" }, body: "{}",
+  }));
+  assert.equal(failedRefresh.status, 502);
+  assert.equal((await service.storage.get("meta")).authenticated, true);
+  assert.equal((await service.storage.get("state")).days["2026-10-18"].status, "success");
 
   // Manual result email includes the stored achievement snapshot.
   assert.equal((await call("/api/email/send", { method: "POST", body: JSON.stringify({ type: "result" }) })).status, 200);
