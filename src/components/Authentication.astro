@@ -1,4 +1,10 @@
 ---
+import type { OverviewData } from '../overview-types';
+
+interface Props {
+  overview?: OverviewData | null;
+}
+
 const { overview } = Astro.props;
 const account = overview?.rngdle ?? null;
 const status = overview?.status ?? null;

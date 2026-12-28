@@ -1,4 +1,10 @@
 ---
+import type { SettingsField, SettingsSnapshot } from '../overview-types';
+
+interface Props {
+  settings: SettingsSnapshot | null | undefined;
+}
+
 const { settings } = Astro.props;
 const fields = settings?.fields ?? null;
 const groups = [
@@ -6,7 +12,8 @@ const groups = [
   { key: 'poem', title: 'Poem & Workers AI', subtitle: 'Poem generation and model preferences' },
   { key: 'likes', title: 'Return likes', subtitle: 'Automatic heart-back behavior' },
 ];
-const groupFields = (key) => Object.entries(fields ?? {}).filter(([, field]) => field.group === key);
+const groupFields = (key: string): [string, SettingsField][] =>
+  Object.entries(fields ?? {}).filter(([, field]) => field.group === key);
 ---
 <section id="view-settings" class="view" data-settings-loaded={fields ? 'true' : 'false'}>
   <div class="view-header">
@@ -45,7 +52,7 @@ const groupFields = (key) => Object.entries(fields ?? {}).filter(([, field]) => 
                   </select>
                 ) : (
                   <div class="settings-number-wrap">
-                    <input class="input settings-number" type="number" step="1" min={field.min} max={field.max} id={`setting-${name}`} name={name} data-setting-input={name} data-setting-type="integer" value={field.value} />
+                    <input class="input settings-number" type="number" step="1" min={field.min} max={field.max} id={`setting-${name}`} name={name} data-setting-input={name} data-setting-type="integer" value={field.value == null || typeof field.value === "boolean" ? undefined : field.value} />
                     {field.unit && <span class="settings-unit">{field.unit}</span>}
                   </div>
                 )}

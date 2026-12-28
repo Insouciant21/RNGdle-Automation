@@ -34,8 +34,9 @@ depends = ["install"]
 run = "pnpm run test:e2e"
 
 [tasks.check]
-description = "Run unit and browser tests"
+description = "Run type checks, unit and browser tests"
 depends = ["test", "test:e2e"]
+run = "pnpm run check"
 
 [tasks."browsers:install"]
 description = "Install Chromium for browser tests"
