@@ -37,7 +37,6 @@ const groupFields = (key) => Object.entries(fields ?? {})
                 <label class="settings-label" for={`setting-${name}`}>{field.label}</label>
                 <p class="settings-desc">{field.description}</p>
                 <p class="settings-meta">
-                  <code>{name}</code>
                   <span class={`tag settings-source-tag ${field.source === 'override' ? 'active' : ''}`} data-setting-source={name}>
                     {field.source === 'override' ? 'Custom' : 'Default'}
                   </span>
