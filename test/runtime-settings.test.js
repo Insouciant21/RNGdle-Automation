@@ -90,7 +90,7 @@ test("Control GET/PATCH settings persist in DO overrides with precedence over Wo
   assert.equal(await service.storage.get(SETTINGS_STORAGE_KEY), undefined);
 });
 
-test("saving settings reconciles today's unfinished stages and recomputes the alarm", async () => {
+test("saving settings reconciles today's unfinished stages and updates workflow wait deadlines", async () => {
   const now = new Date("2026-10-18T02:00:00Z");
   const storage = new MemoryStorage();
   const { call, service } = await authedService(storage, baseEnv({ RETURN_LIKES_ENABLED: "false" }), { now: () => now });
@@ -104,15 +104,24 @@ test("saving settings reconciles today's unfinished stages and recomputes the al
       },
     },
   });
+  // Retry deadlines are stored on the day record (read by DailyWorkflow's plan
+  // step via readWorkflowState), NOT encoded in DO alarm timestamps.
+  const beforeState = await service.readWorkflowState("2026-10-18");
+  assert.equal(beforeState.action, "wait");
+  assert.equal(beforeState.stage, "poem");
+  assert.equal(beforeState.timeoutMs, 15 * 60_000); // capped at 15m self-heal (until 02:20 retry is 20m away)
   await service.schedule();
-  assert.equal(await service.storage.getAlarm(), Date.parse("2026-10-18T02:20:00Z"));
+  assert.equal(await service.storage.getAlarm(), null); // return likes disabled in this test
 
   const res = await call("PATCH", "/api/settings", { POEM_ENABLED: false });
   assert.equal(res.status, 200);
   const day = (await service.storage.get("state")).days["2026-10-18"];
   assert.equal(day.status, "email_pending");
   assert.equal(day.nextEmailRetryAt, "2026-10-18T02:01:00.000Z");
-  assert.equal(await service.storage.getAlarm(), Date.parse("2026-10-18T02:01:00Z"));
+  const afterEmailState = await service.readWorkflowState("2026-10-18");
+  assert.equal(afterEmailState.action, "wait");
+  assert.equal(afterEmailState.stage, "email");
+  assert.equal(afterEmailState.timeoutMs, 60_000); // until 02:01 email retry
 
   day.nextEmailRetryAt = "2026-10-18T02:45:00Z";
   day.lastAttemptAt = "2026-10-18T01:55:00Z";
@@ -120,7 +129,10 @@ test("saving settings reconciles today's unfinished stages and recomputes the al
   await call("PATCH", "/api/settings", { EMAIL_RETRY_MINUTES: 10 });
   const nextDay = (await service.storage.get("state")).days["2026-10-18"];
   assert.ok(Date.parse(nextDay.nextEmailRetryAt) <= Date.parse("2026-10-18T02:05:00Z"));
-  assert.ok((await service.storage.getAlarm()) <= Date.parse("2026-10-18T02:05:00Z"));
+  const afterRetryState = await service.readWorkflowState("2026-10-18");
+  assert.equal(afterRetryState.action, "wait");
+  assert.ok(afterRetryState.timeoutMs <= 5 * 60_000 && afterRetryState.timeoutMs > 0);
+  assert.equal(await service.storage.getAlarm(), null);
 
   await service.storage.put("state", {
     version: 1,
@@ -134,6 +146,14 @@ test("saving settings reconciles today's unfinished stages and recomputes the al
   assert.equal(untouched.days["2026-10-18"].status, "success");
   assert.equal(untouched.days["2026-10-17"].status, "poem_pending");
   assert.equal(untouched.days["2026-10-17"].nextPoemRetryAt, "2026-10-17T03:00:00Z");
+  assert.equal((await service.readWorkflowState("2026-10-18")).action, "finish");
+
+  // Return-like settings, not workflow retries, control the DO alarm.
+  const enabledLikes = await call("PATCH", "/api/settings", { RETURN_LIKES_ENABLED: true, RETURN_LIKES_POLL_MINUTES: 10 });
+  assert.equal(enabledLikes.status, 200);
+  assert.ok((await service.storage.getAlarm()) > now.getTime());
+  await call("PATCH", "/api/settings", { RETURN_LIKES_ENABLED: false });
+  assert.equal(await service.storage.getAlarm(), null);
 });
 
 test("settings reconciliation never blocks email with model retries or crosses UTC midnight", async () => {
@@ -173,7 +193,7 @@ test("settings snapshot normalizes legacy env LLM_THINKING=disabled to a selecta
   assert.ok(full.fields.LLM_THINKING.options.includes(full.fields.LLM_THINKING.value));
 });
 
-test("tick never re-enters poem generation on an email_pending day after re-enabling poems", async () => {
+test("workflow step execution never re-enters poem generation on an email_pending day after re-enabling poems", async () => {
   const now = new Date("2026-10-18T02:00:00Z");
   let poemCalls = 0, emailCalls = 0;
   const storage = new MemoryStorage();
@@ -198,7 +218,7 @@ test("tick never re-enters poem generation on an email_pending day after re-enab
   // Turn poem off -> switches today's day to email_pending.
   assert.equal((await call("PATCH", "/api/settings", { POEM_ENABLED: false })).status, 200);
   now.setTime(now.getTime() + 60_000);
-  await service.tick();
+  await service.runWorkflowStageStep("2026-10-18", "email", "wf-email-1");
   assert.equal(poemCalls, 0);
   assert.equal(emailCalls, 1);
   assert.equal((await service.storage.get("state")).days["2026-10-18"].status, "email_pending");
@@ -207,7 +227,7 @@ test("tick never re-enters poem generation on an email_pending day after re-enab
   // email, never call the model or block on model failure.
   assert.equal((await call("PATCH", "/api/settings", { POEM_ENABLED: true })).status, 200);
   now.setTime(now.getTime() + 60_000);
-  await service.tick();
+  await service.runWorkflowStageStep("2026-10-18", "email", "wf-email-2");
   assert.equal(poemCalls, 0);
   assert.equal(emailCalls, 2);
   assert.equal((await service.storage.get("state")).days["2026-10-18"].status, "success");

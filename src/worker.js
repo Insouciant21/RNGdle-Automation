@@ -1,7 +1,9 @@
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, WorkflowEntrypoint } from "cloudflare:workers";
 import { handle } from "@astrojs/cloudflare/handler";
 import { AutomationService } from "./cloud/service.js";
 import { AccessAuthError, assertBrowserCsrf, buildInternalRequest, verifyAccessRequest } from "./access-auth.js";
+import { runDailyWorkflowLoop } from "./cloud/workflow-loop.js";
+import { ensureDailyWorkflowForDate, handleScheduledCron, wakeDailyWorkflow } from "./cloud/workflow-scheduler.js";
 
 const MAX_EMAIL_BYTES = 2 * 1024 * 1024;
 
@@ -27,14 +29,26 @@ function authErrorResponse(error) {
   );
 }
 
+export class DailyWorkflow extends WorkflowEntrypoint {
+  async run(event, step) {
+    return runDailyWorkflowLoop(event, step, () => this.env.AUTOMATION.getByName("primary"));
+  }
+}
+
 export class Automation extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.service = new AutomationService(ctx.storage, env);
+    const workflowBinding = env?.DAILY_WORKFLOW;
+    this.service = new AutomationService(ctx.storage, env, {
+      workflowWake: (date, reason) => wakeDailyWorkflow(workflowBinding, date, reason),
+      workflowEnsure: (date) => ensureDailyWorkflowForDate(workflowBinding, date, { restartFailed: true }),
+    });
   }
   fetch(request) { return this.service.fetch(request); }
-  alarm() { return this.service.tick(); }
-  tick() { return this.service.tick(); }
+  // DO alarms are dedicated exclusively to return-likes. Daily workflow stages
+  // are driven by DailyWorkflow instances via readWorkflowState /
+  // runWorkflowStageStep RPCs below.
+  alarm() { return this.service.tickReturnLikes(); }
   inboundEmail(payload) { return this.service.processInboundEmail(payload); }
 
   // Same-Worker RPC surface (typed via Cloudflare.Env in src/env.d.ts).
@@ -46,6 +60,8 @@ export class Automation extends DurableObject {
   readWorkflowState(date) { return this.service.readWorkflowState(date); }
   runWorkflowStageStep(date, stage, attemptKey) { return this.service.runWorkflowStageStep(date, stage, attemptKey); }
   tickReturnLikes() { return this.service.tickReturnLikes(); }
+  workflowWatchdogSnapshot(date) { return this.service.workflowWatchdogSnapshot(date); }
+  ensureLikesAlarm() { return this.service.ensureLikesAlarm(); }
 }
 
 export default {
@@ -94,8 +110,8 @@ export default {
     return handle(request, env, ctx);
   },
 
-  async scheduled(_controller, env, ctx) {
-    ctx.waitUntil(env.AUTOMATION.getByName("primary").tick());
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(handleScheduledCron(controller?.cron, env, new Date()));
   },
 
   async email(message, env, _ctx) {

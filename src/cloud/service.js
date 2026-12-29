@@ -6,10 +6,10 @@ import { AuthenticationRequiredError, fetchHome, followAuthenticationLink } from
 import { inspectPoem } from "../poem-http.js";
 import { fetchAchievementsSummary } from "../achievements.js";
 import { generatePoem } from "../poem.js";
-import { utcDate, isWorkflowDue, workflowRetryAt } from "../schedule.js";
+import { utcDate, workflowRetryAt } from "../schedule.js";
 import { errorSummary, log, withLogSink } from "../logger.js";
 import { workerConfig } from "./config.js";
-import { nextWake } from "./schedule.js";
+import { nextReturnLikeAlarmAt } from "./schedule.js";
 import { createCloudStore } from "./store.js";
 import { defaultDayRecord, determineWorkflowStage, notifyAuthenticationRequired, runWorkflowStep, isTerminalDay } from "./workflow.js";
 import { createReturnLikeState, isReturnLikeState, processReturnLikes } from "../rngdle-likes.js";
@@ -52,6 +52,18 @@ async function readJson(request, maximum = 32768) {
     chunks.push(Buffer.from(chunk));
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+}
+
+// Resolves/rejects with `promise` or rejects after `ms`, always clearing the
+// timer so completed calls never leave dangling timers behind.
+async function withDeadline(promise, ms) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Workflow binding callback timed out after ${ms}ms`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 export class AutomationService {
@@ -116,6 +128,7 @@ export class AutomationService {
       log("error", "Settings saved but scheduling failed", { error: errorSummary(error) });
       fail("Settings were saved, but re-arming the schedule failed. Save again to retry.", 503);
     }
+    await this.notifyWorkflowWake("settings-updated");
     await this.logged(async () => {
       log("info", "Control runtime settings updated", {
         updated: Object.keys(patch).filter((key) => nextOverrides[key] !== undefined),
@@ -132,14 +145,61 @@ export class AutomationService {
     return { state: "authenticated", label: "Authenticated" };
   }
 
+  // The DO alarm is exclusively a return-likes timer. Daily workflow stages are
+  // driven by DailyWorkflow instances (readWorkflowState / runWorkflowStageStep),
+  // never by DO alarms — avoiding dual-engine duplicate execution.
   async schedule() {
     const meta = await this.meta();
     if (meta.paused || meta.authenticated === false) return this.storage.deleteAlarm();
     let config;
     try { config = await this.config(); }
     catch { return this.storage.deleteAlarm(); }
-    const at = nextWake(config, await this.state(), this.now(), await this.storage.get("social"));
+    const at = nextReturnLikeAlarmAt(config, await this.storage.get("social"), this.now());
+    if (at === null || !Number.isFinite(at)) return this.storage.deleteAlarm();
     await this.storage.setAlarm(at);
+  }
+
+  // Best-effort notification to the active DailyWorkflow instance. Never throws
+  // and never blocks on a hanging Workflow binding (3s cap).
+  async notifyWorkflowWake(reason) {
+    const notify = this.dependencies.workflowWake;
+    if (typeof notify !== "function") return;
+    const date = utcDate(this.now());
+    try {
+      await withDeadline(Promise.resolve().then(() => notify(date, reason)), 3000);
+    } catch (error) {
+      log("warn", "Daily workflow wake notification failed", { reason, error: errorSummary(error) });
+    }
+  }
+
+  // Best-effort ensure that today's DailyWorkflow instance exists (on resume or
+  // re-authentication past 01:00 UTC so work starts immediately rather than
+  // waiting up to 5 minutes for the next cron watchdog).
+  async ensureTodayWorkflow(reason) {
+    const ensure = this.dependencies.workflowEnsure;
+    if (typeof ensure !== "function") return;
+    const date = utcDate(this.now());
+    try {
+      await withDeadline(Promise.resolve().then(() => ensure(date, reason)), 5000);
+    } catch (error) {
+      log("warn", "Daily workflow ensure failed", { reason, error: errorSummary(error) });
+    }
+  }
+
+  async workflowWatchdogSnapshot(date) {
+    assertDayDate(date);
+    const meta = await this.meta();
+    const now = this.now();
+    let scheduleTime = "01:00";
+    try { scheduleTime = (await this.config()).schedule.time; } catch { /* default */ }
+    const due = now.getTime() >= Date.parse(`${date}T${scheduleTime}:00Z`);
+    const day = await this.day(date);
+    const ensureWorkflow = !meta.paused && meta.authenticated !== false && due && !isTerminalDay(day);
+    return { ensureWorkflow, paused: Boolean(meta.paused) };
+  }
+
+  async ensureLikesAlarm() {
+    return this.schedule();
   }
 
   async returnLikes(config, now = this.now()) {
@@ -207,31 +267,6 @@ export class AutomationService {
       await notifyAuthenticationRequired(config, this.storage, date, deps);
     }
     return result;
-  }
-
-  async tick() {
-    return this.exclusive(async () => {
-      const meta = await this.meta();
-      if (meta.paused || meta.authenticated === false) { await this.schedule(); return; }
-      const config = await this.config();
-      const now = this.now();
-      const date = utcDate(now);
-      const day = await this.day(date);
-      try {
-        if (!isTerminalDay(day) && isWorkflowDue({ now, dayState: day ?? undefined, scheduleTime: config.schedule.time })) {
-          // Arm recovery before I/O; an eviction must never erase the next wake.
-          await this.storage.setAlarm(Date.now() + 10 * 60000);
-          await this.executeDueWorkflowUnlocked(date, { requireDue: true });
-        }
-        // Re-read pause and likes settings AFTER any stage I/O so a mid-run pause
-        // or likes-disable setting takes effect before starting return likes.
-        const postMeta = await this.meta();
-        if (!postMeta.paused && postMeta.authenticated !== false) {
-          const freshConfig = await this.config();
-          if (freshConfig.likes?.enabled) await this.returnLikes(freshConfig, this.now());
-        }
-      } finally { await this.schedule(); }
-    });
   }
 
   // ---- RPC surface used by the same-Worker entry, SSR, and (in PR 6) Workflows ----
@@ -302,13 +337,28 @@ export class AutomationService {
     return this.readWorkflowState(date);
   }
 
+  // Dedicated handler for DO `alarm()` and likes RPC. Never runs roll/poem/email
+  // workflow stages.
   async tickReturnLikes() {
     return this.exclusive(async () => {
       const meta = await this.meta();
-      if (meta.paused || meta.authenticated === false) return { skipped: true };
-      const config = await this.config();
-      await this.returnLikes(config, this.now());
-      await this.schedule();
+      if (meta.paused || meta.authenticated === false) {
+        await this.schedule();
+        return { skipped: true };
+      }
+      let config;
+      try {
+        config = await this.config();
+      } catch (error) {
+        log("error", "Return-like alarm skipped due to invalid config", { error: errorSummary(error) });
+        await this.storage.deleteAlarm();
+        return { skipped: true };
+      }
+      try {
+        if (config.likes?.enabled) await this.returnLikes(config, this.now());
+      } finally {
+        await this.schedule();
+      }
       return { skipped: false };
     });
   }
@@ -349,6 +399,8 @@ export class AutomationService {
   async handlePauseResume(action) {
     const meta = await this.storage.updateMeta((current) => ({ ...current, paused: action === "pause" }));
     await this.schedule();
+    await this.notifyWorkflowWake(action);
+    if (action === "resume") await this.ensureTodayWorkflow("resume");
     await this.logged(async () => {
       log("info", meta.paused ? "Automation paused" : "Automation enabled");
     });
@@ -500,6 +552,8 @@ export class AutomationService {
       }
     });
     await this.schedule();
+    await this.notifyWorkflowWake("authenticated");
+    await this.ensureTodayWorkflow("authenticated");
     log("info", "RNGdle HTTP authentication completed", { source });
   }
 

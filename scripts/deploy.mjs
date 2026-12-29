@@ -204,6 +204,12 @@ export function verifyBuildOutput(root = projectRoot) {
     env.AUTOMATION?.type !== "durable-object" ||
     env.AI?.type !== "ai" ||
     env.ASSETS?.type !== "assets" ||
+    env.DAILY_WORKFLOW?.type !== "workflow" ||
+    env.DAILY_WORKFLOW?.name !== "rngdle-daily" ||
+    env.DAILY_WORKFLOW?.exportName !== "DailyWorkflow" ||
+    env.DAILY_WORKFLOW?.worker !== expected.name ||
+    built.exports?.DailyWorkflow?.type !== "workflow" ||
+    built.exports?.DailyWorkflow?.name !== "rngdle-daily" ||
     Object.keys(env).some((name) => name.startsWith("ACCESS_LOCAL")) ||
     env.ACCESS_AUD?.type !== "text" ||
     env.ACCESS_AUD?.value !== runtimeVars.ACCESS_AUD ||
