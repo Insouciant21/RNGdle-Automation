@@ -115,9 +115,9 @@ pnpm run cloudflare backup        # 只读导出：把配置、Cookie、每日�
 
 | 类型 | 实际行为 | 是否推荐日常使用 |
 | --- | --- | --- |
-| `verify email-binding` | 仅校验 `env.EMAIL`（`send_email`）绑定存在，**不发邮件、不调模型**。 | 可在需要确认绑定配置时使用 |
-| `verify rngdle` | 用已保存 Cookie 真实请求 `https://www.rngdle.com/api/home` 检查登录态；**若返回登录失效（`AuthenticationRequiredError`），会把 DO 标记为 `authenticated: false` 并删除回赞闹钟**（暂停每日自动执行直至重新登录）。 | 不推荐主动触发；登录状态请通过控制台 `Overview` 查看 |
-| `verify poem` | 真实读取当天词库并**调用远端 Workers AI 生成诗歌**（消耗账号 AI 配额、产生计费；结果仅在响应中返回，**不会向网站提交**）。 | 仅在本地/开发环境或专门排查模型时按需运行 |
+| `verify email-binding` | 仅检查 `config.mail.send` 可调用，**不发邮件、不调模型**（不校验地址格式或投递能力）。 | 可在需要确认绑定配置时使用 |
+| `verify rngdle` | 用已保存 Cookie 真实请求 `https://www.rngdle.com/api/home` 检查登录态；**成功时会写入 `meta.authenticated = true`，若返回登录失效（`AuthenticationRequiredError`）则会把 DO 标记为 `authenticated: false` 并删除回赞闹钟**（暂停每日自动执行直至重新登录）。 | 不推荐主动触发；登录状态请通过控制台 `Overview` 查看 |
+| `verify poem` | 真实读取当天词库并**调用远端 Workers AI 生成诗歌**（消耗账号 AI 配额、产生计费，**不会向网站提交**）。注意响应**只返回摘要字段** `{ words, existingPoem, generated (布尔值), model }`，**不返回诗歌正文**——不要为了查看生成的正文而重复调用。 | 仅在本地/开发环境或专门排查模型时按需运行 |
 | `verify email` | 按最近一次的 roll 结果**向 `MAIL_TO` 真实发送一封邮件**。 | 仅在明确需要测试投递时人工执行 |
 
 每日 `roll → poem → email` 自动提交由 Cloudflare Workflows（`DailyWorkflow`，实例 ID `daily-YYYY-MM-DD`）驱动执行，**不是由 DO Alarm 触发**；已完成日期（`success`）不会重新运行。Cookie、每日状态（含 roll 结果、诗歌草稿与成就快照）均保存在 Durable Object SQLite（`days`、`kv_meta`、`asset_cache`、`logs` 表）中，可通过 `pnpm run cloudflare backup` 备份，也支持平台 Durable Object PITR（需遵循根目录 `README.md` 中的 PITR 安全恢复协议，严禁直接裸调 `onNextSessionRestoreBookmark`）。

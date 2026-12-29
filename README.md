@@ -99,7 +99,7 @@ mise run cloudflare resume
 mise run cloudflare backup backups/workers.json
 ```
 
-备份包含配置、DO 运行时设置覆盖（`runtimeOverrides`）、Cookie、每日状态和回赞去重记录。恢复时先向空 Worker 导入（初始保持暂停；`import` 要求目标为空库，非空会拒绝），再通过 Service Token 调用 `resume` 启用调度。控制台登录不存储任何密码哈希，旧备份中的 `auth` 键不会恢复。
+备份包含配置、DO 运行时设置覆盖（`runtimeOverrides`）、Cookie、每日状态和回赞去重记录。恢复时先向空 Worker 导入（初始保持暂停）再执行 `resume`。注意 `import` 的“空目标”判定条件具体是：无既往 `importedAt` 导入标记、无已保存的每日状态（`days`）且 `settings_overrides` 为空——若目标只登录过或只有 Cookie/认证记录但尚未跑过 roll、没改过 Settings，仍会被视为“空目标”而允许导入（并覆盖原有 Cookie、将 `meta` 重置为 `paused: true, importedAt: <now>, authenticated: null`）。因此执行 `import` 前务必先核对目标环境（`status` 确认 `latestDate` 为 `null`）。控制台登录不存储任何密码哈希，旧备份中的 `auth` 键不会恢复。
 
 ### 管理 CLI 子命令参考
 
@@ -113,16 +113,17 @@ mise run cloudflare backup backups/workers.json
 | `backup [file]` | `GET /__admin/export` | **只读导出业务数据**到本地 JSON（默认 `backups/workers-<UTC时间>.json`，权限 `0600`）。 |
 | `pause` / `resume` | `POST /__admin/pause` / `resume` | 暂停或恢复自动化调度。`resume` 会校准回赞闹钟并向当日非终态 Workflow 发送唤醒（PITR guard 激活期间 `resume` 返回 409）。 |
 | `import <backup.json>` | `POST /__admin/import` | **写入操作**：向空目标导入备份（PITR guard 激活期间拒绝）。 |
-| `secrets [file] [--local] [--merge-local-vars]` | 不经过 HTTP 管理路由 | 从配置/备份生成 `data/cloudflare-secrets.json` 并通过 `cf workers secrets bulk-edit` 上传 5 个邮箱类 Secret（`RNGDLE_EMAIL`、`MAIL_FROM`、`MAIL_TO`、`INBOUND_AUTH_TO`、`INBOUND_AUTH_FROM`）。`--local` 只写本地 `.dev.vars` 不上传。 |
+| `secrets [file] [--local] [--merge-local-vars]` | 不经过 HTTP 管理路由 | 允许上传的键集合为 5 个邮箱类 Secret（`RNGDLE_EMAIL`、`MAIL_FROM`、`MAIL_TO`、`INBOUND_AUTH_TO`、`INBOUND_AUTH_FROM`），**只写入其中非空存在的键**。取值来源：不传文件时默认读 `data/cloudflare-config.json` 并合并本地 `.dev.vars`/环境变量中的同名键；**显式传文件时默认以该文件为准不合并本地变量**，只有追加 `--merge-local-vars` 才会用本地变量覆盖（可能影响收件人地址，需留意）。不带 `--local` 时生成 `data/cloudflare-secrets.json` 后调用 `cf workers secrets bulk-edit` 上传；带 `--local` 时**先重写 `data/cloudflare-secrets.json`，再重写本地 `.dev.vars`，不上传远端**。 |
 | `init <url>` / `origin <url>` | 不经过 HTTP 管理路由 | 初始化本地配置与 `0600` 凭证 origin，或更新 `data/cloudflare-admin.json` 中的 `origin`。 |
 | `pitr-restore` / `pitr-undo` / `pitr-clear-guard` | `POST /__admin/pitr/*` | **破坏性/保护控制操作**，见下一节 PITR 安全协议（必须先手动 `backup`）。 |
-| `verify email-binding` | `POST /__admin/verify`（`type: "email-binding"`） | 仅检查 `send_email` 绑定是否存在且配置合法，**不发邮件、不调模型**。 |
-| `verify rngdle` / `verify poem` / `verify email` | `POST /__admin/verify` | **有真实外部副作用，日常巡检请勿运行**：`verify rngdle` 会真实请求 `rngdle.com` 验证 Cookie（若返回登录失效会把 DO 标记为 `authenticated: false` 并删除回赞闹钟）；`verify poem` 会真实读取词库并调用远端 Workers AI 消耗配额（不会向网站提交诗歌）；`verify email` 会向 `MAIL_TO` **真实发送一封结果邮件**。 |
+| `verify email-binding` | `POST /__admin/verify`（`type: "email-binding"`） | 仅检查 `config.mail.send`（`send_email` 绑定）是否可调用，**不发邮件、不调模型**；不校验收发件地址格式、发件域名许可或实际投递能力。 |
+| `verify rngdle` / `verify poem` / `verify email` | `POST /__admin/verify` | **有真实外部副作用，日常巡检请勿运行**：`verify rngdle` 会真实请求 `rngdle.com` 验证 Cookie（成功时会将 `meta.authenticated` 写为 `true`；若返回登录失效会把 `meta.authenticated` 置为 `false` 并删除回赞闹钟）；`verify poem` 会真实读取词库并调用远端 Workers AI 消耗配额（不会向网站提交诗歌）；`verify email` 会向 `MAIL_TO` **真实发送一封结果邮件**。 |
 
 CLI 调用注意事项：
 - **不要带浏览器 Cookie 调用 `/__admin/*`**：App B 只接受 Service Token JWT（`common_name` 非空、`sub === ""`），浏览器会话 Cookie 会被拒绝。CLI 默认走 Service Token，无需任何额外参数。
 - **CLI 不会自动跟随重定向**：返回 3xx 时 CLI 直接报错（防止把 Service Token 转发到非预期地址）。若看到 302 跳到 Access 登录页，说明 `ACCESS_CLIENT_CREDENTIALS` 指向的 Service Token 无效或未被 App B 策略放行。
-- `--bearer` / `--no-bearer` 在 `import` / `verify` 等子命令中可放在任意位置；PITR 子命令只接受它们作为无值布尔选项，且拒绝任何未知或重复的 flag。
+- `--bearer` / `--no-bearer` 在 `import` / `verify` 等子命令中可放在任意位置。
+- **PITR 子命令的参数严格性不一致，切勿用 `--dry-run` 试探**：只有 `pitr-restore` 和 `pitr-undo` 会走 `runPitrMutation` 的严格参数解析（只接受 `--bookmark`/`--timestamp`（仅 restore）与 `--operation-id`/`--poll-attempts`/`--poll-interval-ms` 及布尔 `--bearer`/`--no-bearer`，拒绝未知或重复 flag）。而 `pitr-status`、`pitr-bookmark` 和 `pitr-clear-guard` **不解析参数，多余参数会被直接忽略**——例如 `pnpm run cloudflare pitr-clear-guard --dry-run` **仍会真实发送清除保护的 POST**！PITR 命令没有任何试运行（dry-run）模式，本地演练请只在隔离的 `astro dev` 环境进行。
 
 此外可以用 Cloudflare 官方 `cf` CLI 直接导出 DO 底层完整的 SQLite 数据库文件（包含 `days`、`logs`、`asset_cache` 以及存有 `auth`/`meta`/`cookies`/`social`/`settings_overrides` 的 `kv_meta` 表），导出不唤醒 DO：
 
@@ -137,7 +138,7 @@ pnpm exec cf durable-objects export \
 注意边界：
 - 该导出读取**冷存储快照与 WAL**，近期提交但尚未落冷存储的写入可能不在导出文件内（可用 `--bookmark` 或 `--timestamp` 指定历史点）；若数据库重建不完整，CLI 仍可能写出 `.sqlite` 文件并返回 `incomplete: true`，自动化场景需检查返回结果。
 - Cloudflare **没有提供把这个 `.sqlite` 文件直接导入回 DO 的官方接口**；因此 SQLite 导出定位为单实例全库快照留存与离线检查。跨 Worker/跨账号迁移与部署前备份门禁仍使用上面的 JSON `backup` / `import`。
-- 平台自带的 Durable Object Point-in-Time Recovery（PITR，30 天内）会原地回滚 `"primary"` DO 的 SQLite 数据库（不修改其他 DO），若不做保护会面临回滚后旧闹钟/旧任务重跑、重复发邮件的风险。本项目提供了带**独立保护 DO** 的安全恢复协议（见下节，底层机制参考 [Durable Object PITR 文档](https://developers.cloudflare.com/durable-objects/platform/point-in-time-recovery/)）。
+- 平台自带的 Durable Object Point-in-Time Recovery（PITR，30 天内）会原地回滚 `"primary"` DO 的 SQLite 数据库（不修改其他 DO），若不做保护会面临回滚后旧闹钟/旧任务重跑、重复发邮件的风险。本项目提供了带**独立保护 DO** 的安全恢复协议（见下节，底层机制参考 [Durable Object PITR 文档](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api)）。
 
 ### Durable Object PITR 安全恢复、撤销与独立保护 DO
 
