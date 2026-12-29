@@ -32,6 +32,9 @@ export default defineConfig(({ mode, isPreview }) => {
     }),
     ASSETS: bindings.assets(),
     AI: bindings.ai({ dev: { remote: true } }),
+    RNGDLE_EMAIL: bindings.secret(),
+    MAIL_FROM: bindings.secret(),
+    MAIL_TO: bindings.secret(),
     ...Object.fromEntries(
       Object.entries(runtimeVars).map(([name, value]) => [name, bindings.text(value)]),
     ),
