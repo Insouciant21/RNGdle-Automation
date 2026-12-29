@@ -437,10 +437,15 @@ if (args[0] === "exec" && args[1] === "cf" && args[2] === "build") {
     `import { runDeploy } from ${JSON.stringify(new URL("../scripts/deploy.mjs", import.meta.url).href)}; runDeploy(["--secrets-file", ${JSON.stringify(dotenvSecrets)}]);`,
   ], {
     cwd: directory,
-    env: { ...poisonedEnv, PATH: `${bin}${path.delimiter}${process.env.PATH}`, FAIL_DEPLOY: "true" },
+    env: { ...poisonedEnv, MOCK_RECORD_FILE: recordFile, PATH: `${bin}${path.delimiter}${process.env.PATH}`, FAIL_DEPLOY: "true" },
     encoding: "utf8",
   });
-  assert.notEqual(failDeploy.status, 0, "non-zero cf deploy status must exit non-zero");
+  assert.equal(failDeploy.status, 23, `expected exit 23 from failing cf deploy, got ${failDeploy.status}: ${failDeploy.stderr}`);
+  const failRecord = (await fs.readFile(recordFile, "utf8")).trim().split("\n").map(JSON.parse);
+  const failDeployCall = failRecord.find((c) => c[2] === "deploy");
+  assert.ok(failDeployCall, "cf deploy must have been invoked before failing");
+  const failSnapshotPath = failDeployCall[failDeployCall.indexOf("--secrets-file") + 1];
+  assert.equal(await fs.stat(failSnapshotPath).catch(() => null), null, "snapshot must also be deleted when cf deploy fails");
 
   await fs.rm(path.join(directory, "commands.jsonl")).catch(() => {});
   const success = run(["--", "--dry-run"]);
