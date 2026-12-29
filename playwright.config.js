@@ -14,5 +14,5 @@ export default defineConfig({
   // 127.0.0.1 SYNs for unbound ports to a virtual gateway (no fast RST), which
   // stalls Playwright's pre-launch availability probe for minutes.
   use: { baseURL: "http://[::1]:4322", browserName: "chromium", launchOptions: chromium ? { executablePath: chromium } : {} },
-  webServer: { command: "pnpm build && node scripts/preview-test.mjs", url: "http://[::1]:4322/api/status", timeout: 60000, reuseExistingServer: false },
+  webServer: { command: "pnpm build && node scripts/preview-test.mjs", url: "http://[::1]:4322/favicon.png", timeout: 60000, reuseExistingServer: false },
 });

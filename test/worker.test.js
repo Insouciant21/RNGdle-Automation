@@ -163,39 +163,133 @@ test("email() preserves DO rejection reason and falls back to a default reason",
   }
 });
 
-test("fetch() enforces login rate limit (429) and request body cap (413) before reaching the DO", async () => {
-  let doFetches = 0;
+import { deriveCsrfToken, INTERNAL_HEADERS } from "../src/access-auth.js";
+import { createJwtFixture } from "./helpers/access-fixture.js";
+
+test("fetch() verifies Access JWTs for /api/*, enforces Origin+CSRF on writes, and strips client-spoofed internal headers", async () => {
+  const f = await createJwtFixture();
+  const received = [];
+  let rateLimiterTouched = false;
   const env = {
-    LOGIN_RATE_LIMITER: { async limit() { return { success: false }; } },
+    ...f.env,
+    LOGIN_RATE_LIMITER: { async limit() { rateLimiterTouched = true; return { success: false }; } },
     AUTOMATION: {
       getByName() {
-        return { async fetch() { doFetches += 1; return new Response("{}"); } };
+        return {
+          async fetch(request) {
+            received.push({
+              url: request.url,
+              method: request.method,
+              kind: request.headers.get(INTERNAL_HEADERS.kind),
+              csrf: request.headers.get(INTERNAL_HEADERS.csrf),
+              assertionHeader: request.headers.get("cf-access-jwt-assertion"),
+              body: request.method === "GET" || request.method === "HEAD" ? null : await request.text(),
+            });
+            return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } });
+          },
+        };
       },
     },
   };
-  const rateLimited = await worker.fetch(
-    new Request("https://control.example.com/api/auth/login", {
-      method: "POST",
-      body: "{}",
-      headers: { "cf-connecting-ip": "203.0.113.10" },
-    }),
-    env,
-    {},
-  );
-  assert.equal(rateLimited.status, 429);
-  assert.equal(rateLimited.headers.get("cache-control"), "no-store");
-  assert.equal(rateLimited.headers.get("x-content-type-options"), "nosniff");
 
-  const tooLarge = await worker.fetch(
-    new Request("https://control.example.com/api/settings", {
-      method: "PATCH",
-      body: "x".repeat(32_769),
-    }),
-    { ...env, LOGIN_RATE_LIMITER: { async limit() { return { success: true }; } } },
-    {},
-  );
+  // Unauthenticated requests never reach the DO, even when spoofing internal headers.
+  const unauth = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/overview`, {
+    headers: { "x-rngdle-access-kind": "browser", "x-rngdle-csrf-token": "forged" },
+  }), env, {});
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.headers.get("cache-control"), "no-store");
+  assert.equal(received.length, 0);
+
+  const browserToken = await f.browserJwt();
+  const csrf = await deriveCsrfToken(browserToken, f.env.ACCESS_AUD, "user-sub-123");
+
+  // Browser JWT via cookie on GET works and strips assertion/cookie-spoofed internal headers.
+  const getOk = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/overview`, {
+    headers: { cookie: `CF_Authorization=${browserToken}`, "x-rngdle-access-kind": "admin" },
+  }), env, {});
+  assert.equal(getOk.status, 200);
+  assert.equal(received.at(-1).kind, "browser");
+  assert.equal(received.at(-1).assertionHeader, null);
+  assert.equal(csrf.length > 20, true);
+
+  // Browser POST without Origin or without CSRF -> 403, never reaches DO.
+  const before = received.length;
+  const missingOrigin = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/email/send`, {
+    method: "POST", headers: { "cf-access-jwt-assertion": browserToken, "x-csrf-token": csrf }, body: "{}",
+  }), env, {});
+  assert.equal(missingOrigin.status, 403);
+
+  const missingCsrf = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/email/send`, {
+    method: "POST", headers: { "cf-access-jwt-assertion": browserToken, origin: f.env.CONTROL_PUBLIC_URL }, body: "{}",
+  }), env, {});
+  assert.equal(missingCsrf.status, 403);
+
+  const crossOrigin = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/email/send`, {
+    method: "POST", headers: { "cf-access-jwt-assertion": browserToken, origin: "https://evil.example", "x-csrf-token": csrf }, body: "{}",
+  }), env, {});
+  assert.equal(crossOrigin.status, 403);
+  assert.equal(received.length, before);
+
+  const writeOk = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/email/send`, {
+    method: "POST",
+    headers: { "cf-access-jwt-assertion": browserToken, origin: f.env.CONTROL_PUBLIC_URL, "x-csrf-token": csrf, "sec-fetch-site": "same-origin" },
+    body: '{"type":"result"}',
+  }), env, {});
+  assert.equal(writeOk.status, 200);
+  assert.equal(received.at(-1).kind, "browser");
+  assert.equal(received.at(-1).body, '{"type":"result"}');
+
+  // Oversized body rejected with 413 after auth, before reaching DO.
+  const tooLarge = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/settings`, {
+    method: "PATCH",
+    headers: { "cf-access-jwt-assertion": browserToken, origin: f.env.CONTROL_PUBLIC_URL, "x-csrf-token": csrf },
+    body: "x".repeat(32_769),
+  }), env, {});
   assert.equal(tooLarge.status, 413);
-  assert.equal(tooLarge.headers.get("cache-control"), "no-store");
   assert.equal(tooLarge.headers.get("x-content-type-options"), "nosniff");
-  assert.equal(doFetches, 0);
+  assert.equal(received.length, before + 1);
+
+  // Legacy login endpoint and LOGIN_RATE_LIMITER are gone.
+  assert.equal(rateLimiterTouched, false);
+  const legacyLogin = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/auth/login`, {
+    method: "POST", headers: { "cf-access-jwt-assertion": browserToken, origin: f.env.CONTROL_PUBLIC_URL, "x-csrf-token": csrf }, body: "{}",
+  }), { ...env, AUTOMATION: { getByName() { return { fetch: async () => Response.json({ message: "Not found" }, { status: 404 }) }; } } }, {});
+  assert.equal(legacyLogin.status, 404);
+});
+
+test("fetch() covers both bare /__admin and /__admin/* with Service Token JWT only", async () => {
+  const f = await createJwtFixture();
+  const seen = [];
+  const env = {
+    ...f.env,
+    AUTOMATION: {
+      getByName() {
+        return {
+          async fetch(request) {
+            seen.push({ url: new URL(request.url).pathname, kind: request.headers.get(INTERNAL_HEADERS.kind) });
+            return new Response("{}", { headers: { "content-type": "application/json" } });
+          },
+        };
+      },
+    },
+  };
+
+  for (const path of ["/__admin", "/__admin/status", "/__admin/pause"]) {
+    const noJwt = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}${path}`, { method: "POST" }), env, {});
+    assert.equal(noJwt.status, 401, `missing jwt ${path}`);
+  }
+  const browserToken = await f.browserJwt();
+  const userOnAdmin = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/__admin/status`, {
+    headers: { cookie: `CF_Authorization=${browserToken}` },
+  }), env, {});
+  assert.equal(userOnAdmin.status, 401, "browser user cookie cannot authenticate to admin endpoints");
+
+  const adminToken = await f.adminJwt();
+  for (const path of ["/__admin", "/__admin/status"]) {
+    const res = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}${path}`, {
+      headers: { "cf-access-jwt-assertion": adminToken },
+    }), env, {});
+    assert.equal(res.status, 200, path);
+  }
+  assert.deepEqual(seen.map((s) => [s.url, s.kind]), [["/__admin", "admin"], ["/__admin/status", "admin"]]);
 });

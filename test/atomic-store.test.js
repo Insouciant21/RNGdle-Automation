@@ -8,10 +8,10 @@ import { runWorkflowStep, isAmbiguousSendFailure } from "../src/cloud/workflow.j
 import { createRngdleSession } from "../src/rngdle-http.js";
 import { pipelineStages, runStatusInfo } from "../src/ui-format.js";
 import { MemoryStorage, fixtureConfig } from "./helpers/cloud-fixture.js";
+import { serviceAdminHeaders, serviceBrowserHeaders } from "./helpers/access-fixture.js";
 
 const baseEnv = () => ({
   ...configToEnv(fixtureConfig),
-  CONTROL_PASSWORD: "control-test-password",
   CONTROL_PUBLIC_URL: "https://control.example.com",
   ADMIN_TOKEN: "admin-private",
 });
@@ -258,15 +258,12 @@ test("achievements refresh writes only its fields and refuses to write when roll
   }));
 
   // Login & start achievements refresh (HTTP API, serialized via exclusive).
-  const login = await service.fetch(new Request("https://control.example.com/api/auth/login", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: "control-test-password" }),
-  }));
-  const cookie = login.headers.get("set-cookie").split(";")[0];
-  const { csrfToken } = await login.json();
+  const cookie = "";
+  const csrfToken = "csrf-atomic-store";
 
   const refreshPromise = service.fetch(new Request("https://control.example.com/api/achievements/refresh", {
     method: "POST",
-    headers: { Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json", Origin: "https://control.example.com" },
+    headers: { ...serviceBrowserHeaders({ csrf: csrfToken, method: "POST", origin: "https://control.example.com" }), "Content-Type": "application/json" },
     body: JSON.stringify({ date: "2026-10-18" }),
   }));
   await new Promise((resolve) => setTimeout(resolve, 20));
@@ -290,7 +287,7 @@ test("achievements refresh writes only its fields and refuses to write when roll
   await service.storage.updateDay("2026-10-18", (d) => ({ ...d, achievements: undefined, achievementsCheckedAt: undefined }));
   const secondRefresh = service.fetch(new Request("https://control.example.com/api/achievements/refresh", {
     method: "POST",
-    headers: { Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json", Origin: "https://control.example.com" },
+    headers: { ...serviceBrowserHeaders({ csrf: csrfToken, method: "POST", origin: "https://control.example.com" }), "Content-Type": "application/json" },
     body: JSON.stringify({ date: "2026-10-18" }),
   }));
   await new Promise((resolve) => setTimeout(resolve, 20));
@@ -354,18 +351,15 @@ test("Settings and pause stay responsive while a long external stage holds the e
   await service.storage.put("meta", { paused: false, authenticated: true });
 
   // Log in BEFORE starting the slow stage so session creation is not part of the timing check.
-  const login = await service.fetch(new Request("https://control.example.com/api/auth/login", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: "control-test-password" }),
-  }));
-  const cookie = login.headers.get("set-cookie").split(";")[0];
-  const { csrfToken } = await login.json();
+  const cookie = "";
+  const csrfToken = "csrf-atomic-store";
 
   const tickPromise = service.tick();
   await externalStarted;
   const racedSettings = await Promise.race([
     service.fetch(new Request("https://control.example.com/api/settings", {
       method: "PATCH",
-      headers: { Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json", Origin: "https://control.example.com" },
+      headers: { ...serviceBrowserHeaders({ csrf: csrfToken, method: "POST", origin: "https://control.example.com" }), "Content-Type": "application/json" },
       body: JSON.stringify({ POEM_ENABLED: false }),
     })),
     new Promise((_, reject) => setTimeout(() => reject(new Error("Settings blocked behind exclusive queue")), 1000)),
@@ -375,7 +369,7 @@ test("Settings and pause stay responsive while a long external stage holds the e
   // Admin pause must also complete while a stage is running.
   const paused = await Promise.race([
     service.fetch(new Request("https://control.example.com/__admin/pause", {
-      method: "POST", headers: { Authorization: "Bearer admin-private" }, body: "{}",
+      method: "POST", headers: serviceAdminHeaders(), body: "{}",
     })),
     new Promise((_, reject) => setTimeout(() => reject(new Error("Pause blocked behind exclusive queue")), 1000)),
   ]);
@@ -422,7 +416,7 @@ test("Automation Durable Object class exposes typed RPC methods that delegate to
     const { Automation } = await import("../src/worker.js");
     const storage = new MemoryStorage();
     const stub = new Automation({ storage, id: { toString: () => "1" } }, baseEnv());
-    for (const method of ["rpcControlSession", "rpcStatus", "rpcOverview", "rpcSettings", "rpcLogs", "readWorkflowState", "runWorkflowStageStep", "tickReturnLikes"]) {
+    for (const method of ["rpcStatus", "rpcOverview", "rpcSettings", "rpcLogs", "readWorkflowState", "runWorkflowStageStep", "tickReturnLikes"]) {
       assert.equal(typeof stub[method], "function", `${method} must be exposed on the DO class`);
     }
     const logs = await stub.rpcLogs({ limit: 5, level: "all" });
@@ -621,12 +615,12 @@ test("P2: pause and settings changes during a stage prevent the post-stage retur
   await rollStarted;
 
   const pausedRes = await service.fetch(new Request("https://control.example.com/__admin/pause", {
-    method: "POST", headers: { Authorization: "Bearer admin-private" }, body: "{}",
+    method: "POST", headers: serviceAdminHeaders(), body: "{}",
   }));
   assert.equal(pausedRes.status, 200);
   // GET to pause URL must NOT mutate state.
   const getPause = await service.fetch(new Request("https://control.example.com/__admin/pause", {
-    headers: { Authorization: "Bearer admin-private" },
+    headers: serviceAdminHeaders(),
   }));
   assert.notEqual(getPause.status, 200);
   releaseRoll();
@@ -651,25 +645,20 @@ test("P2: authenticated POST /api/email/send on a delivery_unknown day records e
   } });
   await service.storage.put("meta", { paused: true, authenticated: true });
 
-  const login = await service.fetch(new Request("https://control.example.com/api/auth/login", {
-    method: "POST", headers: { "Content-Type": "application/json", Origin: "https://control.example.com" },
-    body: JSON.stringify({ password: "control-test-password" }),
-  }));
-  assert.equal(login.status, 200);
-  const cookie = login.headers.get("set-cookie").split(";")[0];
-  const { csrfToken } = await login.json();
+  const cookie = "";
+  const csrfToken = "csrf-atomic-store";
 
-  // Cross-origin login must be rejected with 403 and issue no cookie.
-  const crossOriginLogin = await service.fetch(new Request("https://control.example.com/api/auth/login", {
-    method: "POST", headers: { "Content-Type": "application/json", Origin: "https://evil.invalid" },
-    body: JSON.stringify({ password: "control-test-password" }),
+  // Cross-origin browser write must be rejected with 403 and removed auth routes 404.
+  const crossOriginWrite = await service.fetch(new Request("https://control.example.com/api/email/send", {
+    method: "POST", headers: { ...serviceBrowserHeaders({ csrf: csrfToken, method: "POST", origin: "https://evil.invalid" }), "Content-Type": "application/json" },
+    body: JSON.stringify({ type: "result", date: "2026-10-18" }),
   }));
-  assert.equal(crossOriginLogin.status, 403);
-  assert.equal(crossOriginLogin.headers.get("set-cookie"), null);
+  assert.equal(crossOriginWrite.status, 403);
+  assert.equal((await service.fetch(new Request("https://control.example.com/api/auth/login", { method: "POST" }))).status, 404);
 
   const resend = await service.fetch(new Request("https://control.example.com/api/email/send", {
     method: "POST",
-    headers: { Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json", Origin: "https://control.example.com" },
+    headers: { ...serviceBrowserHeaders({ csrf: csrfToken, method: "POST", origin: "https://control.example.com" }), "Content-Type": "application/json" },
     body: JSON.stringify({ type: "result", date: "2026-10-18" }),
   }));
   assert.equal(resend.status, 200, await resend.text());

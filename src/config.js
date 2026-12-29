@@ -56,7 +56,6 @@ export function normalizeConfig(raw) {
     },
     control: {
       publicUrl: controlPublicUrl,
-      sessionDays: positiveInteger(raw.control?.sessionDays ?? 7, "control.sessionDays"),
     },
     mail: {
       fromName: "RNGdle Today",

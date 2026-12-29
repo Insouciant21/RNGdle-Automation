@@ -1,5 +1,4 @@
-import crypto from "node:crypto";
-import { createControlAuth, isControlPasswordConfigured, parseCookies, sessionCookie, expiredSessionCookie } from "../control-auth.js";
+import { INTERNAL_HEADERS } from "../access-auth.js";
 import { overviewPayload, newestDay } from "../control-data.js";
 import { buildAuthenticationRequiredMessage, buildRollMessage, sendAuthenticationRequiredEmail, sendRollEmail, verifyEmailBinding } from "../mail.js";
 import { createRngdleSession, isRngdleUrl } from "../rngdle-http.js";
@@ -129,9 +128,6 @@ export class AutomationService {
   async status() {
     const meta = await this.meta();
     if (meta.authenticated === false) return { state: "waiting", label: "Waiting for RNGdle login" };
-    if (!isControlPasswordConfigured(this.env.CONTROL_PASSWORD)) {
-      return { state: "idle", label: "Waiting for CONTROL_PASSWORD secret" };
-    }
     if (meta.paused) return { state: "idle", label: "Automation paused" };
     return { state: "authenticated", label: "Authenticated" };
   }
@@ -262,15 +258,6 @@ export class AutomationService {
     return this.status();
   }
 
-  async rpcControlSession(cookieHeader) {
-    const meta = await this.meta();
-    if (!isControlPasswordConfigured(this.env.CONTROL_PASSWORD)) return { authenticated: false, configured: false };
-    const request = new Request("https://localhost/api/auth/session", { headers: cookieHeader ? { cookie: cookieHeader } : {} });
-    void meta;
-    const response = await this.fetch(request);
-    return response.ok ? response.json() : { authenticated: false, configured: true };
-  }
-
   async readWorkflowState(date) {
     assertDayDate(date);
     const meta = await this.meta();
@@ -329,26 +316,25 @@ export class AutomationService {
   async fetch(request) {
     try {
       const url = new URL(request.url);
-      if (url.pathname.startsWith("/__admin/")) {
-        const expected = this.env.ADMIN_TOKEN;
-        const supplied = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
-        if (!expected || supplied.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(expected))) {
-          return json({ message: "Not found" }, 404);
-        }
-        // Pause/resume are short control-plane writes and stay responsive while
-        // a long stage is running; status/export are read-only; other admin
-        // operations (import, verify, manual mail) share the side-effect queue.
-        const action = url.pathname.slice("/__admin/".length);
+      const isAdminPath = url.pathname === "/__admin" || url.pathname.startsWith("/__admin/");
+      // Durable Object fetch is reachable ONLY via the same-Worker binding from
+      // src/worker.js, which already verified the Access RS256 JWT and stripped
+      // any client-supplied x-rngdle-* headers before setting INTERNAL_HEADERS.
+      if (isAdminPath) {
+        if (request.headers.get(INTERNAL_HEADERS.kind) !== "admin") return json({ message: "Not found" }, 404);
+        const action = url.pathname === "/__admin" ? "" : url.pathname.slice("/__admin/".length);
         if (request.method === "POST" && (action === "pause" || action === "resume")) {
           return await this.handlePauseResume(action);
         }
-        if (request.method === "GET") return await this.admin(request, url);
-        return await this.exclusive(() => this.admin(request, url));
+        if (request.method === "GET") return await this.admin(request, url, action);
+        return await this.exclusive(() => this.admin(request, url, action));
       }
+      // All /api/* and /preview/* requests were authenticated as a browser user
+      // by src/worker.js; verify the server-set context here as defense in depth.
+      this.authorizeApi(request, url);
       if (request.method === "GET" && url.pathname === "/api/status") return json(await this.status());
       // Fast short settings updates do not queue behind multi-minute poem runs.
       if (request.method === "PATCH" && url.pathname === "/api/settings") {
-        await this.authorizeApi(request, url);
         return json(await this.updateSettings(await readJson(request)));
       }
       const run = () => this.api(request, url);
@@ -361,9 +347,6 @@ export class AutomationService {
   }
 
   async handlePauseResume(action) {
-    if (!isControlPasswordConfigured(this.env.CONTROL_PASSWORD) && action === "resume") {
-      fail("Set CONTROL_PASSWORD as a Worker secret before enabling automation", 409);
-    }
     const meta = await this.storage.updateMeta((current) => ({ ...current, paused: action === "pause" }));
     await this.schedule();
     await this.logged(async () => {
@@ -372,57 +355,25 @@ export class AutomationService {
     return json({ paused: meta.paused, nextAlarm: await this.storage.getAlarm() });
   }
 
-  async authorizeApi(request, url) {
-    const configured = isControlPasswordConfigured(this.env.CONTROL_PASSWORD);
-    if (!configured) fail("Set CONTROL_PASSWORD as a Worker secret (8–512 characters)", 503);
-    const config = await this.config();
-    const auth = await createControlAuth({ password: this.env.CONTROL_PASSWORD, storage: this.storage, sessionDays: config.control.sessionDays });
-    const token = parseCookies(request).rngdle_control_session;
-    const session = await auth.session(token);
-    if (!session) fail("Control authentication required.", 401);
+  authorizeApi(request, url) {
+    if (request.headers.get(INTERNAL_HEADERS.kind) !== "browser") {
+      fail("Control authentication required.", 401);
+    }
     if (!["GET", "HEAD"].includes(request.method)) {
       const origin = request.headers.get("origin");
       if (origin && origin !== url.origin) fail("Cross-origin Control requests are not allowed.", 403);
-      if (request.headers.get("x-csrf-token") !== session.csrfToken) fail("Invalid Control request token.", 403);
+      const expectedCsrf = request.headers.get(INTERNAL_HEADERS.csrf);
+      const suppliedCsrf = request.headers.get("x-csrf-token");
+      if (!expectedCsrf || !suppliedCsrf || expectedCsrf !== suppliedCsrf) {
+        fail("Invalid Control request token.", 403);
+      }
     }
-    return { session, config, auth, token };
   }
 
   async api(request, url) {
     const route = `${request.method} ${url.pathname}`;
-    const publicRoute = ["GET /api/auth/session", "POST /api/auth/login"].includes(route);
-    let auth, token, session, config;
-    if (!publicRoute) {
-      ({ auth, token, session, config } = await this.authorizeApi(request, url));
-    } else {
-      const configured = isControlPasswordConfigured(this.env.CONTROL_PASSWORD);
-      if (!configured) {
-        if (url.pathname === "/api/auth/session") return json({ authenticated: false, configured: false });
-        fail("Set CONTROL_PASSWORD as a Worker secret (8–512 characters)", 503);
-      }
-      config = await this.config();
-      if (!["GET", "HEAD"].includes(request.method)) {
-        const origin = request.headers.get("origin");
-        if (origin && origin !== url.origin) fail("Cross-origin Control requests are not allowed.", 403);
-      }
-      auth = await createControlAuth({ password: this.env.CONTROL_PASSWORD, storage: this.storage, sessionDays: config.control.sessionDays });
-      token = parseCookies(request).rngdle_control_session;
-      session = await auth.session(token);
-    }
+    const config = await this.config();
     switch (route) {
-      case "GET /api/auth/session":
-        return json(session ? { authenticated: true, configured: true, ...session } : { authenticated: false, configured: true });
-      case "POST /api/auth/login": {
-        const { password } = await readJson(request);
-        try {
-          const result = await auth.login(password, request.headers.get("cf-connecting-ip") ?? "local");
-          return json({ authenticated: true, csrfToken: result.csrfToken, expiresAt: result.expiresAt }, 200,
-            { "Set-Cookie": sessionCookie(result.token, result.maxAgeSeconds) });
-        } catch (error) { return json({ message: errorSummary(error) }, error.message.startsWith("Too many") ? 429 : 401); }
-      }
-      case "POST /api/auth/logout":
-        await auth.logout(token);
-        return json({ authenticated: false }, 200, { "Set-Cookie": expiredSessionCookie() });
       case "GET /api/overview":
         return json(overviewPayload(config, await this.status(), await this.state(), await this.storage.get("social")));
       case "GET /api/settings":
@@ -603,13 +554,12 @@ export class AutomationService {
     return newestDay(await this.state(), (day) => Boolean(day.result));
   }
 
-  async admin(request, url) {
-    const action = url.pathname.slice("/__admin/".length);
+  async admin(request, url, action = url.pathname.slice("/__admin/".length)) {
     if (request.method === "GET" && action === "status") {
       const state = await this.state();
       const latest = newestDay(state);
       return json({ ...await this.meta(), days: Object.keys(state.days).length, latestDate: latest?.date ?? null,
-        latestStatus: latest?.day.status ?? null, nextAlarm: await this.storage.getAlarm(), configured: isControlPasswordConfigured(this.env.CONTROL_PASSWORD) });
+        latestStatus: latest?.day.status ?? null, nextAlarm: await this.storage.getAlarm() });
     }
     if (request.method === "GET" && action === "export") {
       const { storage: _storage, ...config } = await this.config();

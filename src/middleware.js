@@ -1,6 +1,6 @@
 import { defineMiddleware } from "astro:middleware";
 import { env } from "cloudflare:workers";
-import { controlSession } from "./control-api.js";
+import { ACCESS_LOGIN_PATH, AccessAuthError, verifyAccessRequest } from "./access-auth.js";
 
 function secureHeaders(response) {
   response.headers.set("Cache-Control", "private, no-store");
@@ -11,38 +11,40 @@ function secureHeaders(response) {
   return response;
 }
 
+function isLoginPath(pathname) {
+  const trimmed = pathname.replace(/\/+$/, "");
+  return trimmed === "/login" || trimmed === "/login.html";
+}
+
 export const onRequest = defineMiddleware(async (context, next) => {
-  const { request, redirect, routePattern, locals } = context;
-  // Prerendered routes at build time have no runtime DO bindings; keep a safe
-  // null session so any future prerendered page can read Astro.locals.session.
+  const { request, redirect, locals } = context;
+  // Prerendered routes at build time have no runtime Access environment; keep a
+  // safe null session so any future prerendered page can read Astro.locals.session.
   if (context.isPrerendered) {
     locals.session = null;
     return next();
   }
-  if (!env.AUTOMATION) {
-    throw new Error("AUTOMATION Durable Object binding is missing on a non-prerendered request");
+  const url = new URL(request.url);
+  if (isLoginPath(url.pathname)) return secureHeaders(redirect("/", 302));
+  try {
+    const verified = await verifyAccessRequest(request, env, "browser");
+    locals.session = {
+      authenticated: true,
+      csrfToken: verified.csrfToken,
+      expiresAt: verified.expiresAt,
+    };
+    return secureHeaders(await next());
+  } catch (error) {
+    const status = error instanceof AccessAuthError ? error.status : 503;
+    if (status === 401 && (error.code === "missing_token" || error.code === "token_expired")) {
+      const accept = request.headers.get("accept") ?? "";
+      if (accept.includes("text/html")) {
+        const returnTo = `${url.pathname}${url.search}`;
+        return secureHeaders(redirect(`${ACCESS_LOGIN_PATH}?redirect_url=${encodeURIComponent(returnTo)}`, 302));
+      }
+      return secureHeaders(Response.json({ message: error.message }, { status: 401 }));
+    }
+    const message = error instanceof AccessAuthError ? error.message : "Authentication service unavailable";
+    return secureHeaders(Response.json({ message }, { status }));
   }
-  const session = await controlSession(request.headers.get("cookie") ?? "");
-  locals.session = session
-    ? session.authenticated
-      ? {
-          authenticated: true,
-          configured: session.configured !== false,
-          csrfToken: session.csrfToken,
-          expiresAt: session.expiresAt ?? null,
-        }
-      : {
-          authenticated: false,
-          configured: session.configured !== false,
-          csrfToken: null,
-          expiresAt: null,
-        }
-    : { authenticated: false, configured: false, csrfToken: null, expiresAt: null };
-
-  // Use routePattern (not pathname) so /login/, /login.html and query strings
-  // all share the login route's redirect behavior.
-  const isLoginRoute = routePattern === "/login";
-  if (!isLoginRoute && !locals.session.authenticated) return secureHeaders(redirect("/login", 302));
-  if (isLoginRoute && locals.session.authenticated) return secureHeaders(redirect("/", 302));
-  return secureHeaders(await next());
 });

@@ -66,12 +66,25 @@ async function request(url, options) {
   if (!["GET", "HEAD", "OPTIONS"].includes(method) && csrfToken) {
     headers["X-CSRF-Token"] = csrfToken;
   }
-  const response = await fetch(url, { cache: "no-store", credentials: "same-origin", ...options, headers });
-  const data = await response.json();
-  if (response.status === 401) {
-    window.location.href = "/login";
-    throw new Error(data.message || "Authentication required");
+  const response = await fetch(url, { cache: "no-store", credentials: "same-origin", ...options, headers, redirect: "manual" });
+  const contentType = (response.headers.get("content-type") || "").toLowerCase();
+  // Access session expired / edge redirected to Cloudflare Access login: reload
+  // the page so the browser follows Access SSO interactively instead of parsing HTML.
+  if (
+    response.type === "opaqueredirect" ||
+    response.status === 0 ||
+    response.status === 302 ||
+    response.status === 303 ||
+    response.status === 401 ||
+    (response.status === 503 && contentType.includes("text/html")) ||
+    !contentType.includes("application/json")
+  ) {
+    if (response.status !== 503 || contentType.includes("text/html")) {
+      window.location.href = `/cdn-cgi/access/login?redirect_url=${encodeURIComponent(window.location.pathname + window.location.search)}`;
+      throw new Error("Redirecting to Cloudflare Access sign-in…");
+    }
   }
+  const data = await response.json();
   if (!response.ok) throw new Error(data.message || `HTTP ${response.status}`);
   return data;
 }
@@ -769,14 +782,6 @@ function setup() {
     } finally {
       button.disabled = false;
       button.textContent = "Refresh";
-    }
-  });
-
-  byId("logout-button")?.addEventListener("click", async () => {
-    try {
-      await request("/api/auth/logout", { method: "POST" });
-    } finally {
-      window.location.href = "/login";
     }
   });
 

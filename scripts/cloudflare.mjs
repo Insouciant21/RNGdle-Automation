@@ -6,7 +6,6 @@ import crypto from "node:crypto";
 import { parseEnv } from "node:util";
 import { spawnSync } from "node:child_process";
 import { workerConfig, configToEnv, splitWorkerBindings } from "../src/cloud/config.js";
-import { isControlPasswordConfigured } from "../src/control-auth.js";
 
 const [command, ...args] = process.argv.slice(2);
 const credentialsPath = process.env.ADMIN_CREDENTIALS ?? "data/cloudflare-admin.json";
@@ -90,29 +89,27 @@ async function endpoint(action, method = "GET", payload) {
   try { credentials = await read(credentialsPath); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
   const origin = process.env.ADMIN_ORIGIN ?? credentials.origin;
-  if (!origin) throw new Error("Set ADMIN_ORIGIN to the deployed Worker URL");
+  if (!origin) throw new Error("Set ADMIN_ORIGIN or save origin via `pnpm run cloudflare origin <url>`");
 
   const headers = { "Content-Type": "application/json" };
   const noBearer = args.includes("--no-bearer") || DISABLE_BEARER;
-  // During the Access cutover (PR 3 → PR 4) we send BOTH the Access Service Token
-  // headers and the legacy Bearer token so the old Worker and the new Access
-  // edge policy both accept the request. After PR 4, `--no-bearer` (or
-  // ADMIN_DISABLE_BEARER=1) omits the retired Bearer credential.
-  if (!noBearer && credentials.token) headers.Authorization = `Bearer ${credentials.token}`;
+  // After the Access cutover, management endpoints authenticate with the
+  // Cloudflare Access Service Token (App B). Legacy Bearer is opt-in only
+  // (--bearer or ADMIN_SEND_BEARER=1) for emergency rollback compatibility.
+  const wantLegacyBearer = args.includes("--bearer") || process.env.ADMIN_SEND_BEARER === "1";
+  if (wantLegacyBearer && !noBearer && credentials.token) {
+    headers.Authorization = `Bearer ${credentials.token}`;
+  }
   const serviceToken = await readAccessServiceToken();
   if (serviceToken) {
     headers["CF-Access-Client-Id"] = serviceToken.clientId;
     headers["CF-Access-Client-Secret"] = serviceToken.clientSecret;
   }
-  if (!headers.Authorization && !serviceToken) {
-    throw new Error("No admin credentials found: set token in data/cloudflare-admin.json or configure a 0600 Access Service Token file");
-  }
-
   if (!validHeaderValue(headers.Authorization)) {
     delete headers.Authorization;
   }
   if (!headers.Authorization && !serviceToken) {
-    throw new Error("No valid admin credentials found: set token in data/cloudflare-admin.json or configure a 0600 Access Service Token file");
+    throw new Error("No valid admin credentials found: configure a 0600 Access Service Token file at data/cloudflare-access-client.json (or ACCESS_CLIENT_CREDENTIALS)");
   }
   // Never follow redirects with Service Token / Bearer credentials attached.
   let response;
@@ -158,42 +155,33 @@ async function endpoint(action, method = "GET", payload) {
 
 if (command === "init") {
   const variables = await localVariables();
-  if (!isControlPasswordConfigured(variables.CONTROL_PASSWORD)) throw new Error("Set CONTROL_PASSWORD in .dev.vars (8–512 characters)");
   const publicUrl = args[0] ?? variables.CONTROL_PUBLIC_URL;
-  if (!publicUrl) throw new Error("Usage: pnpm cloudflare:init https://your-worker-name.your-subdomain.workers.dev");
+  if (!publicUrl) throw new Error("Usage: pnpm cloudflare:init https://your-worker-domain.example.com");
   const config = await workerConfig({ ...variables, CONTROL_PUBLIC_URL: publicUrl });
   delete config.storage;
-  let credentials;
+  let credentials = {};
   try { credentials = await read(credentialsPath); }
-  catch (error) { if (error.code !== "ENOENT") throw error; credentials = { token: variables.ADMIN_TOKEN || crypto.randomBytes(32).toString("hex") }; }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
   credentials.origin = config.control.publicUrl;
+  const { secrets } = splitWorkerBindings(variables);
   await privateFile("data/cloudflare-config.json", config);
   await privateFile(credentialsPath, credentials);
-  await privateFile("data/cloudflare-secrets.json", { ...configToEnv(config), CONTROL_PASSWORD: variables.CONTROL_PASSWORD, ADMIN_TOKEN: credentials.token });
-  console.log(JSON.stringify({ config: "data/cloudflare-config.json", secrets: "data/cloudflare-secrets.json", controlUrl: config.control.publicUrl }, null, 2));
+  await privateFile("data/cloudflare-secrets.json", secrets);
+  console.log(JSON.stringify({ config: "data/cloudflare-config.json", secrets: "data/cloudflare-secrets.json", origin: config.control.publicUrl }, null, 2));
 } else if (command === "secrets") {
   const source = await read(args.find((arg) => !arg.startsWith("--")) ?? "data/cloudflare-config.json");
   const config = source.config ?? source;
-  let existing = {};
-  try { existing = await read("data/cloudflare-secrets.json"); }
-  catch (error) { if (error.code !== "ENOENT") throw error; }
-  const password = (await localVariables()).CONTROL_PASSWORD ?? existing.CONTROL_PASSWORD;
-  if ((password !== undefined || args.includes("--local")) && !isControlPasswordConfigured(password)) {
-    throw new Error("Set CONTROL_PASSWORD in .dev.vars (8–512 characters)");
+  const local = await localVariables();
+  const bindings = configToEnv(config);
+  for (const name of ["RNGDLE_EMAIL", "MAIL_FROM", "MAIL_TO", "INBOUND_AUTH_TO", "INBOUND_AUTH_FROM"]) {
+    if (typeof local[name] === "string" && local[name].trim()) bindings[name] = local[name].trim();
   }
-  let credentials;
-  try { credentials = await read(credentialsPath); }
-  catch (error) { if (error.code !== "ENOENT") throw error; credentials = { token: crypto.randomBytes(32).toString("hex") }; }
-  credentials.origin ??= config.control.publicUrl;
-  await privateFile(credentialsPath, credentials);
-  const bindings = { ...configToEnv(config), ADMIN_TOKEN: credentials.token };
-  if (password !== undefined) bindings.CONTROL_PASSWORD = password;
   await privateFile("data/cloudflare-secrets.json", bindings);
   if (args.includes("--local")) {
-    const local = { ...bindings, CONTROL_PUBLIC_URL: config.control.publicUrl };
-    await fs.writeFile(".dev.vars", Object.entries(local).map(([key, value]) => `${key}=${JSON.stringify(value)}`).join("\n") + "\n", { mode: 0o600 });
+    const localVars = { ...bindings, CONTROL_PUBLIC_URL: config.control.publicUrl };
+    await fs.writeFile(".dev.vars", Object.entries(localVars).map(([key, value]) => `${key}=${JSON.stringify(value)}`).join("\n") + "\n", { mode: 0o600 });
     await fs.chmod(".dev.vars", 0o600);
-    console.log("Local Worker secrets saved to .dev.vars");
+    console.log("Local Worker variables saved to .dev.vars");
   } else {
     const { secrets } = splitWorkerBindings(bindings);
     const workerName = process.env.CLOUDFLARE_WORKER_NAME || "rngdle-automation";
@@ -222,6 +210,6 @@ if (command === "init") {
   await privateFile(destination, data);
   console.log(JSON.stringify({ file: destination, days: Object.keys(data.state.days).length }));
 } else {
-  console.log("Commands: init <url>, secrets [config-or-backup.json] [--local], origin <url>, import <backup.json>, status [--no-bearer], pause, resume, verify <email-binding|rngdle|poem|email>, backup [file] [--no-bearer]");
+  console.log("Commands: init <url>, secrets [config-or-backup.json] [--local], origin <url>, import <backup.json>, status, pause, resume, verify <email-binding|rngdle|poem|email>, backup [file] [--no-bearer]");
   process.exitCode = command ? 1 : 0;
 }

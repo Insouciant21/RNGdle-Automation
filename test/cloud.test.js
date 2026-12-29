@@ -10,13 +10,22 @@ import { utcDate } from "../src/schedule.js";
 import { createReturnLikeState } from "../src/rngdle-likes.js";
 
 import { MemoryStorage, fixtureConfig, bundle } from "./helpers/cloud-fixture.js";
+import { serviceAdminHeaders, serviceBrowserHeaders, TEST_CSRF } from "./helpers/access-fixture.js";
 
 const roll = { number: 123456, earnedEp: 100, totalEp: 200, badges: [], poem: null };
 const empty = () => ({ version: 1, days: {} });
-const fixtureBindings = (config = fixtureConfig) => ({ ...configToEnv(config), CONTROL_PASSWORD: "control-test-password" });
-const request = (path, body, headers = {}) => new Request(`https://control.example.com${path}`, {
-  method: body === undefined ? "GET" : "POST", headers: { "Content-Type": "application/json", ...headers }, body: body === undefined ? undefined : JSON.stringify(body),
-});
+const fixtureBindings = (config = fixtureConfig) => ({ ...configToEnv(config), CONTROL_PUBLIC_URL: "https://control.example.com" });
+const adminHeaders = () => serviceAdminHeaders();
+const browserHeaders = (extra = {}) => serviceBrowserHeaders({ method: "POST", ...extra });
+const request = (path, body, headers = {}) => {
+  const method = body === undefined ? "GET" : "POST";
+  const isAdmin = path.startsWith("/__admin");
+  const baseHeaders = isAdmin ? serviceAdminHeaders(headers) : { ...serviceBrowserHeaders({ method }), ...headers };
+  if (baseHeaders.Cookie) { delete baseHeaders.Cookie; delete baseHeaders.cookie; }
+  return new Request(`https://control.example.com${path}`, {
+    method, headers: { "Content-Type": "application/json", ...baseHeaders }, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+};
 function setup() {
   const storage = new MemoryStorage();
   const config = structuredClone(fixtureConfig);
@@ -119,23 +128,20 @@ test("a stage retry after midnight cannot delay the next UTC day", () => {
   assert.equal(nextWake(config, state, new Date("2026-10-18T23:59:00Z")), Date.parse("2026-10-19T01:00:00Z"));
 });
 
-test("import requires a bearer token and empty storage, ignoring the old password and sessions", async () => {
+test("import requires admin context and empty storage, ignoring legacy password and session records", async () => {
   const { storage } = setup();
   const service = new AutomationService(storage, { ...fixtureBindings(), ADMIN_TOKEN: "admin-private", CONTROL_PUBLIC_URL: "https://control.example.com" });
   const data = await bundle();
   data.config = { ...data.config, timezone: "Asia/Shanghai", schedule: { ...data.config.schedule, time: "08:02" } };
-  assert.equal((await service.fetch(request("/__admin/import", data))).status, 404);
-  assert.equal((await service.fetch(request("/__migration/import", data))).status, 401);
-  const headers = { Authorization: "Bearer admin-private" };
-  assert.equal((await service.fetch(request("/__migration/import", data, headers))).status, 401);
+  assert.equal((await service.fetch(new Request("https://control.example.com/__admin/import", { method: "POST", body: JSON.stringify(data) }))).status, 404);
+  assert.equal((await service.fetch(new Request("https://control.example.com/__migration/import", { method: "POST", headers: { ...serviceAdminHeaders(), "Content-Type": "application/json" }, body: JSON.stringify(data) }))).status, 401);
+  const headers = serviceAdminHeaders();
   assert.equal((await service.fetch(request("/__admin/import", data, headers))).status, 200);
   assert.equal(await service.storage.get("auth"), undefined);
   assert.equal((await service.storage.get("meta")).paused, true);
   assert.equal((await service.fetch(request("/__admin/import", data, headers))).status, 409);
-  const login = await service.fetch(request("/api/auth/login", { password: "control-test-password" }));
-  assert.equal(login.status, 200);
-  assert.match(login.headers.get("set-cookie"), /HttpOnly.*Secure/);
-  assert.equal("password" in await service.storage.get("auth"), false);
+  assert.equal((await service.fetch(request("/api/auth/login", {}))).status, 404);
+  assert.equal(await service.storage.get("auth"), undefined);
   const backup = await (await service.fetch(request("/__admin/export", undefined, headers))).json();
   assert.equal(backup.config.timezone, "UTC");
   assert.equal(backup.config.schedule.time, "01:00");
@@ -143,27 +149,25 @@ test("import requires a bearer token and empty storage, ignoring the old passwor
   assert.doesNotMatch(JSON.stringify(backup), /control-test-password/);
 });
 
-test("Control sessions, CSRF, and logs survive service recreation with config fixed to environment variables", async () => {
+test("Control browser APIs enforce CSRF and persist data across service recreation", async () => {
   const { storage } = setup();
-  const env = { ...fixtureBindings(), ADMIN_TOKEN: "admin-private", CONTROL_PUBLIC_URL: "https://control.example.com" };
+  const env = fixtureBindings();
   let service = new AutomationService(storage, env);
-  await service.fetch(request("/__admin/import", await bundle(), { Authorization: "Bearer admin-private" }));
-  const login = await service.fetch(request("/api/auth/login", { password: "control-test-password" }));
-  const cookie = login.headers.get("set-cookie").split(";")[0];
-  const session = await login.json();
-  const authLink = (headers) => new Request("https://control.example.com/api/auth-link", { method: "POST", headers: { Cookie: cookie, "Content-Type": "application/json", ...headers }, body: JSON.stringify({ link: "https://www.rngdle.com/api/auth/magic-link/verify?token=x" }) });
-  assert.equal((await service.fetch(authLink({}))).status, 403);
-  assert.equal((await service.fetch(authLink({ "x-csrf-token": session.csrfToken, Origin: "https://evil.invalid" }))).status, 403);
-  const removed = (path) => new Request(`https://control.example.com${path}`, { method: "PUT", headers: { Cookie: cookie, "Content-Type": "application/json", "x-csrf-token": session.csrfToken }, body: "{}" });
+  await service.fetch(request("/__admin/import", await bundle(), serviceAdminHeaders()));
+  const authLink = (headers) => new Request("https://control.example.com/api/auth-link", { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify({ link: "https://www.rngdle.com/api/auth/magic-link/verify?token=x" }) });
+  assert.equal((await service.fetch(new Request("https://control.example.com/api/auth-link", { method: "POST", body: "{}" }))).status, 401);
+  assert.equal((await service.fetch(authLink({ ...browserHeaders(), "x-csrf-token": "wrong-csrf" }))).status, 403);
+  assert.equal((await service.fetch(authLink({ ...browserHeaders(), Origin: "https://evil.invalid" }))).status, 403);
+  const removed = (path) => new Request(`https://control.example.com${path}`, { method: "PUT", headers: browserHeaders(), body: "{}" });
   assert.equal((await service.fetch(removed("/api/settings"))).status, 404);
-  assert.equal((await service.fetch(new Request("https://control.example.com/api/settings", { headers: { Cookie: cookie } }))).status, 200);
+  assert.equal((await service.fetch(new Request("https://control.example.com/api/settings", { headers: serviceBrowserHeaders() }))).status, 200);
   assert.equal((await service.fetch(removed("/api/auth/password"))).status, 404);
-  assert.equal((await service.fetch(request("/__admin/pause", {}, { Authorization: "Bearer admin-private" }))).status, 200);
+  assert.equal((await service.fetch(request("/__admin/pause", {}))).status, 200);
   service = new AutomationService(storage, env);
-  const overview = await (await service.fetch(request("/api/overview", undefined, { Cookie: cookie }))).json();
+  const overview = await (await service.fetch(new Request("https://control.example.com/api/overview", { headers: serviceBrowserHeaders() }))).json();
   assert.equal(overview.schedule.time, fixtureConfig.schedule.time);
   assert.equal(JSON.stringify(overview).includes("llm-private"), false);
-  const logs = await (await service.fetch(request("/api/logs", undefined, { Cookie: cookie }))).json();
+  const logs = await (await service.fetch(new Request("https://control.example.com/api/logs", { headers: serviceBrowserHeaders() }))).json();
   assert.ok(logs.logs.some((entry) => entry.message === "Automation paused"));
   assert.equal((await service.config()).mail.from, fixtureConfig.mail.from);
 });
@@ -232,14 +236,16 @@ test("an alarm runs the return-like workflow without rerunning a completed daily
   assert.ok((await service.storage.get("social")).lastCheckedAt);
 });
 
-test("failed login limits remain enforced after object restart", async () => {
+test("legacy /api/auth/* password endpoints are removed and return 404", async () => {
   const { storage } = setup();
-  const env = { ...fixtureBindings(), ADMIN_TOKEN: "admin-private", CONTROL_PUBLIC_URL: "https://control.example.com" };
-  let service = new AutomationService(storage, env);
-  await service.fetch(request("/__admin/import", await bundle(), { Authorization: "Bearer admin-private" }));
-  for (let i = 0; i < 5; i++) assert.equal((await service.fetch(request("/api/auth/login", { password: "incorrect" }))).status, 401);
-  service = new AutomationService(storage, env);
-  assert.equal((await service.fetch(request("/api/auth/login", { password: "control-test-password" }))).status, 429);
+  const env = fixtureBindings();
+  const service = new AutomationService(storage, env);
+  for (const [method, path] of [["POST", "/api/auth/login"], ["POST", "/api/auth/logout"], ["GET", "/api/auth/session"], ["PUT", "/api/auth/password"]]) {
+    const res = await service.fetch(new Request(`https://control.example.com${path}`, {
+      method, headers: method === "GET" ? serviceBrowserHeaders() : browserHeaders(),
+    }));
+    assert.equal(res.status, 404, `${method} ${path}`);
+  }
 });
 
 test("authentication-required automation stays asleep across dates and object restarts", async () => {
@@ -264,7 +270,7 @@ test("individual environment variables round-trip through the config and missing
   assert.deepEqual(config.mail.to, fixtureConfig.mail.to);
   assert.equal(config.likes.pollMinutes, fixtureConfig.likes.pollMinutes);
   assert.equal(config.control.publicUrl, "https://control.example.com");
-  assert.deepEqual(Object.keys(config.control).sort(), ["publicUrl", "sessionDays"]);
+  assert.deepEqual(Object.keys(config.control).sort(), ["publicUrl"]);
 
   const partial = new AutomationService(storage, { CONTROL_PUBLIC_URL: "https://control.example.com" });
   await assert.rejects(() => partial.config(), /mail\.to must contain at least one recipient/);
@@ -292,28 +298,22 @@ test("an expired daily session prevents a return-like check in the same alarm", 
   assert.equal(await storage.getAlarm(), null);
 });
 
-test("a fresh Worker uses the password secret and can enable automation without importing a backup", async () => {
+test("a fresh Worker can enable automation without a password secret or imported backup", async () => {
   const storage = new MemoryStorage();
-  const env = { ...configToEnv(fixtureConfig), CONTROL_PUBLIC_URL: "https://control.example.com", ADMIN_TOKEN: "private-admin-token" };
-  let service = new AutomationService(storage, env);
-  const headers = { Authorization: "Bearer private-admin-token" };
-  assert.equal((await service.fetch(request("/__admin/resume", {}, headers))).status, 409);
-  service = new AutomationService(storage, { ...env, CONTROL_PASSWORD: "control-test-password" });
-  assert.equal((await service.fetch(request("/api/auth/login", { password: "control-test-password" }))).status, 200);
-  assert.equal((await service.fetch(request("/__admin/resume", {}, headers))).status, 200);
+  const service = new AutomationService(storage, { ...configToEnv(fixtureConfig), CONTROL_PUBLIC_URL: "https://control.example.com" });
+  assert.equal((await service.fetch(request("/__admin/resume", {}))).status, 200);
   assert.equal((await service.status()).state, "authenticated");
   assert.ok(await storage.getAlarm());
   assert.equal((await service.storage.get("meta")).importedAt, undefined);
 });
 
-test("a Worker with an old stored password still requires the password secret", async () => {
+test("legacy stored auth documents never affect Control status or resume", async () => {
   const storage = new MemoryStorage();
   await storage.put("auth", (await bundle()).auth);
   const service = new AutomationService(storage, {});
-  const session = await (await service.fetch(request("/api/auth/session"))).json();
-  assert.deepEqual(session, { authenticated: false, configured: false });
-  assert.equal((await service.status()).label, "Waiting for CONTROL_PASSWORD secret");
-  assert.equal((await service.fetch(request("/api/auth/login", { password: "control-test-password" }))).status, 503);
+  assert.equal((await service.status()).state, "idle");
+  assert.equal((await service.status()).label, "Automation paused");
+  assert.equal((await service.fetch(request("/__admin/status"))).status, 200);
 });
 
 test("the Worker keeps only the latest 45 daily records", async () => {
@@ -349,15 +349,13 @@ test("legacy KV records migrate seamlessly to DO SQLite tables and support SQL l
     ],
   });
 
-  const env = { ...fixtureBindings(), CONTROL_PUBLIC_URL: "https://control.example.com" };
+  const env = fixtureBindings();
   const service = new AutomationService(storage, env);
   const overviewResp = await (async () => {
-    const login = await service.fetch(request("/api/auth/login", { password: "control-test-password" }));
-    const cookie = login.headers.get("set-cookie").split(";")[0];
-    const logsFiltered = await (await service.fetch(request("/api/logs?level=error&q=poem&limit=500", undefined, { Cookie: cookie }))).json();
+    const logsFiltered = await (await service.fetch(new Request("https://control.example.com/api/logs?level=error&q=poem&limit=500", { headers: serviceBrowserHeaders() }))).json();
     assert.equal(logsFiltered.logs.length, 1);
     assert.equal(logsFiltered.logs[0].message, "Legacy poem failure");
-    return await (await service.fetch(request("/api/overview", undefined, { Cookie: cookie }))).json();
+    return await (await service.fetch(new Request("https://control.example.com/api/overview", { headers: serviceBrowserHeaders() }))).json();
   })();
 
   assert.equal(overviewResp.result.number, 123456);
