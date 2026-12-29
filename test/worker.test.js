@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { registerHooks } from "node:module";
+import { MemoryStorage } from "./helpers/cloud-fixture.js";
 
 const MAX_EMAIL_BYTES = 2 * 1024 * 1024;
 
@@ -20,7 +21,7 @@ const hooks = registerHooks({
     if (url === "virtual:cf-workers") {
       return {
         format: "module",
-        source: "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } } export const env = {};",
+        source: "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } } export class WorkflowEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } } export const env = {};",
         shortCircuit: true,
       };
     }
@@ -35,7 +36,8 @@ const hooks = registerHooks({
   },
 });
 
-const worker = (await import("../src/worker.js")).default;
+const workerModule = await import("../src/worker.js");
+const worker = workerModule.default;
 hooks.deregister();
 
 function streamOf(chunks) {
@@ -362,4 +364,104 @@ test("P2 regression: remote JWKS fetch failures return 503 fail-closed through W
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("DailyWorkflow is exported and runs runDailyWorkflowLoop against the primary DO stub", async () => {
+  assert.equal(typeof workerModule.DailyWorkflow, "function");
+  const instance = new workerModule.DailyWorkflow({}, {
+    AUTOMATION: {
+      getByName(name) {
+        assert.equal(name, "primary");
+        return {
+          async readWorkflowState(date) {
+            assert.equal(date, "2026-10-18");
+            return { action: "finish", stage: "rngdle", timeoutMs: 1000, stepTimeout: 60000 };
+          },
+        };
+      },
+    },
+  });
+  const names = [];
+  const result = await instance.run(
+    { instanceId: "daily-2026-10-18", payload: { date: "2026-10-18" } },
+    { async do(name, _cfg, fn) { names.push(name); return fn(); } },
+  );
+  assert.deepEqual(names, ["plan-0"]);
+  assert.deepEqual(result, { ok: true, date: "2026-10-18", iterations: 1 });
+});
+
+test("Automation DO alarm() only runs tickReturnLikes (never workflow stages) and binds workflow callbacks", async () => {
+  const { Automation } = workerModule;
+  const storage = new MemoryStorage();
+  const ctx = { storage, id: { toString: () => "do-id" } };
+  const wakeCalls = [];
+  const batchCalls = [];
+  const env = {
+    CONTROL_PUBLIC_URL: "https://control.example.com",
+    MAIL_TO: "to@example.com",
+    MAIL_FROM: "from@example.com",
+    RNGDLE_EMAIL: "roll@example.com",
+    DAILY_WORKFLOW: {
+      async createBatch(opts) { batchCalls.push(opts); return { created: opts.instances, errors: [] }; },
+      get(id) {
+        return {
+          async status() { return { status: "running" }; },
+          async sendEvent(ev) { wakeCalls.push({ id, ev }); },
+        };
+      },
+    },
+  };
+  const doInstance = new Automation(ctx, env);
+  const service = doInstance.service;
+  assert.ok(service);
+
+  let likesRan = 0;
+  service.tickReturnLikes = async () => { likesRan++; return { skipped: true, onlyLikes: true }; };
+  service.executeDueWorkflow = async () => { throw new Error("DO alarm must never execute daily workflow stages"); };
+  assert.deepEqual(await doInstance.alarm(), { skipped: true, onlyLikes: true });
+  assert.equal(likesRan, 1);
+  assert.equal(typeof doInstance.workflowWatchdogSnapshot, "function");
+  assert.equal(typeof doInstance.ensureLikesAlarm, "function");
+  assert.equal(typeof doInstance.runWorkflowStageStep, "function");
+  assert.equal(typeof doInstance.readWorkflowState, "function");
+  assert.equal(typeof doInstance.tickReturnLikes, "function");
+
+  // Resume should trigger best-effort ensure + wake through the DAILY_WORKFLOW binding.
+  await service.handlePauseResume("resume");
+  assert.ok(batchCalls.some((c) => c.instances?.[0]?.id?.startsWith("daily-")));
+});
+
+test("scheduled() dispatches 0 1 * * * to workflow creation and 5 * * * * to watchdog via ctx.waitUntil", async () => {
+  const batchCalls = [];
+  const watchdogCalls = [];
+  const env = {
+    DAILY_WORKFLOW: {
+      async createBatch(opts) { batchCalls.push(opts); return { created: opts.instances, errors: [] }; },
+      get() { throw new Error("instance.not_found"); },
+    },
+    AUTOMATION: {
+      getByName(name) {
+        assert.equal(name, "primary");
+        return {
+          async workflowWatchdogSnapshot(date) { watchdogCalls.push(date); return { ensureWorkflow: false, paused: false }; },
+          async ensureLikesAlarm() { watchdogCalls.push("alarm"); },
+        };
+      },
+    },
+  };
+  const runScheduled = async (cron) => {
+    const pending = [];
+    worker.scheduled({ cron }, env, { waitUntil(p) { pending.push(p); } });
+    assert.equal(pending.length, 1);
+    await Promise.all(pending);
+  };
+
+  const batchBefore = batchCalls.length;
+  await runScheduled("0 1 * * *");
+  assert.equal(batchCalls.length, batchBefore + 1);
+  assert.equal(watchdogCalls.length, 0);
+
+  await runScheduled("5 * * * *");
+  assert.equal(watchdogCalls.length, 2);
+  assert.equal(batchCalls.length, batchBefore + 1, "watchdog must not create workflow when ensureWorkflow is false");
 });

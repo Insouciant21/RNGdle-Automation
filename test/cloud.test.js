@@ -197,7 +197,7 @@ test("backups restore return-like history and daily limits without resetting the
   assert.equal((await invalid.fetch(request("/__admin/import", data, headers))).status, 400);
 });
 
-test("concurrent alarms serialize and never generate a second roll", async () => {
+test("concurrent workflow stage steps serialize and never generate a second roll", async () => {
   const { storage } = setup();
   const config = structuredClone(fixtureConfig); config.poem.enabled = false;
   await storage.put("meta", { paused: false, importedAt: new Date().toISOString() });
@@ -209,13 +209,18 @@ test("concurrent alarms serialize and never generate a second roll", async () =>
     fetchAchievements: async () => { throw new Error("achievements disabled in unit test"); },
     sendRoll: async () => ({ messageId: "concurrent" }),
   });
-  await Promise.all([service.tick(), service.tick(), service.tick()]);
+  await Promise.all([
+    service.runWorkflowStageStep("2026-10-18", "rngdle", "wf-1"),
+    service.runWorkflowStageStep("2026-10-18", "rngdle", "wf-2"),
+    service.runWorkflowStageStep("2026-10-18", "rngdle", "wf-3"),
+  ]);
   assert.equal(rolls, 1);
-  assert.equal((await service.storage.get("state")).days["2026-10-18"].status, "success");
-  assert.ok(await storage.getAlarm());
+  assert.equal((await service.storage.get("state")).days["2026-10-18"].status, "email_pending");
+  // DO alarms only run return-likes; with likes disabled by default no alarm is armed.
+  assert.equal(await storage.getAlarm(), null);
 });
 
-test("an alarm runs the return-like workflow without rerunning a completed daily roll", async () => {
+test("tickReturnLikes runs the return-like pass without rerunning a completed daily roll and re-arms its own alarm", async () => {
   const { storage } = setup();
   const config = structuredClone(fixtureConfig);
   config.likes = { enabled: true, pollMinutes: 10, maxPerDay: 10, lookbackDays: 7 };
@@ -231,9 +236,12 @@ test("an alarm runs the return-like workflow without rerunning a completed daily
       return { liked: 0, skipped: 0 };
     },
   });
-  await service.tick();
+  const result = await service.tickReturnLikes();
+  assert.equal(result.skipped, false);
   assert.equal(calls, 1);
   assert.ok((await service.storage.get("social")).lastCheckedAt);
+  const alarmAt = await storage.getAlarm();
+  assert.ok(typeof alarmAt === "number" && alarmAt > Date.now());
 });
 
 test("legacy /api/auth/* password endpoints are removed and return 404", async () => {
@@ -251,11 +259,84 @@ test("legacy /api/auth/* password endpoints are removed and return 404", async (
 test("authentication-required automation stays asleep across dates and object restarts", async () => {
   const { storage } = setup();
   await storage.put("meta", { paused: false, authenticated: false, importedAt: new Date().toISOString() });
-  const service = new AutomationService(storage, { ...configToEnv(fixtureConfig) }, { getRoll: () => assert.fail("must wait for authentication") });
+  const service = new AutomationService(storage, fixtureBindings(), { getRoll: () => assert.fail("must wait for authentication") });
   await service.schedule();
   assert.equal(await storage.getAlarm(), null);
-  await service.tick();
+  assert.deepEqual(await service.tickReturnLikes(), { skipped: true });
+  await service.runWorkflowStageStep("2026-10-18", "rngdle", "wf-auth-blocked");
   assert.equal(await service.storage.get("state"), undefined);
+});
+
+test("P3: session invalidation clears a pre-existing return-like DO alarm immediately (workflow stage, inbound email, verify rngdle)", async () => {
+  // 1. Workflow stage transitions to auth_required -> clears pre-armed alarm right away.
+  {
+    const { storage } = setup();
+    const config = structuredClone(fixtureConfig);
+    config.likes.enabled = true;
+    await storage.put("meta", { paused: false, authenticated: true });
+    await storage.setAlarm(Date.now() + 30 * 60_000);
+    assert.ok((await storage.getAlarm()) !== null);
+    const service = new AutomationService(storage, { ...fixtureBindings(config), CONTROL_PUBLIC_URL: "https://control.example.com" }, {
+      now: () => new Date("2026-10-18T02:00:00Z"),
+      getRoll: async () => { throw new AuthenticationRequiredError(); },
+      sendAuthentication: async () => {},
+    });
+    await service.runWorkflowStageStep("2026-10-18", "rngdle", "wf-prearmed-1");
+    assert.equal((await service.meta()).authenticated, false);
+    assert.equal(await storage.getAlarm(), null);
+  }
+
+  // 2. Inbound auth email path: meta.authenticated was true, checkHome finds session expired -> clears pre-armed alarm.
+  {
+    const { storage } = setup();
+    const config = structuredClone(fixtureConfig);
+    config.likes.enabled = true;
+    await storage.put("meta", { paused: false, authenticated: true });
+    await storage.setAlarm(Date.now() + 30 * 60_000);
+    const raw = new TextEncoder().encode([
+      "From: user@outlook.example.com",
+      "To: rngdle-auth@inbox.example.com",
+      "Subject: Fwd: Sign in to RNGdle",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "Click: https://www.rngdle.com/api/auth/magic-link/verify?token=abc123",
+      "",
+    ].join("\r\n"));
+    const service = new AutomationService(storage, {
+      ...fixtureBindings(config),
+      CONTROL_PUBLIC_URL: "https://control.example.com",
+      INBOUND_AUTH_TO: "rngdle-auth@inbox.example.com",
+      INBOUND_AUTH_FROM: "user@outlook.example.com",
+    }, {
+      fetchHome: async () => { throw new AuthenticationRequiredError(); },
+      followAuthenticationLink: async () => { throw new Error("link rejected in deterministic test"); },
+    });
+    const result = await service.processInboundEmail({
+      from: "user@outlook.example.com",
+      to: "rngdle-auth@inbox.example.com",
+      authResults: "spf=pass dkim=pass",
+      raw,
+    });
+    assert.equal(result.accepted, false);
+    assert.equal((await service.meta()).authenticated, false);
+    assert.equal(await storage.getAlarm(), null);
+  }
+
+  // 3. Admin POST /__admin/verify { type: "rngdle" } with expired session -> clears pre-armed alarm.
+  {
+    const { storage } = setup();
+    const config = structuredClone(fixtureConfig);
+    config.likes.enabled = true;
+    await storage.put("meta", { paused: false, authenticated: true });
+    await storage.setAlarm(Date.now() + 30 * 60_000);
+    const service = new AutomationService(storage, { ...fixtureBindings(config), CONTROL_PUBLIC_URL: "https://control.example.com" }, {
+      fetchHome: async () => { throw new AuthenticationRequiredError(); },
+    });
+    const res = await service.fetch(request("/__admin/verify", { type: "rngdle" }));
+    assert.ok(res.status >= 400);
+    assert.equal((await service.meta()).authenticated, false);
+    assert.equal(await storage.getAlarm(), null);
+  }
 });
 
 test("individual environment variables round-trip through the config and missing ones fail validation", async () => {
@@ -293,17 +374,27 @@ test("an expired daily session prevents a return-like check in the same alarm", 
     sendAuthentication: async () => {},
     processReturnLikes: () => assert.fail("must wait for a new session"),
   });
-  await service.tick();
+  await service.runWorkflowStageStep("2026-10-18", "rngdle", "wf-auth-expired");
   assert.equal((await service.storage.get("meta")).authenticated, false);
   assert.equal(await storage.getAlarm(), null);
 });
 
 test("a fresh Worker can enable automation without a password secret or imported backup", async () => {
   const storage = new MemoryStorage();
-  const service = new AutomationService(storage, { ...configToEnv(fixtureConfig), CONTROL_PUBLIC_URL: "https://control.example.com" });
+  const wakes = [];
+  const ensures = [];
+  const service = new AutomationService(storage, { ...configToEnv(fixtureConfig), CONTROL_PUBLIC_URL: "https://control.example.com" }, {
+    workflowWake: async (date, reason) => { wakes.push({ date, reason }); },
+    workflowEnsure: async (date, reason) => { ensures.push({ date, reason }); },
+  });
   assert.equal((await service.fetch(request("/__admin/resume", {}))).status, 200);
   assert.equal((await service.status()).state, "authenticated");
-  assert.ok(await storage.getAlarm());
+  assert.equal(wakes.length, 1);
+  assert.equal(wakes[0].reason, "resume");
+  assert.equal(ensures.length, 1);
+  assert.equal(ensures[0].reason, "resume");
+  // DO alarm is for return-likes only (disabled in fixtureConfig by default).
+  assert.equal(await storage.getAlarm(), null);
   assert.equal((await service.storage.get("meta")).importedAt, undefined);
 });
 
@@ -372,6 +463,7 @@ test("inbound forwarded auth emails verify magic links and resume paused days", 
 
   const env = {
     ...fixtureBindings(),
+    RETURN_LIKES_ENABLED: "true",
     CONTROL_PUBLIC_URL: "https://control.example.com",
     INBOUND_AUTH_TO: "rngdle-auth@inbox.moeblue.top",
     INBOUND_AUTH_FROM: "player@example.com",
@@ -416,6 +508,7 @@ test("inbound forwarded auth emails do not consume the magic link when the Worke
   await storage.put("meta", { paused: false, authenticated: true });
   const env = {
     ...fixtureBindings(),
+    RETURN_LIKES_ENABLED: "true",
     CONTROL_PUBLIC_URL: "https://control.example.com",
     INBOUND_AUTH_TO: "rngdle-auth@inbox.moeblue.top",
     INBOUND_AUTH_FROM: "player@example.com",

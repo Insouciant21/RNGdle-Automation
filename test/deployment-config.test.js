@@ -23,6 +23,12 @@ function expectedResourceEnv() {
     },
     ASSETS: { type: "assets" },
     AI: { type: "ai", dev: { remote: true } },
+    DAILY_WORKFLOW: {
+      type: "workflow",
+      name: "rngdle-daily",
+      worker: "rngdle-automation",
+      exportName: "DailyWorkflow",
+    },
   };
 }
 
@@ -47,7 +53,7 @@ function validWorkerConfig() {
     previewUrls: false,
     limits: { cpuMs: 30000 },
     observability: structuredClone(expectedObservability),
-    triggers: [{ type: "scheduled", schedule: "5 * * * *" }],
+    triggers: [{ type: "scheduled", schedule: "5 * * * *" }, { type: "scheduled", schedule: "0 1 * * *" }],
     env: {
       ...expectedResourceEnv(),
       CONTROL_PUBLIC_URL: { type: "text", value: "https://rngdle.moeblue.top" },
@@ -60,7 +66,15 @@ function validWorkerConfig() {
       MAIL_FROM: { type: "secret" },
       MAIL_TO: { type: "secret" },
     },
-    exports: { Automation: { type: "durable-object", storage: "sqlite" } },
+    exports: {
+      Automation: { type: "durable-object", storage: "sqlite" },
+      DailyWorkflow: {
+        type: "workflow",
+        name: "rngdle-daily",
+        concurrency: { limit: 1 },
+        defaultRetention: { successRetention: "3 days", errorRetention: "7 days" },
+      },
+    },
   };
 }
 
@@ -71,8 +85,17 @@ test("cloudflare.config.ts declares committed production vars, domains, and reso
   assert.deepEqual(worker.domains, ["rngdle.moeblue.top"]);
   assert.equal(worker.workersDev, false);
   assert.equal(worker.previewUrls, false);
-  assert.deepEqual(worker.triggers, [{ type: "scheduled", schedule: "5 * * * *" }]);
-  assert.deepEqual(worker.exports, { Automation: { type: "durable-object", storage: "sqlite" } });
+  assert.deepEqual(worker.triggers, [{ type: "scheduled", schedule: "5 * * * *" }, { type: "scheduled", schedule: "0 1 * * *" }]);
+  assert.deepEqual(worker.exports, {
+    Automation: { type: "durable-object", storage: "sqlite" },
+    DailyWorkflow: {
+      type: "workflow",
+      name: "rngdle-daily",
+      concurrency: { limit: 1 },
+      defaultRetention: { successRetention: "3 days", errorRetention: "7 days" },
+    },
+  });
+  assert.equal(worker.exports.DailyWorkflow.schedules, undefined);
   assert.equal(worker.unsafe, undefined);
   assert.deepEqual(worker.observability, expectedObservability);
   assert.deepEqual(worker.env, validWorkerConfig().env);
@@ -276,6 +299,16 @@ test("verifyBuildOutput accepts the committed configuration and rejects drift or
     (config) => { delete config.triggers; },
     (config) => { config.triggers.push({ type: "scheduled", schedule: "0 1 * * *" }); },
     (config) => { config.triggers.push({ ...config.triggers[0] }); },
+    (config) => { config.triggers[1].schedule = "0 2 * * *"; },
+    (config) => { config.triggers.pop(); },
+    (config) => { config.env.DAILY_WORKFLOW.worker = "other-worker"; },
+    (config) => { config.env.DAILY_WORKFLOW.name = "wrong-workflow"; },
+    (config) => { config.env.DAILY_WORKFLOW.exportName = "OtherWorkflow"; },
+    (config) => { config.env.DAILY_WORKFLOW = { type: "text", value: "rngdle-daily" }; },
+    (config) => { config.exports.DailyWorkflow.name = "other-daily"; },
+    (config) => { config.exports.DailyWorkflow.schedules = ["0 1 * * *"]; },
+    (config) => { delete config.exports.DailyWorkflow; },
+    (config) => { config.exports.DailyWorkflow.concurrency = { limit: 2 }; },
     (config) => { config.triggers.push({ type: "email", addresses: ["inbound@example.com"] }); },
   ]) {
     const drifted = validWorkerConfig();

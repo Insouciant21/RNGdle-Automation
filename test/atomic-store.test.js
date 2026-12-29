@@ -354,7 +354,7 @@ test("Settings and pause stay responsive while a long external stage holds the e
   const cookie = "";
   const csrfToken = "csrf-atomic-store";
 
-  const tickPromise = service.tick();
+  const tickPromise = service.runWorkflowStageStep("2026-10-18", "rngdle", "wf-conc-1");
   await externalStarted;
   const racedSettings = await Promise.race([
     service.fetch(new Request("https://control.example.com/api/settings", {
@@ -402,7 +402,7 @@ test("Automation Durable Object class exposes typed RPC methods that delegate to
       if (url === "virtual:cf-workers-rpc") {
         return {
           format: "module",
-          source: "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } } export const env = {};",
+          source: "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } } export class WorkflowEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } } export const env = {};",
           shortCircuit: true,
         };
       }
@@ -416,7 +416,7 @@ test("Automation Durable Object class exposes typed RPC methods that delegate to
     const { Automation } = await import("../src/worker.js");
     const storage = new MemoryStorage();
     const stub = new Automation({ storage, id: { toString: () => "1" } }, baseEnv());
-    for (const method of ["rpcStatus", "rpcOverview", "rpcSettings", "rpcLogs", "readWorkflowState", "runWorkflowStageStep", "tickReturnLikes"]) {
+    for (const method of ["rpcStatus", "rpcOverview", "rpcSettings", "rpcLogs", "readWorkflowState", "runWorkflowStageStep", "tickReturnLikes", "workflowWatchdogSnapshot", "ensureLikesAlarm"]) {
       assert.equal(typeof stub[method], "function", `${method} must be exposed on the DO class`);
     }
     const logs = await stub.rpcLogs({ limit: 5, level: "all" });
@@ -458,12 +458,12 @@ test("P1: disabling poems mid-generation invalidates the poem lease and late fai
   }, deps);
   await service.storage.put("meta", { paused: false, authenticated: true });
 
-  // First tick executes the roll stage and lands on poem_pending.
-  await service.tick();
+  // First workflow step executes the roll stage and lands on poem_pending.
+  await service.runWorkflowStageStep("2026-10-18", "rngdle", "wf-roll-1");
   assert.equal((await service.storage.getDay("2026-10-18")).status, "poem_pending");
 
-  // Second tick enters the poem stage and blocks inside composePoem.
-  const tickPromise = service.tick();
+  // Second workflow step enters the poem stage and blocks inside composePoem.
+  const tickPromise = service.runWorkflowStageStep("2026-10-18", "poem", "wf-poem-1");
   await startedSignal;
   assert.equal((await service.storage.getDay("2026-10-18")).status, "poem_pending");
   // Old poem lease is active right now.
@@ -491,9 +491,9 @@ test("P1: disabling poems mid-generation invalidates the poem lease and late fai
   assert.equal(afterLateFailure.nextEmailRetryAt, "2026-10-18T23:58:00.000Z");
   assert.equal(afterLateFailure.result.poem, null);
 
-  // Alarm fires at 23:58 UTC and sends today's mail before midnight.
+  // Workflow's next wakeup at 23:58 UTC sends today's mail before midnight.
   clock = new Date("2026-10-18T23:58:00Z");
-  await service.tick();
+  await service.runWorkflowStageStep("2026-10-18", "email", "wf-email-2358");
   assert.equal((await service.storage.getDay("2026-10-18")).status, "success");
   assert.equal((await service.storage.getDay("2026-10-18")).emailSentAt, "2026-10-18T23:58:00.000Z");
 
@@ -598,7 +598,7 @@ test("P2: schedule() and readWorkflowState never spin on delivery_unknown, live 
   assert.equal((await service.readWorkflowState("2026-10-18")).action, "finish");
 });
 
-test("P2: pause and settings changes during a stage prevent the post-stage return-like pass", async () => {
+test("P2: pause during a workflow stage is respected and pause route rejects GET", async () => {
   const storage = new MemoryStorage();
   let likesCalls = 0;
   let releaseRoll, signalRoll;
@@ -611,7 +611,7 @@ test("P2: pause and settings changes during a stage prevent the post-stage retur
     processReturnLikes: async (_c, social) => { likesCalls++; social.lastCheckedAt = "2026-10-18T02:00:00Z"; return {}; },
   });
   await service.storage.put("meta", { paused: false, authenticated: true });
-  const tickPromise = service.tick();
+  const tickPromise = service.runWorkflowStageStep("2026-10-18", "rngdle", "wf-pause-roll");
   await rollStarted;
 
   const pausedRes = await service.fetch(new Request("https://control.example.com/__admin/pause", {

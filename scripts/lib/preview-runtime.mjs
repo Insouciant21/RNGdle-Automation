@@ -44,6 +44,9 @@ export async function prepareIsolatedWorkerConfig({
   if (env.AUTOMATION?.type === "durable-object") {
     env.AUTOMATION = { ...env.AUTOMATION, worker: workerName };
   }
+  if (env.DAILY_WORKFLOW?.type === "workflow") {
+    env.DAILY_WORKFLOW = { ...env.DAILY_WORKFLOW, worker: workerName };
+  }
   if (!keepAi) delete env.AI;
 
   for (const [name, value] of Object.entries(extraTextEnv)) {

@@ -32,6 +32,11 @@ export default defineConfig(({ mode, isPreview }) => {
     }),
     ASSETS: bindings.assets(),
     AI: bindings.ai({ dev: { remote: true } }),
+    DAILY_WORKFLOW: bindings.workflow({
+      worker: "rngdle-automation",
+      name: "rngdle-daily",
+      exportName: "DailyWorkflow",
+    }),
     RNGDLE_EMAIL: bindings.secret(),
     MAIL_FROM: bindings.secret(),
     MAIL_TO: bindings.secret(),
@@ -73,10 +78,21 @@ export default defineConfig(({ mode, isPreview }) => {
         },
       },
       limits: { cpuMs: 30000 },
-      triggers: [triggers.scheduled({ schedule: "5 * * * *" })],
+      triggers: [
+        triggers.scheduled({ schedule: "5 * * * *" }),
+        triggers.scheduled({ schedule: "0 1 * * *" }),
+      ],
       env,
       exports: {
         Automation: exports.durableObject({ storage: "sqlite" }),
+        DailyWorkflow: exports.workflow({
+          name: "rngdle-daily",
+          concurrency: { limit: 1 },
+          defaultRetention: {
+            successRetention: "3 days",
+            errorRetention: "7 days",
+          },
+        }),
       },
     },
   };

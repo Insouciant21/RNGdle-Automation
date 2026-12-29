@@ -36,3 +36,17 @@ function nextReturnLikeWake(config, social, now = new Date()) {
 export function nextWake(config, state, now = new Date(), social = null) {
   return Math.min(nextWorkflowWake(config, state, now), nextReturnLikeWake(config, social, now));
 }
+
+// Daily workflow stages are driven by Cloudflare Workflows (DailyWorkflow),
+// never by the DO alarm. The DO alarm is dedicated to return-likes, polling at
+// `pollMinutes` (floored at 10 minutes) after `lastCheckedAt`, or ~1s after an
+// eligible settings/resume/login change when overdue or never baselined.
+export function nextReturnLikeAlarmAt(config, social, now = new Date()) {
+  if (!config?.likes?.enabled) return null;
+  const pollMinutes = Math.max(10, Number(config.likes.pollMinutes) || 60);
+  const interval = pollMinutes * 60_000;
+  const nowMs = now.getTime();
+  const last = Date.parse(social?.lastCheckedAt);
+  if (!Number.isFinite(last)) return nowMs + 1000;
+  return Math.max(nowMs + 1000, last + interval);
+}
