@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createCloudStore } from "../src/cloud/store.js";
 import { runWorkflowStep } from "../src/cloud/workflow.js";
+import { generatePoem } from "../src/poem.js";
 import { buildFailureAlertMessage, sendFailureAlertEmail } from "../src/mail.js";
 import { reconcileDayStateForSettings } from "../src/runtime-settings.js";
 import { withLogSink } from "../src/logger.js";
@@ -234,4 +235,49 @@ test("stage progression, auth_required, delivery_unknown, and settings reconcili
   assert.equal(interrupted.day.status, "delivery_unknown");
   assert.equal(interrupted.day.failureStage, undefined);
   assert.ok(w.logs.some((e) => e.fields?.event === "workflow_delivery_unknown" && e.fields.retryable === false));
+});
+
+test("poem stage end-to-end: model-generated review.problems never reach workflow_stage_failed or alert email", async () => {
+  const sentinel = `${"SENTINEL_BEARER"}_${"TOKEN_NEVER_LEAK"}_998877`;
+  const s = setup();
+  await s.store.updateDay(DATE, () => ({
+    status: "poem_pending",
+    result: { number: 31415, earnedEp: 42, totalEp: 100, badges: [{ id: "M", label: "Mountain", description: "peak" }] },
+  }));
+
+  const wordBank = [
+    { id: "M_0", word: "mountain", variants: [], badgeId: "M", category: "word" },
+    { id: "P_0", word: ".", variants: [], badgeId: "P", category: "punct" },
+  ];
+  const ai = {
+    run: async (_model, inputs) => {
+      const reviewing = inputs.messages[0].content.includes("strict English poetry editor");
+      const payload = reviewing
+        ? { understandable: true, naturalEnglish: false, coherentImage: true, meaning: "x", problems: [`Authorization: Bearer ${sentinel}`] }
+        : { words: ["mountain", "."] };
+      return { choices: [{ finish_reason: "stop", message: { content: JSON.stringify(payload) } }] };
+    },
+  };
+  const config = {
+    ...s.config,
+    poem: { enabled: true, retryMinutes: 5 },
+    llm: { ...s.config.llm, ai, maxAttempts: 1 },
+  };
+
+  const runPoem = () => withLogSink((entry) => s.logs.push(entry), () => runWorkflowStep(config, s.store, DATE, s.deps({
+    composePoem: (cfg) => generatePoem(cfg, { number: 31415, badges: [], wordBank }),
+  })));
+
+  const first = await runPoem();
+  assert.equal(first.executed, true);
+  assert.equal(first.status, "poem_pending");
+  s.advanceMinutes(35);
+  await runPoem();
+  assert.equal(s.alerts.length, 1);
+  const serializedLogs = JSON.stringify(s.logs.filter((e) => e.fields?.event === "workflow_stage_failed"));
+  assert.doesNotMatch(serializedLogs, new RegExp(sentinel));
+  assert.doesNotMatch(JSON.stringify(s.alerts), new RegExp(sentinel));
+  const failureFields = s.logs.filter((e) => e.fields?.event === "workflow_stage_failed").at(-1).fields;
+  assert.equal(failureFields.error, "LLM poem validation failed after 1 attempts");
+  assert.match(s.alerts[0].message.text, /Last error: LLM poem validation failed after 1 attempts/);
 });

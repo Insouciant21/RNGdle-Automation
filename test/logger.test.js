@@ -123,3 +123,27 @@ test("alertErrorSummary preserves known application-owned error messages and sta
     "Poem must contain between 1 and 10 tiles (including punctuation)");
   assert.equal(alertErrorSummary("plain string with secret"), "Unclassified error");
 });
+
+test("alertErrorSummary never forwards model-controlled poem review problems or nested failure text", () => {
+  const reviewLeak = new Error(
+    `Poem quality review rejected the candidate (understandable): Authorization: Bearer ${'sentinel'}-${'secret'}-${'token'} https://evil.example/?cookie=abc`,
+  );
+  assert.equal(alertErrorSummary(reviewLeak), "Poem quality review rejected the candidate (understandable)");
+  // Sentinel without colons (prefix-only attack suffix) must not pass prefix allowlist:
+  const bareSuffix = new Error(`Poem quality review rejected the candidate (): ${"sentinel"}-${"secret"}-${"token"}`);
+  assert.equal(alertErrorSummary(bareSuffix), "Poem quality review rejected the candidate ()");
+  const bareSuffixUnclosed = new Error("Poem quality review rejected the candidate (): sentinel");
+  assert.doesNotMatch(alertErrorSummary(bareSuffixUnclosed), /sentinel/);
+
+  const wrappedNested = new Error(`LLM poem validation failed after 3 attempts: Poem quality review rejected the candidate (naturalEnglish): Bearer ${"abcdefghijkl"}${"mnop12345"}`);
+  assert.equal(alertErrorSummary(wrappedNested), "LLM poem validation failed after 3 attempts");
+  // Arbitrary text after known prefix without ":" is also rejected.
+  assert.equal(
+    alertErrorSummary(new Error("Poem quality review rejected the candidate (naturalEnglish) extra-leak-text")),
+    "Error: unclassified error",
+  );
+  assert.equal(
+    alertErrorSummary(new Error("LLM poem validation failed after 3 attempts extra-leak-text")),
+    "Error: unclassified error",
+  );
+});
