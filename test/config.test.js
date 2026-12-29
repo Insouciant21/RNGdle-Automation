@@ -27,6 +27,12 @@ test("minimal Worker bindings use defaults and Durable Object storage", async ()
   assert.equal(config.llm.maxTokens, 16_384);
   assert.equal(config.llm.thinking, "max");
   assert.equal(config.llm.model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
+  assert.equal(config.llm.gatewayId, null);
+  assert.equal("AI_GATEWAY_ID" in configToEnv(config), false);
+  const gatewayConfig = await workerConfig({ ...required, AI_GATEWAY_ID: " rngdle-automation " }, storage);
+  assert.equal(gatewayConfig.llm.gatewayId, "rngdle-automation");
+  assert.equal(configToEnv(gatewayConfig).AI_GATEWAY_ID, "rngdle-automation");
+  assert.equal(splitWorkerBindings({ AI_GATEWAY_ID: "rngdle-automation" }).vars.AI_GATEWAY_ID, "rngdle-automation");
   assert.equal(config.mail.from, required.MAIL_FROM);
   assert.deepEqual(config.mail.to, [required.MAIL_TO]);
   assert.equal(configToEnv(config).MAIL_FROM, required.MAIL_FROM);

@@ -195,6 +195,7 @@ async function requestCompletion(ai, config, messages, responseFormat) {
     }, {
       signal: AbortSignal.timeout(config.llm.timeoutMs),
       tags: ["rngdle-poem"],
+      ...(config.llm.gatewayId ? { gateway: { id: config.llm.gatewayId, skipCache: true } } : {}),
     });
   } catch (error) {
     throw llmTransportError(ai, error);
