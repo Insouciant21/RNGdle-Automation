@@ -239,6 +239,7 @@ test("stage progression, auth_required, delivery_unknown, and settings reconcili
 
 test("poem stage end-to-end: model-generated review.problems never reach workflow_stage_failed or alert email", async () => {
   const sentinel = `${"SENTINEL_BEARER"}_${"TOKEN_NEVER_LEAK"}_998877`;
+  const fakeECode = ["E_", "99887766", "ZZ"].join("");
   const s = setup();
   await s.store.updateDay(DATE, () => ({
     status: "poem_pending",
@@ -253,7 +254,7 @@ test("poem stage end-to-end: model-generated review.problems never reach workflo
     run: async (_model, inputs) => {
       const reviewing = inputs.messages[0].content.includes("strict English poetry editor");
       const payload = reviewing
-        ? { understandable: true, naturalEnglish: false, coherentImage: true, meaning: "x", problems: [`Authorization: Bearer ${sentinel}`] }
+        ? { understandable: true, naturalEnglish: false, coherentImage: true, meaning: "x", problems: [`Authorization: Bearer ${sentinel}\rCookie: session=${fakeECode} ${"pad ".repeat(150)}`] }
         : { words: ["mountain", "."] };
       return { choices: [{ finish_reason: "stop", message: { content: JSON.stringify(payload) } }] };
     },
@@ -276,7 +277,9 @@ test("poem stage end-to-end: model-generated review.problems never reach workflo
   assert.equal(s.alerts.length, 1);
   const serializedLogs = JSON.stringify(s.logs.filter((e) => e.fields?.event === "workflow_stage_failed"));
   assert.doesNotMatch(serializedLogs, new RegExp(sentinel));
+  assert.doesNotMatch(serializedLogs, /E_99887766/);
   assert.doesNotMatch(JSON.stringify(s.alerts), new RegExp(sentinel));
+  assert.doesNotMatch(JSON.stringify(s.alerts), /E_99887766/);
   const failureFields = s.logs.filter((e) => e.fields?.event === "workflow_stage_failed").at(-1).fields;
   assert.equal(failureFields.error, "LLM poem validation failed after 1 attempts");
   assert.match(s.alerts[0].message.text, /Last error: LLM poem validation failed after 1 attempts/);

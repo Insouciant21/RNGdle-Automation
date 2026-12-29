@@ -102,8 +102,11 @@ test("log routes levels to the matching console method and protects top-level me
 test("alertErrorSummary strips tokens, URLs, cookies, and free-text bodies from upstream errors", () => {
   const leaky = new Error("HTTP 401 unauthorized token=secret-token-value https://www.rngdle.com/auth?magic=abc123 cookie=cf_clearance%3Dxyz\nbody: private user data");
   const summary = alertErrorSummary(leaky);
-  assert.equal(summary, "Upstream error (HTTP 401)");
+  assert.equal(summary, "Error: unclassified error");
   assert.doesNotMatch(summary, /secret-token|magic=|cookie|private|https?:/);
+
+  const structuredHttp = Object.assign(new Error("upstream failed https://evil.example/?token=abc"), { status: 401 });
+  assert.equal(alertErrorSummary(structuredHttp), "Upstream error (HTTP 401)");
 
   const leakyCode = Object.assign(new Error("E_RECIPIENT_SUPPRESSED: user player@example.com with key SENTINEL-SECRET-VALUE-1234"), { code: "E_RECIPIENT_SUPPRESSED" });
   assert.equal(alertErrorSummary(leakyCode), "Upstream error (E_RECIPIENT_SUPPRESSED)");
@@ -131,7 +134,7 @@ test("alertErrorSummary never forwards model-controlled poem review problems or 
   assert.equal(alertErrorSummary(reviewLeak), "Poem quality review rejected the candidate (understandable)");
   // Sentinel without colons (prefix-only attack suffix) must not pass prefix allowlist:
   const bareSuffix = new Error(`Poem quality review rejected the candidate (): ${"sentinel"}-${"secret"}-${"token"}`);
-  assert.equal(alertErrorSummary(bareSuffix), "Poem quality review rejected the candidate ()");
+  assert.equal(alertErrorSummary(bareSuffix), "Poem quality review rejected the candidate");
   const bareSuffixUnclosed = new Error("Poem quality review rejected the candidate (): sentinel");
   assert.doesNotMatch(alertErrorSummary(bareSuffixUnclosed), /sentinel/);
 
@@ -140,10 +143,32 @@ test("alertErrorSummary never forwards model-controlled poem review problems or 
   // Arbitrary text after known prefix without ":" is also rejected.
   assert.equal(
     alertErrorSummary(new Error("Poem quality review rejected the candidate (naturalEnglish) extra-leak-text")),
-    "Error: unclassified error",
+    "Poem quality review rejected the candidate",
   );
   assert.equal(
     alertErrorSummary(new Error("LLM poem validation failed after 3 attempts extra-leak-text")),
-    "Error: unclassified error",
+    "LLM poem validation failed",
   );
+});
+
+test("alertErrorSummary blocks E_-in-cookie smuggling via long first lines, CR/LF, and suffixes", () => {
+  const fakeCode = ["E_", "12345678", "ABCD"].join("");
+  const smuggle = `Cookie: session=${fakeCode}`;
+  const cases = [
+    new Error(`Poem quality review rejected the candidate (understandable): ${"x".repeat(450)} ${smuggle}`),
+    new Error(`Poem quality review rejected the candidate (understandable): ${smuggle}\rMore text`),
+    new Error(`LLM poem validation failed after 3 attempts: ${smuggle}\n\r${"y".repeat(600)}`),
+    new Error(`LLM poem validation failed after 99999 attempts: ${smuggle}`),
+    new Error(`LLM poem validation failed after abc attempts ${fakeCode}`),
+    new Error(`${fakeCode}`),
+    new Error(`Poem submission superseded (lease-lost)\n${smuggle}`),
+    Object.assign(new Error(`upstream failed with ${fakeCode} embedded`), { code: `PASSWORD_LEAK_${fakeCode}` }),
+  ];
+  for (const err of cases) {
+    const out = alertErrorSummary(err);
+    assert.doesNotMatch(out, /E_12345678|PASSWORD_LEAK|lease-lost/, `leaked from: ${out}`);
+    assert.ok(out.length < 200);
+  }
+  assert.equal(alertErrorSummary(cases[0]), "Poem quality review rejected the candidate (understandable)");
+  assert.equal(alertErrorSummary(cases[2]), "LLM poem validation failed after 3 attempts");
 });

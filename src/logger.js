@@ -27,8 +27,9 @@ export function errorSummary(error, maxLength = 500) {
 
 // Safe summary for external alert emails and Monitor-indexed structured fields.
 // Unlike errorSummary() (which keeps a first line for the operator dashboard),
-// arbitrary third-party / upstream messages can embed tokens, cookies, emails,
-// or URLs — only known application-owned templates and bounded metadata pass.
+// arbitrary third-party / model / upstream messages can embed tokens, cookies,
+// emails, or URLs — ONLY fixed code-owned literals plus tightly constrained
+// captures or structured error properties ever leave this function.
 const KNOWN_EXACT_MESSAGES = new Set([
   "RNGdle authentication is required",
   "RNGdle returned an invalid daily roll payload",
@@ -61,10 +62,6 @@ const KNOWN_EXACT_MESSAGES = new Set([
   "LLM request failed; check model ID and Workers AI availability",
 ]);
 
-// Dynamic templates must be fully anchored ($) and construct their output from
-// code-owned literals plus tightly constrained captures ONLY — never pass through
-// free text appended after ":" (e.g. model-generated review.problems or nested
-// failure.message inside `LLM poem validation failed after N attempts: ...`).
 const KNOWN_TEMPLATES = [
   [/^RNGdle (\/api\/home|login|server action|session endpoint|achievements endpoint) returned HTTP ([1-5]\d\d)$/,
     (m) => `RNGdle ${m[1]} returned HTTP ${m[2]}`],
@@ -72,41 +69,62 @@ const KNOWN_TEMPLATES = [
     (m) => `${m[1]} returned HTTP ${m[2]}`],
   [/^LLM request failed \(HTTP ([1-5]\d\d)\); check model ID and Workers AI availability$/,
     (m) => `LLM request failed (HTTP ${m[1]}); check model ID and Workers AI availability`],
-  [/^LLM poem validation failed after ([1-5]) attempts(?:: [^\r\n]*)?$/,
-    (m) => `LLM poem validation failed after ${m[1]} attempts`],
-  [/^Poem quality review rejected the candidate \(((?:understandable|naturalEnglish|coherentImage)(?:, (?:understandable|naturalEnglish|coherentImage)){0,2})?\): [^\r\n]*$/,
-    (m) => `Poem quality review rejected the candidate (${m[1] ?? ""})`],
   [/^Poem submission superseded \((lease-lost|stage-superseded|precondition-changed|utc-date-changed)\)$/,
     (m) => `Poem submission superseded (${m[1]})`],
 ];
 
-function summarizeSafeFirstLine(firstLine) {
-  if (KNOWN_EXACT_MESSAGES.has(firstLine)) return firstLine;
-  for (const [pattern, format] of KNOWN_TEMPLATES) {
-    const match = pattern.exec(firstLine);
-    if (match) return format(match);
-  }
-  return null;
-}
-
 export function alertErrorSummary(error, maxLength = 300) {
   if (error === null || typeof error !== "object") return "Unclassified error";
   if (error?.name === "AuthenticationRequiredError") return "RNGdle authentication is required";
-  const raw = error instanceof Error ? error.message : "";
-  const firstLine = raw.split(/\r?\n/, 1)[0].trim();
-  if (firstLine && firstLine.length <= 400) {
-    const known = summarizeSafeFirstLine(firstLine);
-    if (known) return known.length > maxLength ? `${known.slice(0, maxLength - 3)}...` : known;
+
+  const raw = error instanceof Error && typeof error.message === "string" ? error.message : "";
+
+  // Model-controlled text enters error.message ONLY via these two poem errors.
+  // Handle them by prefix EXCLUSIVELY and return fixed literals + bounded numeric
+  // or enum captures — NEVER fall through to generic code/message extraction,
+  // regardless of length, newlines (\n or \r), or embedded E_/HTTP substrings.
+  if (raw.startsWith("LLM poem validation failed after ")) {
+    const match = /^LLM poem validation failed after ([1-9]\d{0,2}) attempts(?=$|:)/.exec(raw);
+    return match ? `LLM poem validation failed after ${match[1]} attempts` : "LLM poem validation failed";
   }
-  const emailCode = /(?:^|[^A-Z0-9_])(E_[A-Z0-9_]{2,60})(?:$|[^A-Z0-9_])/.exec(firstLine)?.[1];
-  const httpMatch = /\bHTTP(?:\s+status)?\s*([1-5]\d\d)\b/i.exec(firstLine);
-  const status = Number(error?.status ?? error?.statusCode);
-  const statusText = Number.isInteger(status) && status >= 100 && status <= 599
-    ? `HTTP ${status}`
-    : httpMatch ? `HTTP ${httpMatch[1]}` : null;
-  const parts = [statusText, emailCode].filter(Boolean);
+  if (raw.startsWith("Poem quality review rejected the candidate")) {
+    const dims = [];
+    if (/^Poem quality review rejected the candidate \([a-zA-Z, ]*\):/.test(raw)) {
+      const inner = /^Poem quality review rejected the candidate \(([a-zA-Z, ]*)\):/.exec(raw)?.[1] ?? "";
+      for (const part of inner.split(", ")) {
+        if (["understandable", "naturalEnglish", "coherentImage"].includes(part) && dims.length < 3) dims.push(part);
+      }
+    }
+    return dims.length
+      ? `Poem quality review rejected the candidate (${dims.join(", ")})`
+      : "Poem quality review rejected the candidate";
+  }
+
+  // Exact full-string equality only (no trimming or line-slicing of input).
+  if (KNOWN_EXACT_MESSAGES.has(raw)) return raw;
+
+  // Dynamic fixed templates: regex must consume 100% of raw (including any
+  // trailing newline, which JS `$` alone would otherwise accept).
+  for (const [pattern, format] of KNOWN_TEMPLATES) {
+    const match = pattern.exec(raw);
+    if (match && match[0].length === raw.length) return format(match);
+  }
+
+  // Generic fallback: do NOT scan free-text messages for status/code substrings.
+  // Structured numeric status and code properties are safe by construction.
+  const rawStatus = error?.status ?? error?.statusCode;
+  const status = typeof rawStatus === "number" || typeof rawStatus === "string" ? Number(rawStatus) : NaN;
+  const statusText = Number.isInteger(status) && status >= 100 && status <= 599 ? `HTTP ${status}` : null;
+  // Email Service codes are uppercase identifier tokens (E_VALIDATION_ERROR, ...).
+  // Accept from error.code, or at the very start of the message (index 0).
+  const leadingCode = /^E_[A-Z][A-Z0-9_]{1,50}(?=$|:|\s)/.exec(raw)?.[1] ?? null;
+  const SAFE_NETWORK_CODES = new Set(["ECONNRESET", "ETIMEDOUT", "EPIPE", "ECONNREFUSED", "EAI_AGAIN", "ENOTFOUND"]);
+  const propCode = typeof error?.code === "string" &&
+    (/^E_[A-Z][A-Z0-9_]{1,50}$/.test(error.code) || SAFE_NETWORK_CODES.has(error.code)) ? error.code : null;
+  const code = propCode ?? leadingCode;
+  const parts = [statusText, code].filter(Boolean);
   if (parts.length > 0) return `Upstream error (${parts.join(", ")})`;
-  const name = typeof error?.name === "string" && /^[A-Za-z][A-Za-z0-9]{0,40}$/.test(error.name) ? error.name : "Error";
+  const name = typeof error?.name === "string" && /^[A-Za-z][A-Za-z0-9]{0,30}$/.test(error.name) ? error.name : "Error";
   return `${name}: unclassified error`;
 }
 
