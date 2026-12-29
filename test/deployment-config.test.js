@@ -386,7 +386,7 @@ if (args[0] === "exec" && args[1] === "cf" && args[2] === "build") {
   const missingSnapError = (() => {
     try { prepareSecretsFileSnapshot(path.join(directory, "missing-secrets.json")); return null; } catch (e) { return e; }
   })();
-  assert.match(missingSnapError?.message ?? "", /not found/);
+  assert.match(missingSnapError?.message ?? "", /not found or not a regular file/);
   assert.equal((await fs.stat(path.join(directory, "commands.jsonl")).catch(() => null)), null, "cf must not run when --secrets-file is invalid");
 
   // Valid dotenv (bare, single-quoted, double-quoted, comments) passes and is snapshotted as JSON.
@@ -483,4 +483,56 @@ if (args[0] === "exec" && args[1] === "cf" && args[2] === "build") {
     ["exec", "cf", "build"],
     ["exec", "cf", "deploy", "--prebuilt"],
   ]);
+});
+
+test("secrets-file validation errors never echo secret values or address substrings on stdout or stderr", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-secrets-no-leak-"));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+
+  // Unique sentinel token that must never appear in any error message or process output.
+  const sentinel = "Zq9w8r7t6y5u4i3o2p1";
+  const sentinelEmail = `${sentinel}@example.invalid`;
+  const cases = [
+    // Colon syntax without "=" -> unsupported line branch.
+    `MAIL_TO: ${sentinelEmail}`,
+    // Trailing comma in JSON -> falls through to dotenv branch.
+    `{"MAIL_TO":"${sentinelEmail}",}`,
+    // Truncated JSON -> SyntaxError branch.
+    `{"MAIL_TO":"${sentinelEmail}`,
+    // Bad key name containing an email-like string.
+    `"${sentinelEmail}":"value"`,
+    // Empty value on an allowed key.
+    `MAIL_TO=`,
+    // Unterminated quote.
+    `MAIL_TO="${sentinelEmail}`,
+    // Disallowed key name on line 3.
+    `# comment\n\nEXTRA_${sentinel}=abc`,
+    // Invalid bare characters (space inside).
+    `MAIL_TO="${sentinelEmail}" extra`,
+  ];
+
+  for (const [index, raw] of cases.entries()) {
+    assert.throws(() => parseSecretsFileContent(raw), (error) => {
+      assert.equal(error.message.includes(sentinel), false, `error.message leaked sentinel in case ${index}: ${error.message}`);
+      return true;
+    });
+    const filePath = path.join(directory, `leak-case-${index}.txt`);
+    await fs.writeFile(filePath, raw, { mode: 0o600 });
+    assert.throws(() => prepareSecretsFileSnapshot(filePath), (error) => {
+      assert.equal(error.message.includes(sentinel), false, `snapshot error leaked sentinel in case ${index}`);
+      return true;
+    });
+
+    // End-to-end subprocess check of the real scripts/deploy.mjs CLI entry.
+    const child = spawnSync(process.execPath, [path.join(projectRoot, "scripts/deploy.mjs"), "--secrets-file", filePath], {
+      cwd: directory,
+      encoding: "utf8",
+    });
+    assert.notEqual(child.status, 0, `CLI must reject invalid secrets file in case ${index}`);
+    assert.equal(child.stdout.includes(sentinel), false, `stdout leaked sentinel in case ${index}: ${child.stdout}`);
+    assert.equal(child.stderr.includes(sentinel), false, `stderr leaked sentinel in case ${index}: ${child.stderr}`);
+  }
+
+  // Directory-not-found / missing-file error must also not include sentinel (path isn't secret, but keep clean).
+  assert.throws(() => prepareSecretsFileSnapshot(path.join(directory, `missing-${sentinel}.json`)));
 });

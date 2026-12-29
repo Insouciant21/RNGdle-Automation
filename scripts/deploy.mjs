@@ -11,27 +11,41 @@ export const REQUIRED_SECRET_BINDINGS = Object.freeze(["MAIL_FROM", "MAIL_TO", "
 export const OPTIONAL_SECRET_BINDINGS = Object.freeze(["INBOUND_AUTH_FROM", "INBOUND_AUTH_TO"]);
 const ALLOWED_SECRET_FILE_KEYS = new Set([...REQUIRED_SECRET_BINDINGS, ...OPTIONAL_SECRET_BINDINGS]);
 
+function describeKey(name) {
+  // Only echo short UPPER_SNAKE identifier names; never echo strings that could
+  // contain addresses, tokens, or whitespace (e.g. someone pasted a value as a key).
+  return typeof name === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(name) ? `"${name}"` : "<non-identifier key>";
+}
+
+export class SafeCliError extends Error {
+  constructor(message, exitCode = 1) {
+    super(message);
+    this.exitCode = exitCode;
+  }
+}
+class SecretsFileValidationError extends SafeCliError {}
+
 function isPlainRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
 }
 
 function assertAllowedSecretMap(candidate) {
   if (!isPlainRecord(candidate)) {
-    throw new Error("--secrets-file must contain a flat JSON object of string values or simple KEY=value lines");
+    throw new SecretsFileValidationError("--secrets-file must contain a flat JSON object of string values or simple KEY=value lines");
   }
   const entries = Object.entries(candidate);
   if (entries.length === 0) {
-    throw new Error("--secrets-file contains no secrets");
+    throw new SecretsFileValidationError("--secrets-file contains no secrets");
   }
   const clean = {};
   for (const [name, value] of entries) {
     if (!ALLOWED_SECRET_FILE_KEYS.has(name)) {
-      throw new Error(
-        `--secrets-file contains disallowed key "${name}"; allowed secret names: ${[...ALLOWED_SECRET_FILE_KEYS].sort().join(", ")}`,
+      throw new SecretsFileValidationError(
+        `--secrets-file contains disallowed key ${describeKey(name)}; allowed secret names: ${[...ALLOWED_SECRET_FILE_KEYS].sort().join(", ")}`,
       );
     }
     if (typeof value !== "string" || value.trim() === "") {
-      throw new Error(`--secrets-file entry "${name}" must be a non-empty string`);
+      throw new SecretsFileValidationError(`--secrets-file entry "${name}" must be a non-empty string`);
     }
     clean[name] = value;
   }
@@ -49,50 +63,59 @@ function assertAllowedSecretMap(candidate) {
  *     `$` expansion, no `#` comment truncation, no whitespace ambiguity);
  *   - single-quoted `'...'` without quotes, `$`, or backslashes inside;
  *   - double-quoted `"..."` without quotes, `$`, or backslashes inside.
- * Because all 5 allowed keys are email addresses / comma-separated email lists,
- * this strict grammar covers 100% of valid values with zero parser/expand drift.
+ * SECURITY: error messages never include raw file lines, values, or JSON parse
+ * error snippets (V8 SyntaxError messages can embed source substrings containing
+ * addresses); they report only the 1-based line number and allowed key names.
  */
 export function parseSecretsFileContent(raw) {
   const text = String(raw).replace(/^\uFEFF/, "");
   // Try strict JSON first (cf tries JSON.parse before dotenv too).
+  let parsedAsJson = false;
   try {
-    return assertAllowedSecretMap(JSON.parse(text));
+    const jsonValue = JSON.parse(text);
+    parsedAsJson = true;
+    return assertAllowedSecretMap(jsonValue);
   } catch (error) {
-    // Only fall through to dotenv if JSON parsing itself failed (syntax error),
-    // never when valid JSON failed key/value validation.
-    if (!(error instanceof SyntaxError)) throw error;
+    if (parsedAsJson) throw error; // valid JSON that failed key/value validation
+    if (!(error instanceof SyntaxError)) throw error; // never fall through non-syntax errors
   }
 
   const result = {};
-  for (const rawLine of text.split(/\r\n|\n|\r/)) {
-    const line = rawLine.trim();
+  const lines = text.split(/\r\n|\n|\r/);
+  for (let index = 0; index < lines.length; index++) {
+    const lineNumber = index + 1;
+    const line = lines[index].trim();
     if (!line || line.startsWith("#")) continue;
     const match = /^(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(.*?)[ \t]*$/.exec(line);
     if (!match) {
-      throw new Error(`--secrets-file contains an unsupported line (only KEY=value, 'value', or "value" allowed): "${line.slice(0, 40)}..."`);
+      throw new SecretsFileValidationError(
+        `--secrets-file line ${lineNumber} is invalid: expected KEY=value (or a valid flat JSON object; if JSON was intended, check for trailing commas or comments)`,
+      );
     }
     const [, name, rawValue] = match;
     if (!ALLOWED_SECRET_FILE_KEYS.has(name)) {
-      throw new Error(`--secrets-file contains disallowed key "${name}"; allowed secret names: ${[...ALLOWED_SECRET_FILE_KEYS].sort().join(", ")}`);
+      throw new SecretsFileValidationError(
+        `--secrets-file line ${lineNumber} contains disallowed key ${describeKey(name)}; allowed secret names: ${[...ALLOWED_SECRET_FILE_KEYS].sort().join(", ")}`,
+      );
     }
     let value;
     if (rawValue.startsWith("'") || rawValue.startsWith('"')) {
       const quote = rawValue[0];
       if (rawValue.length < 2 || !rawValue.endsWith(quote)) {
-        throw new Error(`--secrets-file entry "${name}" has an unterminated quote`);
+        throw new SecretsFileValidationError(`--secrets-file line ${lineNumber} (entry "${name}") has an unterminated quote`);
       }
       value = rawValue.slice(1, -1);
       if (value.includes(quote) || value.includes("$") || value.includes("\\")) {
-        throw new Error(`--secrets-file entry "${name}" contains unsupported escape/variable characters inside quotes`);
+        throw new SecretsFileValidationError(`--secrets-file line ${lineNumber} (entry "${name}") contains unsupported escape/variable characters inside quotes`);
       }
     } else {
       if (!/^[A-Za-z0-9@._+,:/=-]+$/.test(rawValue)) {
-        throw new Error(`--secrets-file entry "${name}" contains unsupported bare characters; quote with single/double quotes or use email characters only`);
+        throw new SecretsFileValidationError(`--secrets-file line ${lineNumber} (entry "${name}") contains unsupported bare characters; use email characters or single/double quotes`);
       }
       value = rawValue;
     }
     if (!value || value.trim() === "") {
-      throw new Error(`--secrets-file entry "${name}" must be a non-empty string`);
+      throw new SecretsFileValidationError(`--secrets-file line ${lineNumber} (entry "${name}") must be a non-empty string`);
     }
     result[name] = value;
   }
@@ -114,11 +137,11 @@ export function parseSecretsFileContent(raw) {
  */
 export function prepareSecretsFileSnapshot(filePath) {
   if (typeof filePath !== "string" || !filePath.trim()) {
-    throw new Error("--secrets-file requires a file path");
+    throw new SecretsFileValidationError("--secrets-file requires a file path");
   }
   const absolute = resolve(filePath);
   if (!existsSync(absolute) || !statSync(absolute).isFile()) {
-    throw new Error(`--secrets-file not found or not a regular file: ${absolute}`);
+    throw new SecretsFileValidationError("--secrets-file not found or not a regular file");
   }
   const secrets = parseSecretsFileContent(readFileSync(absolute, "utf8"));
   const snapshotDir = mkdtempSync(join(tmpdir(), "rngdle-deploy-secrets-"));
@@ -144,12 +167,12 @@ export function prepareSecretsFileSnapshot(filePath) {
 export function verifyBuildOutput(root = projectRoot) {
   const builtConfigPath = resolve(root, ".cloudflare/output/v1/workers/default/worker.config.json");
   if (!existsSync(builtConfigPath)) {
-    throw new Error(`Build did not produce ${builtConfigPath}`);
+    throw new SafeCliError(`Build did not produce ${builtConfigPath}`);
   }
   const built = JSON.parse(readFileSync(builtConfigPath, "utf8"));
   const expectedConfig = configFn({ mode: "production", isPreview: false });
   if (!expectedConfig || typeof expectedConfig.then === "function" || !expectedConfig.worker) {
-    throw new Error("cloudflare.config.ts must synchronously export a production worker configuration");
+    throw new SafeCliError("cloudflare.config.ts must synchronously export a production worker configuration");
   }
   const expected = expectedConfig.worker;
   const env = built.env ?? {};
@@ -195,7 +218,7 @@ export function verifyBuildOutput(root = projectRoot) {
     !isDeepStrictEqual(built.exports, expected.exports) ||
     built.exports?.Automation?.storage !== "sqlite"
   ) {
-    throw new Error("Build output does not match the committed cloudflare.config.ts deployment settings");
+    throw new SafeCliError("Build output does not match the committed cloudflare.config.ts deployment settings");
   }
 }
 
@@ -244,7 +267,15 @@ if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
   try {
     runDeploy();
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exit(error?.exitCode ?? 1);
+    // Only print curated SafeCliError messages (never contain file values), child
+    // exit codes, or errno codes; never print raw SyntaxError messages (V8 embeds
+    // JSON source substrings in those messages) or unknown error strings.
+    const message = error instanceof SafeCliError
+      ? error.message
+      : error?.code && /^ENOENT$|^EACCES$|^ENOTDIR$/.test(error.code)
+        ? `File error (${error.code}): ${typeof error.path === "string" ? error.path : "--secrets-file"}`
+        : `Deployment aborted (${error?.name ?? "Error"})`;
+    console.error(message);
+    process.exit(Number.isInteger(error?.exitCode) ? error.exitCode : 1);
   }
 }
