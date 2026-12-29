@@ -20,7 +20,7 @@ test("minimal Worker bindings use defaults and Durable Object storage", async ()
     assert.equal(name in configToEnv(config), false);
   }
   assert.deepEqual(config.schedule, { time: "01:00", retryMinutes: 10, emailRetryMinutes: 1 });
-  assert.deepEqual(config.control, { publicUrl: required.CONTROL_PUBLIC_URL, sessionDays: 7 });
+  assert.deepEqual(config.control, { publicUrl: required.CONTROL_PUBLIC_URL });
   assert.deepEqual(config.storage, { adapter: storage });
   assert.equal(config.http.timeoutMs, 45_000);
   assert.equal(config.llm.timeoutMs, 120_000);
@@ -53,8 +53,7 @@ test("built-in defaults cover DO-managed runtime settings when omitted from Work
   assert.equal((await workerConfig({ ...varsOnly, CONTROL_PUBLIC_URL: "https://staging.example.com/" })).control.publicUrl, "https://staging.example.com");
   const config = await workerConfig(varsOnly, new MemoryStorage());
   assert.equal(config.control.publicUrl, "https://rngdle.moeblue.top");
-  assert.equal(config.control.sessionDays, 7);
-  assert.equal(config.schedule.retryMinutes, 10);
+    assert.equal(config.schedule.retryMinutes, 10);
   assert.equal(config.schedule.emailRetryMinutes, 1);
   assert.equal(config.poem.enabled, true);
   assert.equal(config.poem.retryMinutes, 10);
@@ -114,7 +113,7 @@ test("retired bindings no longer affect Worker configuration", async () => {
   assert.equal(config.schedule.emailRetryMinutes, 1);
   assert.equal(config.llm.model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
   assert.equal(config.schedule.pollSeconds, undefined);
-  assert.deepEqual(Object.keys(config.control).sort(), ["publicUrl", "sessionDays"]);
+  assert.deepEqual(Object.keys(config.control).sort(), ["publicUrl"]);
   assert.equal(splitWorkerBindings({ SMTP_PASSWORD: "old-password" }).secrets.SMTP_PASSWORD, undefined);
 });
 

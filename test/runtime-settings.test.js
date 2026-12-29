@@ -4,26 +4,20 @@ import { AutomationService } from "../src/cloud/service.js";
 import { configToEnv } from "../src/cloud/config.js";
 import { RUNTIME_SETTING_SPECS, SETTINGS_STORAGE_KEY } from "../src/runtime-settings.js";
 import { MemoryStorage, fixtureConfig, bundle } from "./helpers/cloud-fixture.js";
+import { serviceAdminHeaders, serviceBrowserHeaders } from "./helpers/access-fixture.js";
 
 const baseEnv = (overrides = {}) => ({
   ...configToEnv(fixtureConfig),
   CONTROL_PUBLIC_URL: "https://control.example.com",
-  CONTROL_PASSWORD: "control-test-password",
   ADMIN_TOKEN: "admin-private",
   ...overrides,
 });
 
 async function authedService(storage = new MemoryStorage(), env = baseEnv(), dependencies = {}) {
   const service = new AutomationService(storage, env, dependencies);
-  const login = await service.fetch(new Request("https://control.example.com/api/auth/login", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: env.CONTROL_PASSWORD }),
-  }));
-  assert.equal(login.status, 200);
-  const cookie = login.headers.get("set-cookie").split(";")[0];
-  const { csrfToken } = await login.json();
   const call = (method, path, body) => service.fetch(new Request(`https://control.example.com${path}`, {
     method,
-    headers: { Cookie: cookie, "x-csrf-token": csrfToken, "Content-Type": "application/json" },
+    headers: { ...serviceBrowserHeaders({ method, origin: "https://control.example.com" }), "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   }));
   return { service, storage, call };
@@ -226,14 +220,14 @@ test("runtime settings are included in backups and restored only into empty targ
   await new AutomationService(storage, baseEnv()).storage.put("cookies", { version: 1, cookies: [] });
 
   const backupRes = await new AutomationService(storage, baseEnv()).fetch(new Request("https://control.example.com/__admin/export", {
-    headers: { Authorization: "Bearer admin-private" },
+    headers: { ...serviceAdminHeaders() },
   }));
   assert.equal(backupRes.status, 200);
   const backup = await backupRes.json();
   assert.deepEqual(backup.runtimeOverrides, { POEM_ENABLED: false, RETURN_LIKES_MAX_PER_DAY: 4 });
 
   const dup = await new AutomationService(storage, baseEnv()).fetch(new Request("https://control.example.com/__admin/import", {
-    method: "POST", headers: { Authorization: "Bearer admin-private", "Content-Type": "application/json" }, body: JSON.stringify(backup),
+    method: "POST", headers: { ...serviceAdminHeaders(), "Content-Type": "application/json" }, body: JSON.stringify(backup),
   }));
   assert.equal(dup.status, 409);
 
@@ -241,7 +235,7 @@ test("runtime settings are included in backups and restored only into empty targ
   const freshService = new AutomationService(freshStorage, baseEnv());
   void freshService.storage;
   const importRes = await freshService.fetch(new Request("https://control.example.com/__admin/import", {
-    method: "POST", headers: { Authorization: "Bearer admin-private", "Content-Type": "application/json" }, body: JSON.stringify(backup),
+    method: "POST", headers: { ...serviceAdminHeaders(), "Content-Type": "application/json" }, body: JSON.stringify(backup),
   }));
   assert.equal(importRes.status, 200);
   assert.equal((await freshService.config()).poem.enabled, false);
@@ -251,7 +245,7 @@ test("runtime settings are included in backups and restored only into empty targ
   for (const badOverrides of [{ POEM_ENABLED: "yes" }, { LLM_MAX_TOKENS: 10 }, { UNKNOWN_KEY: 1 }]) {
     const target = new AutomationService(new MemoryStorage(), baseEnv());
     const res = await target.fetch(new Request("https://control.example.com/__admin/import", {
-      method: "POST", headers: { Authorization: "Bearer admin-private", "Content-Type": "application/json" },
+      method: "POST", headers: { ...serviceAdminHeaders(), "Content-Type": "application/json" },
       body: JSON.stringify({ ...backup, runtimeOverrides: badOverrides }),
     }));
     assert.equal(res.status, 400, JSON.stringify(badOverrides));
@@ -260,7 +254,7 @@ test("runtime settings are included in backups and restored only into empty targ
   const legacyTarget = new AutomationService(new MemoryStorage(), baseEnv());
   const legacy = await bundle();
   const legacyRes = await legacyTarget.fetch(new Request("https://control.example.com/__admin/import", {
-    method: "POST", headers: { Authorization: "Bearer admin-private", "Content-Type": "application/json" }, body: JSON.stringify(legacy),
+    method: "POST", headers: { ...serviceAdminHeaders(), "Content-Type": "application/json" }, body: JSON.stringify(legacy),
   }));
   assert.equal(legacyRes.status, 200);
   assert.equal(await legacyTarget.storage.get(SETTINGS_STORAGE_KEY), undefined);

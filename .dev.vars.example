@@ -6,8 +6,6 @@
 RNGDLE_EMAIL=player@example.com
 MAIL_FROM=rngdle-automation@notify.moeblue.top
 MAIL_TO=receiver@example.com
-CONTROL_PASSWORD=replace-with-control-password
-ADMIN_TOKEN=replace-with-a-random-32-byte-hex-string
 CONTROL_PUBLIC_URL=http://localhost:4321
 
 # Optional overrides for local development (production values are in cloudflare.config.ts):

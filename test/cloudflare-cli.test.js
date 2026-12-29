@@ -17,28 +17,27 @@ test("Worker initialization uses .dev.vars, keeps credentials private, and ignor
   const run = (...args) => spawnSync(process.execPath, [script, ...args], { cwd: directory, env, encoding: "utf8" });
   const result = run("init", "https://control.example.com");
   assert.equal(result.status, 0, result.stderr);
-  assert.doesNotMatch(result.stdout, /unused-legacy-password|replace-with-control-password/);
+  assert.doesNotMatch(result.stdout, /unused-legacy-password|CONTROL_PASSWORD/);
   const read = async (file) => JSON.parse(await fs.readFile(path.join(directory, file), "utf8"));
   const config = await read("data/cloudflare-config.json");
   assert.equal(config.mail.from, "rngdle-automation@notify.moeblue.top");
   assert.deepEqual(config.mail.to, ["receiver@example.com"]);
   assert.equal(config.likes.pollMinutes, 60);
   assert.equal(config.storage, undefined);
-  assert.deepEqual(Object.keys(config.control).sort(), ["publicUrl", "sessionDays"]);
+  assert.deepEqual(Object.keys(config.control).sort(), ["publicUrl"]);
   assert.doesNotMatch(JSON.stringify(config), /replace-with-control-password/);
-  assert.equal((await read("data/cloudflare-secrets.json")).CONTROL_PASSWORD, "replace-with-control-password");
+  assert.equal("CONTROL_PASSWORD" in await read("data/cloudflare-secrets.json"), false);
   const credentials = await read("credentials.json");
   assert.equal(credentials.origin, "https://control.example.com");
-  assert.equal(credentials.token, "replace-with-a-random-32-byte-hex-string");
   assert.equal((await fs.stat(path.join(directory, "data/cloudflare-secrets.json"))).mode & 0o777, 0o600);
 
   const local = run("secrets", "--local");
   assert.equal(local.status, 0, local.stderr);
   const variables = parseEnv(await fs.readFile(path.join(directory, ".dev.vars"), "utf8"));
   assert.equal(variables.CONTROL_PUBLIC_URL, "https://control.example.com");
-  assert.equal(variables.ADMIN_TOKEN, credentials.token);
+  assert.equal(variables.ADMIN_TOKEN, undefined);
   assert.equal(variables.CONFIG_JSON, undefined);
-  assert.equal(variables.CONTROL_PASSWORD, "replace-with-control-password");
+  assert.equal(variables.CONTROL_PASSWORD, undefined);
 });
 
 test("Remote secrets upload invokes cf workers secrets bulk-edit via private file, never argv", async (context) => {
@@ -76,10 +75,10 @@ if (args.includes("bulk-edit") && fileIndex !== -1) {
   assert.equal(commands.length, 1);
   assert.deepEqual(commands[0].slice(0, 6), ["exec", "cf", "workers", "secrets", "bulk-edit", "--worker"]);
   assert.equal(commands[0][6], "custom-worker");
-  assert.doesNotMatch(commands[0].join(" "), /replace-with-control-password/);
+  assert.doesNotMatch(commands[0].join(" "), /CONTROL_PASSWORD|RNGDLE_EMAIL/);
 
   const uploaded = JSON.parse(await fs.readFile(path.join(directory, "uploaded.json"), "utf8"));
-  assert.deepEqual(uploaded.secrets.CONTROL_PASSWORD, { type: "secret_text", text: "replace-with-control-password" });
+  assert.equal(uploaded.secrets.CONTROL_PASSWORD, undefined);
   assert.deepEqual(uploaded.secrets.RNGDLE_EMAIL, { type: "secret_text", text: "player@example.com" });
 });
 
@@ -118,7 +117,7 @@ async function writePrivate(file, value, mode = 0o600) {
   await fs.chmod(file, mode);
 }
 
-test("CLI sends Access Service Token headers (0600 enforced) alongside legacy Bearer and keeps secrets out of output", async (context) => {
+test("CLI authenticates with Access Service Token headers (0600 enforced), omits legacy Bearer by default, and keeps secrets out of output", async (context) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-access-cli-test-"));
   context.after(() => fs.rm(directory, { recursive: true, force: true }));
   const accessFile = path.join(directory, "cloudflare-access-client.json");
@@ -149,7 +148,7 @@ test("CLI sends Access Service Token headers (0600 enforced) alongside legacy Be
   assert.doesNotMatch(insecure.stderr, new RegExp(clientSecret));
   assert.equal(mock.requests.length, 0);
 
-  // Proper 0600 file sends both Access headers and legacy Bearer during cutover.
+  // Proper 0600 file sends Access headers without legacy Bearer after cutover.
   await fs.chmod(accessFile, 0o600);
   const ok = await run("status");
   assert.equal(ok.status, 0, ok.stderr);
@@ -157,7 +156,7 @@ test("CLI sends Access Service Token headers (0600 enforced) alongside legacy Be
   assert.equal(mock.requests.length, 1);
   assert.equal(mock.requests[0].headers["cf-access-client-id"], "test-client-id.access");
   assert.equal(mock.requests[0].headers["cf-access-client-secret"], clientSecret);
-  assert.equal(mock.requests[0].headers.authorization, "Bearer legacy-admin-bearer-token");
+  assert.equal(mock.requests[0].headers.authorization, undefined);
 
   // --no-bearer omits the legacy Authorization header.
   const noBearer = await run("status", "--no-bearer");
@@ -232,8 +231,8 @@ test("CLI never follows redirects with credentials and handles HTML or non-JSON 
 test("CLI saves exports larger than 64 KiB (up to 2 MiB) while keeping error responses bounded", async (context) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-export-size-test-"));
   context.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const adminFile = path.join(directory, "admin.json");
-  await writePrivate(adminFile, { origin: "https://unused.invalid", token: "synthetic-bearer" });
+  const accessFile = path.join(directory, "access.json");
+  await writePrivate(accessFile, { clientId: "cid.access", clientSecret: "synthetic-export-secret" });
 
   // Build a realistic export > 64 KiB.
   const bigDays = {};
@@ -267,7 +266,7 @@ test("CLI saves exports larger than 64 KiB (up to 2 MiB) while keeping error res
     res.end(JSON.stringify({ message: "boom", detail: "y".repeat(100 * 1024) }));
   });
   const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
-  const env = { PATH: process.env.PATH, ADMIN_CREDENTIALS: adminFile, ACCESS_CLIENT_CREDENTIALS: path.join(directory, "absent.json"), ADMIN_ORIGIN: mock.origin };
+  const env = { PATH: process.env.PATH, ADMIN_CREDENTIALS: path.join(directory, "absent-admin.json"), ACCESS_CLIENT_CREDENTIALS: accessFile, ADMIN_ORIGIN: mock.origin };
 
   const backup = await runCli(script, ["backup", path.join(directory, "out.json")], { cwd: directory, env });
   assert.equal(backup.status, 0, backup.stderr);
@@ -341,6 +340,99 @@ test("--no-bearer works in any argument position for import and verify", async (
   assert.equal(mock.requests[0].body, JSON.stringify({ version: 1 }));
 
   const ver = await runCli(script, ["verify", "--no-bearer", "email-binding"], { cwd: directory, env });
+  assert.equal(ver.status, 0, ver.stderr);
+  assert.equal(mock.requests[1].body, JSON.stringify({ type: "email-binding" }));
+});
+
+test("P1 regression: secrets with an explicit config/backup file never overwrites its emails with local .dev.vars values", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-secrets-source-test-"));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const bin = path.join(directory, "bin");
+  await fs.mkdir(bin);
+  // Local .dev.vars has developer emails that must NOT clobber backup emails.
+  await fs.writeFile(path.join(directory, ".dev.vars"), [
+    "RNGDLE_EMAIL=player@example.com",
+    "MAIL_TO=receiver@example.com",
+    "INBOUND_AUTH_TO=dev@sample.invalid",
+    "CONTROL_PUBLIC_URL=http://localhost:4321",
+    "",
+  ].join("\n"));
+  await fs.writeFile(path.join(bin, "pnpm"), `#!/usr/bin/env node
+import fs from "node:fs";
+const args = process.argv.slice(2);
+const fileIndex = args.indexOf("--file");
+if (args.includes("bulk-edit") && fileIndex !== -1) {
+  fs.writeFileSync("uploaded.json", fs.readFileSync(args[fileIndex + 1], "utf8"));
+  process.stdout.write(JSON.stringify({ ok: true }));
+}
+`, { mode: 0o755 });
+
+  // Backup/config uses distinct production addresses.
+  const backup = {
+    version: 1,
+    config: {
+      control: { publicUrl: "https://rngdle.moeblue.top" },
+      rngdle: { email: "account@sample.invalid" },
+      mail: { from: "sender@sample.invalid", to: ["reports@sample.invalid"] },
+      inboundAuth: { to: "inbound@sample.invalid", from: null },
+      schedule: { retryMinutes: 10 },
+    },
+    state: { version: 1, days: {} },
+  };
+  const backupPath = path.join(directory, "production-backup.json");
+  await writePrivate(backupPath, backup);
+
+  const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
+  const env = {
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    ADMIN_CREDENTIALS: path.join(directory, "credentials.json"),
+    CLOUDFLARE_WORKER_NAME: "custom-worker",
+  };
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], { cwd: directory, env, encoding: "utf8" });
+
+  const res = run("secrets", backupPath);
+  assert.equal(res.status, 0, res.stderr);
+  const uploaded = JSON.parse(await fs.readFile(path.join(directory, "uploaded.json"), "utf8")).secrets;
+  assert.deepEqual(uploaded.RNGDLE_EMAIL, { type: "secret_text", text: "account@sample.invalid" });
+  assert.deepEqual(uploaded.MAIL_FROM, { type: "secret_text", text: "sender@sample.invalid" });
+  assert.deepEqual(uploaded.MAIL_TO, { type: "secret_text", text: "reports@sample.invalid" });
+  assert.deepEqual(uploaded.INBOUND_AUTH_TO, { type: "secret_text", text: "inbound@sample.invalid" });
+
+  // Opt-in merge (--merge-local-vars) explicitly allows local overrides.
+  const merged = run("secrets", backupPath, "--merge-local-vars");
+  assert.equal(merged.status, 0, merged.stderr);
+  const mergedSecrets = JSON.parse(await fs.readFile(path.join(directory, "uploaded.json"), "utf8")).secrets;
+  assert.equal(mergedSecrets.RNGDLE_EMAIL.text, "player@example.com");
+});
+
+test("P3 regression: origin creates credentials file from scratch; --bearer works in any position", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-origin-flag-test-"));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
+  const credentialsFile = path.join(directory, "nested", "admin.json");
+  const env = { PATH: process.env.PATH, ADMIN_CREDENTIALS: credentialsFile };
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], { cwd: directory, env, encoding: "utf8" });
+
+  const origin = run("origin", "https://rngdle.moeblue.top");
+  assert.equal(origin.status, 0, origin.stderr);
+  assert.equal(JSON.parse(await fs.readFile(credentialsFile, "utf8")).origin, "https://rngdle.moeblue.top");
+
+  const accessFile = path.join(directory, "access.json");
+  await writePrivate(accessFile, { clientId: "cid.access", clientSecret: "synthetic-secret-123" });
+  const backupFile = path.join(directory, "sample.json");
+  await writePrivate(backupFile, { version: 1 });
+
+  const mock = await startMockAdmin(context, (_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  const mockEnv = { ...env, ACCESS_CLIENT_CREDENTIALS: accessFile, ADMIN_ORIGIN: mock.origin };
+  const imp = await runCli(script, ["import", "--bearer", backupFile], { cwd: directory, env: mockEnv });
+  assert.equal(imp.status, 0, imp.stderr);
+  assert.equal(mock.requests[0].url, "/__admin/import");
+  assert.equal(mock.requests[0].headers.authorization, undefined);
+
+  const ver = await runCli(script, ["verify", "--bearer", "email-binding"], { cwd: directory, env: mockEnv });
   assert.equal(ver.status, 0, ver.stderr);
   assert.equal(mock.requests[1].body, JSON.stringify({ type: "email-binding" }));
 });

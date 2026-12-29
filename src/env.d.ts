@@ -3,15 +3,8 @@
 type ControlSession =
   | {
       authenticated: true;
-      configured: true;
       csrfToken: string;
       expiresAt: string | null;
-    }
-  | {
-      authenticated: false;
-      configured: boolean;
-      csrfToken: null;
-      expiresAt: null;
     };
 
 declare namespace App {
@@ -23,9 +16,10 @@ declare namespace App {
 declare namespace Cloudflare {
   interface Env {
     AUTOMATION: DurableObjectNamespace<import("./worker.js").Automation>;
-    CONTROL_PASSWORD?: string;
-    ADMIN_TOKEN?: string;
+    ACCESS_AUD?: string;
+    ACCESS_ADMIN_AUD?: string;
+    ACCESS_LOCAL_DEV_MODE?: string;
+    ACCESS_LOCAL_JWKS_JSON?: string;
     CONTROL_PUBLIC_URL?: string;
-    CONTROL_SESSION_DAYS?: string;
   }
 }

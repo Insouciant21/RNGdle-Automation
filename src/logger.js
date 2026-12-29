@@ -74,6 +74,11 @@ const KNOWN_TEMPLATES = [
 ];
 
 export function alertErrorSummary(error, maxLength = 300) {
+  const summary = alertErrorSummaryInner(error);
+  return summary.length > maxLength && maxLength > 3 ? `${summary.slice(0, maxLength - 3)}...` : summary;
+}
+
+function alertErrorSummaryInner(error) {
   if (error === null || typeof error !== "object") return "Unclassified error";
   if (error?.name === "AuthenticationRequiredError") return "RNGdle authentication is required";
 
@@ -117,7 +122,7 @@ export function alertErrorSummary(error, maxLength = 300) {
   const statusText = Number.isInteger(status) && status >= 100 && status <= 599 ? `HTTP ${status}` : null;
   // Email Service codes are uppercase identifier tokens (E_VALIDATION_ERROR, ...).
   // Accept from error.code, or at the very start of the message (index 0).
-  const leadingCode = /^E_[A-Z][A-Z0-9_]{1,50}(?=$|:|\s)/.exec(raw)?.[1] ?? null;
+  const leadingCode = /^E_[A-Z][A-Z0-9_]{1,50}(?=$|:|\s)/.exec(raw)?.[0] ?? null;
   const SAFE_NETWORK_CODES = new Set(["ECONNRESET", "ETIMEDOUT", "EPIPE", "ECONNREFUSED", "EAI_AGAIN", "ENOTFOUND"]);
   const propCode = typeof error?.code === "string" &&
     (/^E_[A-Z][A-Z0-9_]{1,50}$/.test(error.code) || SAFE_NETWORK_CODES.has(error.code)) ? error.code : null;

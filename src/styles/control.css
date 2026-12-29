@@ -201,6 +201,9 @@ a { color: inherit; }
   white-space: nowrap;
 }
 .header-action {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
   flex: 0 0 auto;
   padding: 6px 10px;
   border: 1px solid var(--outline-mid);

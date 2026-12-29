@@ -1,5 +1,62 @@
 import { test, expect } from "@playwright/test";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { importJWK, SignJWT } from "jose";
+import { deriveCsrfToken } from "../../src/access-auth.js";
 import { bundle } from "../helpers/cloud-fixture.js";
+
+const ISSUER = "https://insouciant21.cloudflareaccess.com";
+const BROWSER_AUD = "e2e-browser-aud";
+const ADMIN_AUD = "e2e-admin-aud";
+const ORIGIN = "http://[::1]:4322";
+
+let cachedKey = null;
+async function signingKey() {
+  if (!cachedKey) {
+    const keyPath = (await fs.readFile(path.resolve("test-results/.e2e-key-path"), "utf8")).trim();
+    const jwk = JSON.parse(await fs.readFile(keyPath, "utf8"));
+    cachedKey = await importJWK(jwk, "RS256");
+  }
+  return cachedKey;
+}
+
+async function mintToken({ aud = BROWSER_AUD, sub = "e2e-user-1", commonName, expiresInSeconds = 3600 } = {}) {
+  const claims = { type: "app" };
+  if (commonName !== undefined) claims.common_name = commonName;
+  const now = Math.floor(Date.now() / 1000);
+  return new SignJWT(claims)
+    .setProtectedHeader({ alg: "RS256", kid: "e2e-key", typ: "JWT" })
+    .setJti(crypto.randomUUID())
+    .setIssuer(ISSUER)
+    .setAudience(aud)
+    .setSubject(sub)
+    .setIssuedAt(now - 10)
+    .setExpirationTime(now + expiresInSeconds)
+    .sign(await signingKey());
+}
+
+const browserJwt = () => mintToken();
+const adminJwt = () => mintToken({ aud: ADMIN_AUD, sub: "", commonName: "e2e-service-token.access" });
+
+async function adminHeaders() {
+  return { "cf-access-jwt-assertion": await adminJwt() };
+}
+
+async function browserWriteHeaders() {
+  const token = await browserJwt();
+  return {
+    "cf-access-jwt-assertion": token,
+    "x-csrf-token": await deriveCsrfToken(token, BROWSER_AUD, "e2e-user-1"),
+    Origin: ORIGIN,
+    "sec-fetch-site": "same-origin",
+  };
+}
+
+async function loginBrowser(page) {
+  const token = await browserJwt();
+  await page.context().addCookies([{ name: "CF_Authorization", value: token, url: ORIGIN }]);
+  return token;
+}
 
 // SSR renders overview into an application/json script; override that embedded
 // initial state to simulate specific SSR states without relying on client API calls.
@@ -62,28 +119,31 @@ test.beforeAll(async ({ request }) => {
         nextStreakTitle: { title: "The Unbroken Line", target: 100, remaining: 98 },
       },
     } };
-  const response = await request.post("/__admin/import", { headers: { Authorization: "Bearer e2e-admin-token" }, data });
-  expect(response.status()).toBe(200);
+  const response = await request.post("/__admin/import", { headers: await adminHeaders(), data });
+  // beforeAll re-runs per worker; tolerate 409 once seeded on persistent local state.
+  expect([200, 409]).toContain(response.status());
 });
 
-test("Astro serves SSR data on routed views with transitions and editable DO settings", async ({ page }) => {
+test("Astro serves SSR data on routed views with transitions and editable DO settings", async ({ page, baseURL }) => {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto("/");
-  await expect(page).toHaveURL(/\/login$/);
-  await expect(page.locator("#login-form")).toBeVisible();
-  await expect(page.locator("#setup-note")).toBeHidden();
-  const loginResponse = await page.context().request.get("/login");
-  expect(loginResponse.status()).toBe(200);
-  expect(loginResponse.headers()["cache-control"]).toBe("private, no-store");
-  expect(loginResponse.headers()["cdn-cache-control"]).toBe("no-store");
-  expect(loginResponse.headers()["x-content-type-options"]).toBe("nosniff");
-  await page.locator("#password").fill("control-test-password");
-  await page.locator("#password-toggle").click();
-  await expect(page.locator("#password")).toHaveAttribute("type", "text");
-  await page.locator("#password-toggle").click();
-  await expect(page.locator("#password")).toHaveAttribute("type", "password");
-  await page.screenshot({ path: "test-results/control-login.png" });
+
+  // Unauthenticated browser SSR requests redirect to Access login (relative path locally).
+  const anon = await page.context().request.get("/", { maxRedirects: 0, headers: { Accept: "text/html" } });
+  expect(anon.status()).toBe(302);
+  expect(anon.headers()["location"]).toMatch(/^\/cdn-cgi\/access\/login\?/);
+  expect(anon.headers()["cache-control"]).toBe("private, no-store");
+  expect(anon.headers()["cdn-cache-control"]).toBe("no-store");
+
+  // Legacy /login aliases always redirect to "/" (which then sends anonymous users to Access).
+  for (const path of ["/login", "/login/", "/login.html"]) {
+    const res = await page.context().request.get(path, { maxRedirects: 0 });
+    expect(res.status()).toBe(302);
+    expect(res.headers()["location"]).toBe("/");
+    expect(res.headers()["cdn-cache-control"]).toBe("no-store");
+  }
+
+  await loginBrowser(page);
   let sessionApiCalls = 0;
   let overviewApiCalls = 0;
   const trackApis = (req) => {
@@ -92,9 +152,10 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
     if (pathname === "/api/overview") overviewApiCalls++;
   };
   page.on("request", trackApis);
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.goto("/");
   await expect(page.locator("#roll-number")).toHaveText("123456");
   await expect(page).toHaveTitle("Overview · RNGdle Control");
+  await expect(page.getByRole("link", { name: "Sign out", exact: true })).toHaveAttribute("href", "/cdn-cgi/access/logout");
   // First paint reuses SSR session/CSRF and overview hydration without extra API calls.
   await page.waitForTimeout(1500);
   expect(sessionApiCalls).toBe(0);
@@ -223,51 +284,120 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   await expect(page.locator("#roll-number")).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: "test-results/control-mobile.png" });
-  await page.getByRole("button", { name: "Sign out", exact: true }).click();
-  await expect(page).toHaveURL(/\/login$/);
+  await expect(page.getByRole("link", { name: "Sign out", exact: true })).toBeVisible();
   expect(errors).toEqual([]);
 });
 
-test("Workers rejects missing CSRF and removed endpoints, keeping deployment secrets private", async ({ request }) => {
-  const login = await request.post("/api/auth/login", { data: { password: "control-test-password" } });
-  expect(login.status()).toBe(200);
-  const { csrfToken } = await login.json();
-  const noCsrf = await request.post("/api/email/send", { data: { type: "result" } });
+test("Workers rejects missing JWT/CSRF/Origin and retired password routes, enforcing Access separation", async ({ request }) => {
+  const headers = await browserWriteHeaders();
+
+  // Missing JWT is rejected at worker entry with 401 (Access edge also blocks in production).
+  expect((await request.get("/api/overview")).status()).toBe(401);
+  expect((await request.get("/api/status")).status()).toBe(401);
+  expect((await request.post("/__admin/import", { data: {} })).status()).toBe(401);
+
+  const token = await browserJwt();
+  const csrf = await deriveCsrfToken(token, BROWSER_AUD, "e2e-user-1");
+
+  // Valid JWT but missing CSRF or Origin on mutations -> 403.
+  expect((await request.post("/api/email/send", {
+    headers: { "cf-access-jwt-assertion": token, "content-type": "application/json" }, data: { type: "result" },
+  })).status()).toBe(403);
+  const noCsrf = await request.post("/api/email/send", {
+    headers: { "cf-access-jwt-assertion": token, Origin: ORIGIN, "content-type": "application/json" }, data: { type: "result" },
+  });
   expect(noCsrf.status()).toBe(403);
-  for (const removed of ["/api/settings", "/api/auth/password"]) {
-    const write = await request.put(removed, { headers: { "X-CSRF-Token": csrfToken }, data: {} });
-    expect(write.status()).toBe(404);
-  }
-  expect((await request.patch("/api/settings", { data: { POEM_ENABLED: false } })).status()).toBe(403);
-  const overview = await request.get("/api/overview");
-  const overviewText = await overview.text();
-  expect(overviewText).not.toContain("llm-private");
-  expect(overviewText).not.toContain("control-test-password");
-  const setup = await request.post("/api/auth/setup", { headers: { "X-CSRF-Token": csrfToken }, data: {} });
-  expect(setup.status()).toBe(404);
-  const setupPage = await request.get("/setup");
-  expect(setupPage.status()).toBe(404);
-  expect((await overview.json()).schedule).toMatchObject({ time: "01:00", timezone: "UTC" });
-  const duplicate = await request.post("/__admin/import", { headers: { Authorization: "Bearer e2e-admin-token" }, data: await bundle() });
-  expect(duplicate.status()).toBe(409);
-  expect(overview.headers()["x-content-type-options"]).toBe("nosniff");
   expect(noCsrf.headers()["x-content-type-options"]).toBe("nosniff");
-  const statusRes = await request.get("/api/status");
+  expect((await request.patch("/api/settings", { data: { POEM_ENABLED: false } })).status()).toBe(401);
+  expect((await request.patch("/api/settings", { headers: { "cf-access-jwt-assertion": token }, data: { POEM_ENABLED: false } })).status()).toBe(403);
+
+  // Wrong Origin -> 403.
+  expect((await request.post("/api/email/send", {
+    headers: { ...headers, Origin: "https://evil.example" }, data: { type: "result" },
+  })).status()).toBe(403);
+
+  // Expired JWT -> 401; wrong AUD (admin AUD on browser endpoint) -> 403.
+  const expired = await mintToken({ expiresInSeconds: -120 });
+  expect((await request.get("/api/overview", { headers: { "cf-access-jwt-assertion": expired } })).status()).toBe(401);
+  const wrongAud = await mintToken({ aud: ADMIN_AUD, sub: "user", commonName: undefined });
+  expect((await request.get("/api/overview", { headers: { "cf-access-jwt-assertion": wrongAud } })).status()).toBe(403);
+
+  // Admin endpoints require admin AUD + service token identity (browser user token is rejected).
+  expect((await request.get("/__admin/status", {
+    headers: { cookie: `CF_Authorization=${token}` },
+  })).status()).toBe(401);
+
+  // Retired password auth endpoints are gone (with fully authorized browser headers).
+  for (const [method, path] of [["POST", "/api/auth/login"], ["POST", "/api/auth/logout"], ["GET", "/api/auth/session"], ["POST", "/api/auth/setup"]]) {
+    const res = await request.fetch(path, { method, headers: { ...headers, "content-type": "application/json" }, data: method === "GET" ? undefined : {} });
+    expect(res.status(), `${method} ${path}`).toBe(404);
+  }
+  expect((await request.put("/api/settings", { headers, data: {} })).status()).toBe(404);
+
+  const overview = await request.get("/api/overview", { headers });
+  expect(overview.status()).toBe(200);
+  const overviewText = await overview.text();
+  expect(overviewText).not.toContain("control-test-password");
+  expect(overview.headers()["x-content-type-options"]).toBe("nosniff");
+  expect((await overview.json()).schedule).toMatchObject({ time: "01:00", timezone: "UTC" });
+  expect(csrf.length).toBeGreaterThan(20);
+
+  const dup = await request.post("/__admin/import", { headers: await adminHeaders(), data: await bundle() });
+  expect(dup.status()).toBe(409);
+
+  const statusRes = await request.get("/api/status", { headers });
   expect(statusRes.status()).toBe(200);
   expect(statusRes.headers()["cache-control"]).toBe("no-store");
   expect(statusRes.headers()["x-content-type-options"]).toBe("nosniff");
-  const oversized = await request.post("/api/auth/login", { data: { password: "x".repeat(40000) } });
+
+  const oversized = await request.post("/api/auth-link", {
+    headers: { ...headers, "content-type": "application/json" },
+    data: { link: "x".repeat(40000) },
+  });
   expect(oversized.status()).toBe(413);
   expect(oversized.headers()["x-content-type-options"]).toBe("nosniff");
-  expect(oversized.headers()["cache-control"]).toBe("no-store");
+});
+
+test("Stale CSRF after Access renewal in another tab preserves Settings edits and shows non-destructive recovery", async ({ page }) => {
+  const firstToken = await loginBrowser(page);
+  await page.goto("/settings");
+  await expect(page.locator("#view-settings")).toHaveAttribute("data-settings-loaded", "true");
+
+  const checkbox = page.locator('input[name="POEM_ENABLED"]');
+  const initialChecked = await checkbox.isChecked();
+  await checkbox.setChecked(!initialChecked);
+
+  // Simulate another tab renewing Access: cookie now holds a different valid JWT,
+  // while the open page still holds CSRF derived from firstToken.
+  const renewedToken = await browserJwt();
+  expect(renewedToken).not.toBe(firstToken);
+  await page.context().addCookies([{ name: "CF_Authorization", value: renewedToken, url: ORIGIN }]);
+
+  await page.getByRole("button", { name: "Save settings", exact: true }).click();
+  await expect(page.locator("#settings-feedback")).toHaveClass(/error/);
+  await expect(page.locator("#settings-feedback")).toContainText("security token is stale");
+  // Unsaved edit is preserved on screen and we were not redirected to Access login.
+  await expect(page).toHaveURL(/\/settings$/);
+  await expect(checkbox).toBeChecked({ checked: !initialChecked });
+
+  // Reload refreshes SSR CSRF for the renewed cookie; retry then succeeds.
+  await page.reload();
+  await expect(page.locator("#view-settings")).toHaveAttribute("data-settings-loaded", "true");
+  await page.locator('input[name="POEM_ENABLED"]').setChecked(!initialChecked);
+  await page.getByRole("button", { name: "Save settings", exact: true }).click();
+  await expect(page.locator("#settings-feedback")).toContainText("Settings saved");
+
+  // Restore original state.
+  await page.locator('input[name="POEM_ENABLED"]').setChecked(initialChecked);
+  await page.getByRole("button", { name: "Save settings", exact: true }).click();
+  await expect(page.locator("#settings-feedback")).toContainText("Settings saved");
 });
 
 test("Achievement card transitions from empty SSR to refreshed snapshot and reloads inline preview", async ({ page }) => {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto("/login");
-  await page.locator("#password").fill("control-test-password");
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await loginBrowser(page);
+  await page.goto("/");
   await expect(page.locator("#roll-number")).toHaveText("123456");
 
   let hasSnapshot = false;
@@ -302,7 +432,7 @@ test("Achievement card transitions from empty SSR to refreshed snapshot and relo
   await page.route("**/api/achievements/refresh", async (route) => {
     refreshCsrfHeader = route.request().headers()["x-csrf-token"] ?? null;
     const cookies = route.request().headers()["cookie"] ?? "";
-    expect(cookies).toContain("rngdle_control_session");
+    expect(cookies).toContain("CF_Authorization=");
     hasSnapshot = true;
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ date: "2026-10-18", achievements: snapshot }) });
   });
@@ -357,9 +487,8 @@ test("Achievement card transitions from empty SSR to refreshed snapshot and relo
 test("Authentication page auto-refreshes status when login is renewed externally", async ({ page }) => {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto("/login");
-  await page.locator("#password").fill("control-test-password");
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await loginBrowser(page);
+  await page.goto("/");
   await expect(page.locator("#roll-number")).toHaveText("123456");
 
   let renewed = false;

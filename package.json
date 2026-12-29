@@ -26,6 +26,7 @@
     "@fontsource/space-mono": "6.0.1",
     "acorn": "^8.19.2",
     "astro": "^7.5.3",
+    "jose": "6.3.1",
     "postal-mime": "^4.3.1"
   },
   "devDependencies": {
@@ -47,20 +48,20 @@
       "MAIL_TO": {
         "description": "Comma-separated result email recipients. Store as a Worker secret."
       },
-      "ADMIN_TOKEN": {
-        "description": "Random management token used by the `pnpm cloudflare` commands. Generate it with `openssl rand -hex 32`."
-      },
       "CONTROL_PUBLIC_URL": {
         "description": "Public HTTPS URL for the Control page. Declared in cloudflare.config.ts and maintained in source control."
-      },
-      "CONTROL_PASSWORD": {
-        "description": "Control sign-in password (8–512 characters). Store as a Worker secret. Updating it invalidates existing sessions."
       },
       "INBOUND_AUTH_TO": {
         "description": "Optional Email Routing recipient address for automatic magic-link renewal. Store as a Worker secret."
       },
       "INBOUND_AUTH_FROM": {
         "description": "Optional comma-separated allowed forwarder addresses for inbound magic-link emails (defaults to RNGDLE_EMAIL). Store as a Worker secret."
+      },
+      "ACCESS_AUD": {
+        "description": "Cloudflare Access application AUD for the browser console. Declared in cloudflare.config.ts."
+      },
+      "ACCESS_ADMIN_AUD": {
+        "description": "Cloudflare Access application AUD for the /__admin Service Token app. Declared in cloudflare.config.ts."
       }
     }
   }

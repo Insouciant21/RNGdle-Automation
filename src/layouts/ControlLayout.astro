@@ -49,7 +49,7 @@ const initialOverviewJson = overview ? JSON.stringify(overview).replace(/</g, '\
           <span id="header-dot" class={`dot ${state}`} aria-hidden="true"></span>
           <span id="header-status">{statusLabel}</span>
         </span>
-        <button id="logout-button" class="header-action" type="button">Sign out</button>
+        <a id="logout-button" class="header-action" href="/cdn-cgi/access/logout" data-astro-reload>Sign out</a>
       </div>
     </header>
     <main class="page-main"><slot /></main>

@@ -5,7 +5,8 @@ import { parseEnv } from "node:util";
 
 export const runtimeVars = {
   CONTROL_PUBLIC_URL: "https://rngdle.moeblue.top",
-  CONTROL_SESSION_DAYS: "7",
+  ACCESS_AUD: "3354a821899f9156c926dc14f42f431cfb874e56acc5fb6677b43ba47090a75b",
+  ACCESS_ADMIN_AUD: "549ba10c55036cd55875dfc4d8458e2fab61d42c950c2ebd6485b75e766f1a9b",
   LLM_MODEL: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
   LLM_MAX_ATTEMPTS: "3",
   AI_GATEWAY_ID: "rngdle-automation",
@@ -25,10 +26,6 @@ export default defineConfig(({ mode, isPreview }) => {
     EMAIL: bindings.sendEmail({
       allowedSenderAddresses: ["rngdle-automation@notify.moeblue.top"],
     }),
-    LOGIN_RATE_LIMITER: bindings.rateLimit({
-      namespace: "1001",
-      simple: { limit: 10, period: 60 },
-    }),
     AUTOMATION: bindings.durableObject({
       worker: "rngdle-automation",
       exportName: "Automation",
@@ -43,7 +40,10 @@ export default defineConfig(({ mode, isPreview }) => {
   // Only `astro dev` merges .dev.vars. `cf build` without --mode also passes
   // mode "development", so require NODE_ENV !== "production" as well.
   if (!isPreview && mode === "development" && process.env.NODE_ENV !== "production") {
-    const resourceBindings = new Set(["EMAIL", "LOGIN_RATE_LIMITER", "AUTOMATION", "ASSETS", "AI"]);
+    // Enables loopback-only local dev login / local test JWKS in `astro dev`.
+    // verifyBuildOutput rejects any ACCESS_LOCAL_* binding in deployable builds.
+    (env as Record<string, unknown>).ACCESS_LOCAL_DEV_MODE = bindings.text("1");
+    const resourceBindings = new Set(["EMAIL", "AUTOMATION", "ASSETS", "AI"]);
     for (const [name, value] of Object.entries(readLocalDevVars())) {
       if (resourceBindings.has(name) || typeof value !== "string") continue;
       (env as Record<string, unknown>)[name] = bindings.text(value);

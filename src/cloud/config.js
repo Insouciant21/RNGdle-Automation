@@ -6,7 +6,6 @@ const ENV_FIELDS = [
   ["RETRY_MINUTES", ["schedule", "retryMinutes"]],
   ["EMAIL_RETRY_MINUTES", ["schedule", "emailRetryMinutes"]],
   ["RNGDLE_EMAIL", ["rngdle", "email"], true],
-  ["CONTROL_SESSION_DAYS", ["control", "sessionDays"]],
   ["MAIL_FROM", ["mail", "from"], true],
   ["MAIL_TO", ["mail", "to"], true],
   ["POEM_ENABLED", ["poem", "enabled"]],
@@ -54,15 +53,10 @@ function rawFromEnv(env) {
 export function splitWorkerBindings(env) {
   const vars = {};
   const secrets = {};
-  const fields = [
-    ...ENV_FIELDS,
-    ["ADMIN_TOKEN", null, true],
-    ["CONTROL_PASSWORD", null, true],
-  ];
-  for (const [name, , sensitive] of fields) {
+  for (const [name, , sensitive] of ENV_FIELDS) {
     const value = env[name];
     if (typeof value === "string" && value.trim() !== "") {
-      (sensitive ? secrets : vars)[name] = name === "CONTROL_PASSWORD" ? value : value.trim();
+      (sensitive ? secrets : vars)[name] = value.trim();
     }
   }
   return { vars, secrets };

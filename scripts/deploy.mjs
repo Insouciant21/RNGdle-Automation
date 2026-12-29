@@ -45,10 +45,14 @@ export function verifyBuildOutput(root = projectRoot) {
     !isDeepStrictEqual(env, expected.env) ||
     !textVarsMatch ||
     env.EMAIL?.type !== "send-email" ||
-    env.LOGIN_RATE_LIMITER?.type !== "rate-limit" ||
     env.AUTOMATION?.type !== "durable-object" ||
     env.AI?.type !== "ai" ||
     env.ASSETS?.type !== "assets" ||
+    Object.keys(env).some((name) => name.startsWith("ACCESS_LOCAL")) ||
+    env.ACCESS_AUD?.type !== "text" ||
+    env.ACCESS_AUD?.value !== runtimeVars.ACCESS_AUD ||
+    env.ACCESS_ADMIN_AUD?.type !== "text" ||
+    env.ACCESS_ADMIN_AUD?.value !== runtimeVars.ACCESS_ADMIN_AUD ||
     Object.values(env).some((binding) => binding?.type === "secret" || binding?.type === "secret_text") ||
     !isDeepStrictEqual(built.exports, expected.exports) ||
     built.exports?.Automation?.storage !== "sqlite"

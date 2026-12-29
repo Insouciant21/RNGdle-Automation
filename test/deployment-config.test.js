@@ -16,11 +16,6 @@ function expectedResourceEnv() {
       type: "send-email",
       allowedSenderAddresses: ["rngdle-automation@notify.moeblue.top"],
     },
-    LOGIN_RATE_LIMITER: {
-      type: "rate-limit",
-      namespace: "1001",
-      simple: { limit: 10, period: 60 },
-    },
     AUTOMATION: {
       type: "durable-object",
       worker: "rngdle-automation",
@@ -55,9 +50,12 @@ function validWorkerConfig() {
     triggers: [{ type: "scheduled", schedule: "5 * * * *" }],
     env: {
       ...expectedResourceEnv(),
-      ...Object.fromEntries(
-        Object.entries(runtimeVars).map(([name, value]) => [name, { type: "text", value }]),
-      ),
+      CONTROL_PUBLIC_URL: { type: "text", value: "https://rngdle.moeblue.top" },
+      ACCESS_AUD: { type: "text", value: "3354a821899f9156c926dc14f42f431cfb874e56acc5fb6677b43ba47090a75b" },
+      ACCESS_ADMIN_AUD: { type: "text", value: "549ba10c55036cd55875dfc4d8458e2fab61d42c950c2ebd6485b75e766f1a9b" },
+      AI_GATEWAY_ID: { type: "text", value: "rngdle-automation" },
+      LLM_MODEL: { type: "text", value: "@cf/deepseek-ai/deepseek-v4.1-flash-1214" },
+      LLM_MAX_ATTEMPTS: { type: "text", value: "3" },
     },
     exports: { Automation: { type: "durable-object", storage: "sqlite" } },
   };
@@ -79,12 +77,15 @@ test("cloudflare.config.ts declares committed production vars, domains, and reso
     assert.deepEqual(worker.env[name], expected, `resource binding ${name} must match its committed settings`);
   }
   assert.deepEqual(Object.keys(runtimeVars).sort(), [
+    "ACCESS_ADMIN_AUD",
+    "ACCESS_AUD",
     "AI_GATEWAY_ID",
     "CONTROL_PUBLIC_URL",
-    "CONTROL_SESSION_DAYS",
     "LLM_MAX_ATTEMPTS",
     "LLM_MODEL",
   ]);
+  assert.equal(worker.env.LOGIN_RATE_LIMITER, undefined);
+  assert.equal(worker.env.CONTROL_SESSION_DAYS, undefined);
 });
 
 test("astro.config.mjs keeps remote bindings off unless `astro dev` is running", async () => {
@@ -134,7 +135,6 @@ test("cloudflare.config.ts merges .dev.vars only for local dev and never overrid
     [
       "CONTROL_PUBLIC_URL=http://localhost:4321",
       "POEM_ENABLED=false",
-      "CONTROL_PASSWORD=local-password",
       "EMAIL=should-not-override",
       "AUTOMATION=should-not-override",
     ].join("\n") + "\n",
@@ -158,33 +158,37 @@ test("cloudflare.config.ts merges .dev.vars only for local dev and never overrid
     const dev = (await configFn({ mode: "development", isPreview: false })).worker;
     assert.deepEqual(dev.env.CONTROL_PUBLIC_URL, { type: "text", value: "http://localhost:4321" });
     assert.deepEqual(dev.env.POEM_ENABLED, { type: "text", value: "false" });
-    assert.deepEqual(dev.env.CONTROL_PASSWORD, { type: "text", value: "local-password" });
+    assert.equal(dev.env.CONTROL_PASSWORD, undefined);
+    assert.equal(dev.env.LOGIN_RATE_LIMITER, undefined);
+    assert.deepEqual(dev.env.ACCESS_AUD, { type: "text", value: runtimeVars.ACCESS_AUD });
+    assert.deepEqual(dev.env.ACCESS_LOCAL_DEV_MODE, { type: "text", value: "1" });
+    assert.equal(dev.env.ACCESS_LOCAL_JWKS_JSON, undefined);
     assert.equal(dev.env.SMTP_PASSWORD, undefined);
     assert.equal(dev.env.EMAIL.type, "send-email");
     assert.deepEqual(dev.env.AUTOMATION, validWorkerConfig().env.AUTOMATION);
 
     process.env.NODE_ENV = "production";
     const guardedBuild = (await configFn({ mode: "development", isPreview: false })).worker;
+    assert.equal(guardedBuild.env.ACCESS_LOCAL_DEV_MODE, undefined);
     assert.deepEqual(guardedBuild.env.CONTROL_PUBLIC_URL, {
       type: "text",
       value: runtimeVars.CONTROL_PUBLIC_URL,
     });
-    assert.equal(guardedBuild.env.CONTROL_PASSWORD, undefined);
 
     delete process.env.NODE_ENV;
     const prod = (await configFn({ mode: "production", isPreview: false })).worker;
+    assert.equal(prod.env.ACCESS_LOCAL_DEV_MODE, undefined);
     assert.deepEqual(prod.env.CONTROL_PUBLIC_URL, {
       type: "text",
       value: runtimeVars.CONTROL_PUBLIC_URL,
     });
-    assert.equal(prod.env.CONTROL_PASSWORD, undefined);
 
     const preview = (await configFn({ mode: "development", isPreview: true })).worker;
+    assert.equal(preview.env.ACCESS_LOCAL_DEV_MODE, undefined);
     assert.deepEqual(preview.env.CONTROL_PUBLIC_URL, {
       type: "text",
       value: runtimeVars.CONTROL_PUBLIC_URL,
     });
-    assert.equal(preview.env.CONTROL_PASSWORD, undefined);
   } finally {
     process.chdir(previousCwd);
     if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
@@ -228,7 +232,6 @@ test("verifyBuildOutput accepts the committed configuration and rejects drift or
     (config) => { config.exports.Extra = { type: "durable-object", storage: "sqlite" }; },
     // Local overrides must never pass even though they are strings.
     (config) => { config.env.CONTROL_PUBLIC_URL.value = "http://localhost:4321"; },
-    (config) => { config.env.CONTROL_SESSION_DAYS.value = "30"; },
     (config) => { config.env.LLM_MODEL.value = "@cf/other/model"; },
     (config) => { config.env.EXTRA_LOCAL_VAR = { type: "text", value: "leaked" }; },
     (config) => { config.env.RNGDLE_EMAIL = { type: "text", value: "baked@example.com" }; },
@@ -241,14 +244,18 @@ test("verifyBuildOutput accepts the committed configuration and rejects drift or
     (config) => { config.env.RETRY_MINUTES = { type: "text", value: "10" }; },
     (config) => { config.env.LLM_MAX_TOKENS = { type: "text", value: "16384" }; },
     (config) => { delete config.env.EMAIL; },
-    (config) => { delete config.env.LOGIN_RATE_LIMITER; },
+    (config) => { config.env.LOGIN_RATE_LIMITER = { type: "rate-limit", namespace: "1001" }; },
+    (config) => { config.env.CONTROL_SESSION_DAYS = { type: "text", value: "7" }; },
+    (config) => { config.env.ACCESS_LOCAL_DEV_MODE = { type: "text", value: "1" }; },
+    (config) => { config.env.ACCESS_LOCAL_JWKS_JSON = { type: "text", value: '{"keys":[]}' }; },
+    (config) => { config.env.ACCESS_AUD.value = "wrong-aud"; },
+    (config) => { config.env.ACCESS_ADMIN_AUD.value = "wrong-admin-aud"; },
     (config) => { delete config.env.AUTOMATION; },
     (config) => { delete config.env.AI; },
     (config) => { delete config.env.ASSETS; },
     (config) => { config.env.ASSETS = { type: "text", value: "bad" }; },
     // Resource binding attributes must not drift either.
     (config) => { config.env.EMAIL.allowedSenderAddresses = ["evil@example.com"]; },
-    (config) => { config.env.LOGIN_RATE_LIMITER.simple.limit = 99999; },
     (config) => { config.env.AUTOMATION.exportName = "Other"; },
     (config) => { config.env.AI.dev = { remote: false }; },
     // Trigger additions/duplicates must be rejected.

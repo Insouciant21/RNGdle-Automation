@@ -163,39 +163,203 @@ test("email() preserves DO rejection reason and falls back to a default reason",
   }
 });
 
-test("fetch() enforces login rate limit (429) and request body cap (413) before reaching the DO", async () => {
-  let doFetches = 0;
+import { deriveCsrfToken, INTERNAL_HEADERS } from "../src/access-auth.js";
+import { createJwtFixture } from "./helpers/access-fixture.js";
+
+test("fetch() verifies Access JWTs for /api/*, enforces Origin+CSRF on writes, and strips client-spoofed internal headers", async () => {
+  const f = await createJwtFixture();
+  const received = [];
+  let rateLimiterTouched = false;
   const env = {
-    LOGIN_RATE_LIMITER: { async limit() { return { success: false }; } },
+    ...f.env,
+    LOGIN_RATE_LIMITER: { async limit() { rateLimiterTouched = true; return { success: false }; } },
     AUTOMATION: {
       getByName() {
-        return { async fetch() { doFetches += 1; return new Response("{}"); } };
+        return {
+          async fetch(request) {
+            received.push({
+              url: request.url,
+              method: request.method,
+              kind: request.headers.get(INTERNAL_HEADERS.kind),
+              csrf: request.headers.get(INTERNAL_HEADERS.csrf),
+              assertionHeader: request.headers.get("cf-access-jwt-assertion"),
+              body: request.method === "GET" || request.method === "HEAD" ? null : await request.text(),
+            });
+            return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } });
+          },
+        };
       },
     },
   };
-  const rateLimited = await worker.fetch(
-    new Request("https://control.example.com/api/auth/login", {
-      method: "POST",
-      body: "{}",
-      headers: { "cf-connecting-ip": "203.0.113.10" },
-    }),
-    env,
-    {},
-  );
-  assert.equal(rateLimited.status, 429);
-  assert.equal(rateLimited.headers.get("cache-control"), "no-store");
-  assert.equal(rateLimited.headers.get("x-content-type-options"), "nosniff");
 
-  const tooLarge = await worker.fetch(
-    new Request("https://control.example.com/api/settings", {
-      method: "PATCH",
-      body: "x".repeat(32_769),
-    }),
-    { ...env, LOGIN_RATE_LIMITER: { async limit() { return { success: true }; } } },
-    {},
-  );
+  // Unauthenticated requests never reach the DO, even when spoofing internal headers.
+  const unauth = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/overview`, {
+    headers: { "x-rngdle-access-kind": "browser", "x-rngdle-csrf-token": "forged" },
+  }), env, {});
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.headers.get("cache-control"), "no-store");
+  assert.equal(received.length, 0);
+
+  const browserToken = await f.browserJwt();
+  const csrf = await deriveCsrfToken(browserToken, f.env.ACCESS_AUD, "user-sub-123");
+
+  // Browser JWT via cookie on GET works and strips assertion/cookie-spoofed internal headers.
+  const getOk = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/overview`, {
+    headers: { cookie: `CF_Authorization=${browserToken}`, "x-rngdle-access-kind": "admin" },
+  }), env, {});
+  assert.equal(getOk.status, 200);
+  assert.equal(received.at(-1).kind, "browser");
+  assert.equal(received.at(-1).assertionHeader, null);
+  assert.equal(csrf.length > 20, true);
+
+  // Browser POST without Origin or without CSRF -> 403, never reaches DO.
+  const before = received.length;
+  const missingOrigin = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/email/send`, {
+    method: "POST", headers: { "cf-access-jwt-assertion": browserToken, "x-csrf-token": csrf }, body: "{}",
+  }), env, {});
+  assert.equal(missingOrigin.status, 403);
+
+  const missingCsrf = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/email/send`, {
+    method: "POST", headers: { "cf-access-jwt-assertion": browserToken, origin: f.env.CONTROL_PUBLIC_URL }, body: "{}",
+  }), env, {});
+  assert.equal(missingCsrf.status, 403);
+
+  const crossOrigin = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/email/send`, {
+    method: "POST", headers: { "cf-access-jwt-assertion": browserToken, origin: "https://evil.example", "x-csrf-token": csrf }, body: "{}",
+  }), env, {});
+  assert.equal(crossOrigin.status, 403);
+  assert.equal(received.length, before);
+
+  const writeOk = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/email/send`, {
+    method: "POST",
+    headers: { "cf-access-jwt-assertion": browserToken, origin: f.env.CONTROL_PUBLIC_URL, "x-csrf-token": csrf, "sec-fetch-site": "same-origin" },
+    body: '{"type":"result"}',
+  }), env, {});
+  assert.equal(writeOk.status, 200);
+  assert.equal(received.at(-1).kind, "browser");
+  assert.equal(received.at(-1).body, '{"type":"result"}');
+
+  // Oversized body rejected with 413 after auth, before reaching DO.
+  const tooLarge = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/settings`, {
+    method: "PATCH",
+    headers: { "cf-access-jwt-assertion": browserToken, origin: f.env.CONTROL_PUBLIC_URL, "x-csrf-token": csrf },
+    body: "x".repeat(32_769),
+  }), env, {});
   assert.equal(tooLarge.status, 413);
-  assert.equal(tooLarge.headers.get("cache-control"), "no-store");
   assert.equal(tooLarge.headers.get("x-content-type-options"), "nosniff");
-  assert.equal(doFetches, 0);
+  assert.equal(received.length, before + 1);
+
+  // Legacy login endpoint and LOGIN_RATE_LIMITER are gone.
+  assert.equal(rateLimiterTouched, false);
+  const legacyLogin = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/api/auth/login`, {
+    method: "POST", headers: { "cf-access-jwt-assertion": browserToken, origin: f.env.CONTROL_PUBLIC_URL, "x-csrf-token": csrf }, body: "{}",
+  }), { ...env, AUTOMATION: { getByName() { return { fetch: async () => Response.json({ message: "Not found" }, { status: 404 }) }; } } }, {});
+  assert.equal(legacyLogin.status, 404);
+});
+
+test("fetch() covers both bare /__admin and /__admin/* with Service Token JWT only", async () => {
+  const f = await createJwtFixture();
+  const seen = [];
+  const env = {
+    ...f.env,
+    AUTOMATION: {
+      getByName() {
+        return {
+          async fetch(request) {
+            seen.push({ url: new URL(request.url).pathname, kind: request.headers.get(INTERNAL_HEADERS.kind) });
+            return new Response("{}", { headers: { "content-type": "application/json" } });
+          },
+        };
+      },
+    },
+  };
+
+  for (const path of ["/__admin", "/__admin/status", "/__admin/pause"]) {
+    const noJwt = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}${path}`, { method: "POST" }), env, {});
+    assert.equal(noJwt.status, 401, `missing jwt ${path}`);
+  }
+  const browserToken = await f.browserJwt();
+  const userOnAdmin = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}/__admin/status`, {
+    headers: { cookie: `CF_Authorization=${browserToken}` },
+  }), env, {});
+  assert.equal(userOnAdmin.status, 401, "browser user cookie cannot authenticate to admin endpoints");
+
+  const adminToken = await f.adminJwt();
+  for (const path of ["/__admin", "/__admin/status"]) {
+    const res = await worker.fetch(new Request(`${f.env.CONTROL_PUBLIC_URL}${path}`, {
+      headers: { "cf-access-jwt-assertion": adminToken },
+    }), env, {});
+    assert.equal(res.status, 200, path);
+  }
+  assert.deepEqual(seen.map((s) => [s.url, s.kind]), [["/__admin", "admin"], ["/__admin/status", "admin"]]);
+});
+
+test("P2 regression: remote JWKS fetch failures return 503 fail-closed through Worker entry (browser + admin), never 401", async () => {
+  const { generateKeyPair, exportJWK, SignJWT } = await import("jose");
+  const vm = await import("node:vm");
+  const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
+  const jwk = { ...await exportJWK(publicKey), kid: "worker-remote-jwks-key", alg: "RS256", use: "sig" };
+  const now = Math.floor(Date.now() / 1000);
+  const makeToken = (aud, extra = {}) => new SignJWT({ type: "app", ...extra })
+    .setProtectedHeader({ alg: "RS256", kid: "worker-remote-jwks-key" })
+    .setIssuer("https://insouciant21.cloudflareaccess.com")
+    .setAudience(aud)
+    .setSubject(extra.common_name ? "" : "user-123")
+    .setIssuedAt(now - 10)
+    .setExpirationTime(now + 3600)
+    .sign(privateKey);
+  const browserToken = await makeToken("prod-aud-test");
+  const adminToken = await makeToken("prod-admin-aud-test", { common_name: "cid.access" });
+
+  let doCalls = 0;
+  const env = {
+    ACCESS_AUD: "prod-aud-test",
+    ACCESS_ADMIN_AUD: "prod-admin-aud-test",
+    CONTROL_PUBLIC_URL: "https://rngdle.moeblue.top",
+    AUTOMATION: { getByName() { return { fetch: async () => { doCalls++; return new Response("{}"); } }; } },
+  };
+
+  const originalFetch = globalThis.fetch;
+  const scenarios = {
+    "cross-realm TypeError": async () => { throw vm.runInNewContext('new TypeError("fetch failed")'); },
+    "network cause ECONNRESET": async () => { const e = new Error("socket hang up"); e.cause = { code: "ECONNRESET" }; throw e; },
+    "JWKS HTTP 500": async () => new Response("Internal Server Error", { status: 500 }),
+    "JWKS HTTP 503": async () => new Response("Service Unavailable", { status: 503 }),
+    "JWKS bad JSON": async () => new Response("{broken", { status: 200, headers: { "content-type": "application/json" } }),
+  };
+  try {
+    for (const [label, impl] of Object.entries(scenarios)) {
+      globalThis.fetch = async (url, init) => {
+        if (String(url).includes("cloudflareaccess.com/cdn-cgi/access/certs")) return impl(url, init);
+        return originalFetch(url, init);
+      };
+      for (const [path, token, method] of [
+        ["/api/overview", browserToken, "GET"],
+        ["/__admin/status", adminToken, "GET"],
+      ]) {
+        // Unique kid suffix per scenario forces cache miss & refresh even if cache were warm.
+        const freshToken = await new SignJWT({ type: "app", ...(token === adminToken ? { common_name: "cid.access" } : {}) })
+          .setProtectedHeader({ alg: "RS256", kid: `kid-${label.replace(/\W+/g, "-")}` })
+          .setIssuer("https://insouciant21.cloudflareaccess.com")
+          .setAudience(token === adminToken ? "prod-admin-aud-test" : "prod-aud-test")
+          .setSubject(token === adminToken ? "" : "user-123")
+          .setIssuedAt(now - 10)
+          .setExpirationTime(now + 3600)
+          .sign(privateKey);
+        void token;
+        const res = await worker.fetch(new Request(`https://rngdle.moeblue.top${path}`, {
+          method,
+          headers: { "cf-access-jwt-assertion": freshToken },
+        }), env, {});
+        const body = await res.json();
+        assert.equal(res.status, 503, `${label} on ${path} must return 503, got ${res.status}: ${JSON.stringify(body)}`);
+        assert.equal(body.code, "jwks_unavailable", `${label} on ${path} code`);
+        assert.equal(res.headers.get("cache-control"), "no-store");
+      }
+      void browserToken;
+    }
+    assert.equal(doCalls, 0, "fail-closed requests must never reach the Durable Object");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

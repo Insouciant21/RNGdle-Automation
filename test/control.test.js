@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { AutomationService } from "../src/cloud/service.js";
+import { INTERNAL_HEADERS } from "../src/access-auth.js";
 import { configToEnv } from "../src/cloud/config.js";
 import { AuthenticationRequiredError } from "../src/rngdle.js";
 import { MemoryStorage, fixtureConfig, bundle } from "./helpers/cloud-fixture.js";
+import { serviceAdminHeaders, serviceBrowserHeaders, TEST_CSRF } from "./helpers/access-fixture.js";
 
 async function setup() {
   const storage = new MemoryStorage();
   const sent = [];
   const service = new AutomationService(storage, {
-    ...configToEnv(fixtureConfig), CONTROL_PASSWORD: "control-test-password", CONTROL_PUBLIC_URL: "https://control.example.com", ADMIN_TOKEN: "private-admin-token",
+    ...configToEnv(fixtureConfig), CONTROL_PUBLIC_URL: "https://control.example.com",
   }, {
     sendRoll: async (_config, date, result) => { sent.push({ type: "result", date, number: result.number }); },
     sendAuthentication: async () => { sent.push({ type: "authentication" }); },
@@ -21,13 +23,10 @@ async function setup() {
     result: { number: 123456, earnedEp: 42, totalEp: 900, badges: [] },
   };
   assert.equal((await request("/__admin/import", {
-    method: "POST", headers: { Authorization: "Bearer private-admin-token" }, body: JSON.stringify(data),
+    method: "POST", headers: serviceAdminHeaders(), body: JSON.stringify(data),
   })).status, 200);
-  const login = await request("/api/auth/login", { method: "POST", body: JSON.stringify({ password: "control-test-password" }) });
-  const cookie = login.headers.get("set-cookie").split(";")[0];
-  const { csrfToken } = await login.json();
   const authorized = (path, options = {}) => request(path, {
-    ...options, headers: { Cookie: cookie, "X-CSRF-Token": csrfToken, ...options.headers },
+    ...options, headers: { ...serviceBrowserHeaders({ method: options.method ?? "GET", origin: "https://control.example.com", ...options.headers }), ...options.headers },
   });
   return { request, authorized, sent };
 }
@@ -93,7 +92,7 @@ test("Control achievements refresh validates CSRF and input and updates day snap
   const storage = new MemoryStorage();
   const serviceSent = [];
   const service = new AutomationService(storage, {
-    ...configToEnv(fixtureConfig), CONTROL_PASSWORD: "control-test-password", CONTROL_PUBLIC_URL: "https://control.example.com", ADMIN_TOKEN: "private-admin-token",
+    ...configToEnv(fixtureConfig), CONTROL_PUBLIC_URL: "https://control.example.com",
   }, {
     fetchAchievements: async () => snapshot,
     sendRoll: async (_config, date, result, options) => { serviceSent.push({ date, number: result.number, achievements: options?.achievements ?? null }); },
@@ -104,12 +103,9 @@ test("Control achievements refresh validates CSRF and input and updates day snap
     status: "success", emailSentAt: "2026-10-18T00:05:00Z",
     result: { number: 123456, earnedEp: 42, totalEp: 900, badges: [], poem: "saved" },
   };
-  await rawRequest("/__admin/import", { method: "POST", headers: { Authorization: "Bearer private-admin-token" }, body: JSON.stringify(data) });
-  const login = await rawRequest("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: "control-test-password" }) });
-  const cookie = login.headers.get("set-cookie").split(";")[0];
-  const { csrfToken } = await login.json();
+  await rawRequest("/__admin/import", { method: "POST", headers: serviceAdminHeaders(), body: JSON.stringify(data) });
   const call = (path, options = {}) => rawRequest(path, {
-    ...options, headers: { Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json", ...options.headers },
+    ...options, headers: { ...serviceBrowserHeaders({ method: options.method ?? "GET" }), "Content-Type": "application/json", ...options.headers },
   });
   const beforePreview = await (await call("/preview/email?type=result")).text();
   assert.doesNotMatch(beforePreview, /Achievements/);
@@ -130,12 +126,12 @@ test("Control achievements refresh validates CSRF and input and updates day snap
   // Expired session on manual refresh must never write meta.authenticated = false.
   await service.storage.put("meta", { paused: false, authenticated: true });
   const failingService = new AutomationService(service.storage, {
-    ...configToEnv(fixtureConfig), CONTROL_PASSWORD: "control-test-password", CONTROL_PUBLIC_URL: "https://control.example.com",
+    ...configToEnv(fixtureConfig), CONTROL_PUBLIC_URL: "https://control.example.com",
   }, {
     fetchAchievements: async () => { throw new AuthenticationRequiredError(); },
   });
   const failedRefresh = await failingService.fetch(new Request("https://control.example.com/api/achievements/refresh", {
-    method: "POST", headers: { Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json" }, body: "{}",
+    method: "POST", headers: { ...serviceBrowserHeaders({ method: "POST" }), "Content-Type": "application/json" }, body: "{}",
   }));
   assert.equal(failedRefresh.status, 502);
   assert.equal((await service.storage.get("meta")).authenticated, true);
@@ -158,4 +154,35 @@ test("Worker authentication links and email requests reject invalid input", asyn
   }
   assert.equal((await authorized("/api/email/send", { method: "POST", body: JSON.stringify({ date: "2000-01-01" }) })).status, 404);
   assert.deepEqual(sent, []);
+});
+
+test("CSRF mismatch returns 403 with code invalid_csrf (so client can show non-destructive stale-session recovery)", async () => {
+  const { request, authorized } = await setup();
+  // Wrong x-csrf-token relative to session's internal expected CSRF header.
+  const mismatch = await authorized("/api/settings", {
+    method: "PATCH",
+    headers: {
+      ...serviceBrowserHeaders({ method: "PATCH", origin: "https://control.example.com" }),
+      "x-csrf-token": "stale-csrf-token",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ POEM_ENABLED: false }),
+  });
+  assert.equal(mismatch.status, 403);
+  const body = await mismatch.json();
+  assert.equal(body.code, "invalid_csrf");
+
+  // Missing internal CSRF header is also rejected with code invalid_csrf.
+  const missingInternal = await request("/api/settings", {
+    method: "PATCH",
+    headers: {
+      [INTERNAL_HEADERS.kind]: "browser",
+      "x-csrf-token": "some-token",
+      Origin: "https://control.example.com",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ POEM_ENABLED: false }),
+  });
+  assert.equal(missingInternal.status, 403);
+  assert.equal((await missingInternal.json()).code, "invalid_csrf");
 });
