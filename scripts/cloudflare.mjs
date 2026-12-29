@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import { parseEnv } from "node:util";
 import { spawnSync } from "node:child_process";
 import { workerConfig, configToEnv, splitWorkerBindings } from "../src/cloud/config.js";
+import { PITR_CONFIRM_PHRASE } from "../src/cloud/pitr.js";
 
 const [command, ...args] = process.argv.slice(2);
 const credentialsPath = process.env.ADMIN_CREDENTIALS ?? "data/cloudflare-admin.json";
@@ -123,7 +124,7 @@ async function endpoint(action, method = "GET", payload) {
   } catch (error) {
     // Never echo raw fetch/header exception messages that might include request header values.
     const code = error?.cause?.code ?? error?.code ?? "network error";
-    throw new Error(`Admin endpoint request failed (${code})`);
+    throw Object.assign(new Error(`Admin endpoint request failed (${code})`), { isNetworkError: true });
   }
   const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
   if (response.status >= 300 && response.status < 400) {
@@ -144,13 +145,113 @@ async function endpoint(action, method = "GET", payload) {
   const looksHtml = contentType.includes("text/html") || /^\s*<!doctype html|^\s*<html/i.test(text);
   if (!contentType.includes("application/json") || looksHtml) {
     const snippet = text.replace(/\s+/g, " ").slice(0, 200);
-    throw new Error(`Expected JSON from admin endpoint, got ${contentType || "unknown content-type"} (HTTP ${response.status}): ${snippet}`);
+    throw Object.assign(new Error(`Expected JSON from admin endpoint, got ${contentType || "unknown content-type"} (HTTP ${response.status}): ${snippet}`), {
+      // Only non-JSON 5xx responses may indicate a restarted/aborted DO session.
+      pitrUncertain: !response.ok && response.status >= 500,
+      httpStatus: response.status,
+    });
   }
   let result;
   try { result = JSON.parse(text); }
   catch { throw new Error(`Invalid JSON from admin endpoint (HTTP ${response.status})`); }
-  if (!response.ok) throw new Error(result?.message ?? `HTTP ${response.status}`);
+  if (!response.ok) {
+    throw Object.assign(new Error(result?.message ?? `HTTP ${response.status}`), {
+      httpStatus: response.status,
+      code: result?.code ?? null,
+      // Known structured server errors (code present, or 4xx) are explicit
+      // rejections and must NEVER be retried/polled as a restore completion.
+      pitrUncertain: response.status >= 500 && !result?.code,
+    });
+  }
   return result;
+}
+
+// Flag helpers for PITR CLI commands. Never include secret header values in errors.
+function flagValue(flagName) {
+  const idx = args.indexOf(flagName);
+  if (idx === -1) return undefined;
+  const value = args[idx + 1];
+  if (!value || value.startsWith("--")) throw new Error(`${flagName} requires a value`);
+  return value;
+}
+
+function looksLikeTimestampInput(value) {
+  if (typeof value !== "string" || !value) return false;
+  if (/^\d{10,}$/.test(value.trim())) return true; // epoch ms/s digits
+  return /T\d{2}:\d{2}/.test(value) && Number.isFinite(Date.parse(value));
+}
+
+async function runPitrMutation(command) {
+  const positionals = args.filter((arg, index) => {
+    if (arg.startsWith("--")) return false;
+    const prev = args[index - 1];
+    if (prev && ["--bookmark", "--timestamp", "--operation-id", "--poll-attempts", "--poll-interval-ms"].includes(prev)) return false;
+    return true;
+  });
+
+  const operationId = flagValue("--operation-id") ?? crypto.randomUUID();
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(operationId)) {
+    throw new Error("--operation-id must be 8-64 alphanumeric, underscore, or hyphen characters");
+  }
+
+  const payload = { confirm: PITR_CONFIRM_PHRASE, operationId };
+  let route;
+  if (command === "pitr-undo") {
+    route = "pitr/undo";
+  } else {
+    route = "pitr/restore";
+    const bookmarkFlag = flagValue("--bookmark");
+    const timestampFlag = flagValue("--timestamp");
+    if (bookmarkFlag && timestampFlag) throw new Error("Provide either --bookmark or --timestamp, not both");
+    if (bookmarkFlag) payload.bookmark = bookmarkFlag;
+    else if (timestampFlag) payload.timestamp = timestampFlag;
+    else if (positionals[0]) {
+      if (looksLikeTimestampInput(positionals[0])) payload.timestamp = positionals[0];
+      else payload.bookmark = positionals[0];
+    } else {
+      throw new Error("Usage: pnpm cloudflare pitr-restore <bookmark|timestamp> [--bookmark <bm> | --timestamp <iso-or-ms>] [--operation-id <id>]");
+    }
+  }
+
+  const pollAttemptsRaw = Number(flagValue("--poll-attempts") ?? process.env.PITR_POLL_ATTEMPTS ?? 30);
+  const pollIntervalRaw = Number(flagValue("--poll-interval-ms") ?? process.env.PITR_POLL_INTERVAL_MS ?? 2000);
+  const pollAttempts = Number.isFinite(pollAttemptsRaw) && pollAttemptsRaw >= 1 ? Math.min(600, Math.floor(pollAttemptsRaw)) : 30;
+  const pollIntervalMs = Number.isFinite(pollIntervalRaw) && pollIntervalRaw >= 0 ? Math.min(30_000, Math.floor(pollIntervalRaw)) : 2000;
+
+  const matchesExpected = (status) =>
+    Boolean(status) &&
+    status.operationId === operationId &&
+    status.phase === "restored_paused" &&
+    status.paused === true;
+
+  let result;
+  try {
+    result = await endpoint(route, "POST", payload);
+  } catch (error) {
+    // A restart caused by DO ctx.abort() interrupts the HTTP response: only
+    // retry-poll on connection resets / network failures / non-structured 5xx.
+    if (!error?.isNetworkError && !error?.pitrUncertain) throw error;
+    console.error(`Connection interrupted after requesting ${command} (expected during DO session abort); polling pitr-status for operation ${operationId}...`);
+    for (let attempt = 1; attempt <= pollAttempts; attempt++) {
+      if (pollIntervalMs > 0) await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      let status = null;
+      try {
+        status = await endpoint("pitr/status", "GET");
+      } catch {
+        continue; // transient DO restart / unavailable; keep bounded polling
+      }
+      if (matchesExpected(status)) {
+        console.log(JSON.stringify({ confirmed: true, operationId, via: "status-polling", status }, null, 2));
+        return;
+      }
+      if (status && !status.guardActive && !status.guardUnavailable && status.phase === null) {
+        throw new Error(`PITR guard disappeared before operation ${operationId} was confirmed restored_paused; last status: ${JSON.stringify(status)}`);
+      }
+    }
+    throw new Error(`Did not observe phase "restored_paused" and paused=true for operation ${operationId} within ${pollAttempts} status polls; inspect with \`pnpm run cloudflare pitr-status\` before clearing the guard`);
+  }
+
+  console.log(JSON.stringify({ ...result, operationId }, null, 2));
 }
 
 if (command === "init") {
@@ -212,6 +313,14 @@ if (command === "init") {
   console.log(JSON.stringify(await endpoint("import", "POST", await read(positionals[0]))));
 } else if (["status", "pause", "resume"].includes(command)) {
   console.log(JSON.stringify(await endpoint(command, command === "status" ? "GET" : "POST"), null, 2));
+} else if (command === "pitr-status") {
+  console.log(JSON.stringify(await endpoint("pitr/status", "GET"), null, 2));
+} else if (command === "pitr-bookmark") {
+  console.log(JSON.stringify(await endpoint("pitr/bookmark", "GET"), null, 2));
+} else if (command === "pitr-clear-guard") {
+  console.log(JSON.stringify(await endpoint("pitr/clear-guard", "POST", {}), null, 2));
+} else if (command === "pitr-restore" || command === "pitr-undo") {
+  await runPitrMutation(command);
 } else if (command === "verify") {
   const positionals = args.filter((arg) => arg !== "--no-bearer" && arg !== "--bearer");
   if (!positionals[0]) throw new Error("Usage: pnpm cloudflare verify <email-binding|rngdle|poem|email>");
@@ -223,6 +332,6 @@ if (command === "init") {
   await privateFile(destination, data);
   console.log(JSON.stringify({ file: destination, days: Object.keys(data.state.days).length }));
 } else {
-  console.log("Commands: init <url>, secrets [config-or-backup.json] [--local] [--merge-local-vars], origin <url>, import <backup.json> [--bearer], status, pause, resume, verify <email-binding|rngdle|poem|email> [--bearer], backup [file] [--bearer]");
+  console.log("Commands: init <url>, secrets [config-or-backup.json] [--local] [--merge-local-vars], origin <url>, import <backup.json> [--bearer], status, pause, resume, verify <email-binding|rngdle|poem|email> [--bearer], backup [file] [--bearer], pitr-bookmark, pitr-status, pitr-restore <bookmark|timestamp> [--bookmark <bm> | --timestamp <iso-or-ms>] [--operation-id <id>], pitr-undo [--operation-id <id>], pitr-clear-guard");
   process.exitCode = command ? 1 : 0;
 }

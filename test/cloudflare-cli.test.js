@@ -436,3 +436,139 @@ test("P3 regression: origin creates credentials file from scratch; --bearer work
   assert.equal(ver.status, 0, ver.stderr);
   assert.equal(mock.requests[1].body, JSON.stringify({ type: "email-binding" }));
 });
+
+test("CLI PITR commands build exact requests, enforce confirmation, and poll status after abort connection reset", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-pitr-cli-test-"));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const accessFile = path.join(directory, "access.json");
+  await writePrivate(accessFile, { clientId: "cid.access", clientSecret: "synthetic-pitr-secret" });
+
+  let restoreMode = "network-abort-then-poll"; // also: text500-abort-then-poll, explicit-409, never-completes
+  const VALID_BM = "00000001-00000002-a1b2c3d4e5f6a7b8c9d0e1f2";
+  const mock = await startMockAdmin(context, (req, res) => {
+    const lastReq = mock.requests[mock.requests.length - 1];
+    const url = new URL(lastReq.url, "http://localhost");
+    const parsedBody = lastReq.body ? JSON.parse(lastReq.body) : {};
+
+    if (url.pathname === "/__admin/pitr/bookmark" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ bookmark: VALID_BM, objectId: "obj123" }));
+      return;
+    }
+    if (url.pathname === "/__admin/pitr/status" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (restoreMode === "network-abort-then-poll" || restoreMode === "text500-abort-then-poll") {
+        // First 2 status polls: still running/not yet restarted; third poll: restored_paused!
+        res.end(JSON.stringify(mock._pollCount++ < 2
+          ? { operationId: mock._expectedOpId, phase: "armed", paused: true, guardActive: true, guardUnavailable: false }
+          : { operationId: mock._expectedOpId, phase: "restored_paused", paused: true, guardActive: true, guardUnavailable: false }));
+        return;
+      }
+      if (restoreMode === "never-completes") {
+        res.end(JSON.stringify({ operationId: mock._expectedOpId, phase: "armed", paused: true, guardActive: true, guardUnavailable: false }));
+        return;
+      }
+      res.end(JSON.stringify({ operationId: null, phase: null, paused: false, guardActive: false }));
+      return;
+    }
+    if (url.pathname === "/__admin/pitr/clear-guard" && req.method === "POST") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ cleared: true, guard: null, paused: true }));
+      return;
+    }
+    if (url.pathname === "/__admin/pitr/undo" || url.pathname === "/__admin/pitr/restore") {
+      mock._expectedOpId = parsedBody.operationId;
+      mock._pollCount = 0;
+      if (restoreMode === "explicit-409") {
+        res.writeHead(409, { "content-type": "application/json" });
+        res.end(JSON.stringify({ message: "A PITR guard is already active", code: "pitr_guard_active" }));
+        return;
+      }
+      if (restoreMode === "network-abort-then-poll" || restoreMode === "never-completes") {
+        // Simulate DO session abort resetting socket before HTTP response
+        req.socket.destroy();
+        return;
+      }
+      if (restoreMode === "text500-abort-then-poll") {
+        // Exact response format produced by local workerd on ctx.abort()
+        res.writeHead(500, { "content-type": "text/plain;charset=UTF-8" });
+        res.end("Error: PITR restore requested");
+        return;
+      }
+      res.writeHead(202, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, operationId: parsedBody.operationId }));
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ message: "not found" }));
+  });
+
+  const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
+  const env = {
+    PATH: process.env.PATH,
+    ACCESS_CLIENT_CREDENTIALS: accessFile,
+    ADMIN_ORIGIN: mock.origin,
+    PITR_POLL_INTERVAL_MS: "20",
+    PITR_POLL_ATTEMPTS: "8",
+  };
+  const run = (...args) => runCli(script, args, { cwd: directory, env });
+
+  // pitr-bookmark
+  const bm = await run("pitr-bookmark");
+  assert.equal(bm.status, 0, bm.stderr);
+  assert.equal(JSON.parse(bm.stdout).bookmark, VALID_BM);
+
+  // pitr-restore via positional bookmark + explicit operationId -> network abort -> polls status -> confirmed success
+  const restoreOk = await run("pitr-restore", VALID_BM, "--operation-id", "op_cli_restore_01");
+  assert.equal(restoreOk.status, 0, restoreOk.stderr);
+  assert.doesNotMatch(restoreOk.stdout + restoreOk.stderr, /synthetic-pitr-secret/);
+  assert.equal(JSON.parse(restoreOk.stdout).confirmed, true);
+  assert.equal(JSON.parse(restoreOk.stdout).status.phase, "restored_paused");
+
+  const postReq = mock.requests.find((r) => r.url === "/__admin/pitr/restore");
+  assert.ok(postReq);
+  assert.equal(postReq.method, "POST");
+  assert.deepEqual(JSON.parse(postReq.body), { confirm: "RESTORE", operationId: "op_cli_restore_01", bookmark: VALID_BM });
+  assert.equal(postReq.headers["cf-access-client-secret"], "synthetic-pitr-secret");
+
+  // Explicit 409 must NOT poll and must fail non-zero quickly
+  restoreMode = "explicit-409";
+  const reqBefore = mock.requests.length;
+  const conflict = await run("pitr-restore", "--timestamp", "2026-10-18T01:00:00Z", "--operation-id", "op_cli_conflict_1");
+  assert.notEqual(conflict.status, 0);
+  assert.match(conflict.stderr, /already active/);
+  assert.doesNotMatch(conflict.stderr, /synthetic-pitr-secret/);
+  const afterConflictReqs = mock.requests.slice(reqBefore);
+  assert.equal(afterConflictReqs.length, 1, "explicit 409 must not trigger any pitr-status polling");
+  assert.deepEqual(JSON.parse(afterConflictReqs[0].body), {
+    confirm: "RESTORE", operationId: "op_cli_conflict_1", timestamp: "2026-10-18T01:00:00Z",
+  });
+
+  // Never completes -> bounded poll then non-zero error (never false success)
+  restoreMode = "never-completes";
+  const timeoutPoll = await run("pitr-undo", "--operation-id", "op_cli_undo_never1", "--poll-attempts", "3");
+  assert.notEqual(timeoutPoll.status, 0);
+  assert.match(timeoutPoll.stderr, /Did not observe phase "restored_paused"/);
+
+  // pitr-undo success after socket reset + poll
+  restoreMode = "network-abort-then-poll";
+  const undoOk = await run("pitr-undo", "--operation-id", "op_cli_undo_ok_01");
+  assert.equal(undoOk.status, 0, undoOk.stderr);
+  assert.equal(JSON.parse(undoOk.stdout).confirmed, true);
+  const undoPost = mock.requests.filter((r) => r.url === "/__admin/pitr/undo").at(-1);
+  assert.deepEqual(JSON.parse(undoPost.body), { confirm: "RESTORE", operationId: "op_cli_undo_ok_01" });
+
+  // text/plain HTTP 500 from workerd ctx.abort() -> polls status and confirms success
+  restoreMode = "text500-abort-then-poll";
+  const text500 = await run("pitr-restore", VALID_BM, "--operation-id", "op_cli_text500_ab");
+  assert.equal(text500.status, 0, text500.stderr);
+  assert.equal(JSON.parse(text500.stdout).confirmed, true);
+
+  // pitr-status & pitr-clear-guard
+  const statusOut = await run("pitr-status");
+  assert.equal(statusOut.status, 0, statusOut.stderr);
+  const clearOut = await run("pitr-clear-guard");
+  assert.equal(clearOut.status, 0, clearOut.stderr);
+  assert.equal(JSON.parse(clearOut.stdout).cleared, true);
+  assert.ok(mock.requests.some((r) => r.url === "/__admin/pitr/clear-guard" && r.method === "POST"));
+});

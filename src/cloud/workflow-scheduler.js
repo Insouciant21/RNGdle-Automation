@@ -133,6 +133,21 @@ export async function wakeDailyWorkflow(workflowBinding, date, reason) {
  */
 export async function runDailyCreateCron(env, now = new Date()) {
   const date = utcDate(now);
+  // Never create a fresh daily workflow instance while PITR guard is active or
+  // cannot be verified (fail-closed). Individual stage execution also checks
+  // the guard on the DO itself.
+  const stub = env?.AUTOMATION?.getByName?.("primary");
+  if (stub && typeof stub.pitrGuardActive === "function") {
+    try {
+      if (await stub.pitrGuardActive()) {
+        log("info", "Daily workflow cron skipped due to active PITR guard", { date });
+        return { date, skipped: true, reason: "pitr-guard" };
+      }
+    } catch {
+      log("warn", "Daily workflow cron skipped: unable to verify guard state", { date });
+      return { date, skipped: true, reason: "guard-snapshot-unavailable" };
+    }
+  }
   const outcome = await ensureDailyWorkflowForDate(env?.DAILY_WORKFLOW, date, { restartFailed: true });
   log("info", "Daily workflow cron create processed", { date, ...outcome });
   return { date, ...outcome };

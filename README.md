@@ -121,7 +121,56 @@ pnpm exec cf durable-objects export \
 注意边界：
 - 该导出读取**冷存储快照与 WAL**，近期提交但尚未落冷存储的写入可能不在导出文件内（可用 `--bookmark` 或 `--timestamp` 指定历史点）；若数据库重建不完整，CLI 仍可能写出 `.sqlite` 文件并返回 `incomplete: true`，自动化场景需检查返回结果。
 - Cloudflare **没有提供把这个 `.sqlite` 文件直接导入回 DO 的官方接口**；因此 SQLite 导出定位为单实例全库快照留存与离线检查。跨 Worker/跨账号迁移与部署前备份门禁仍使用上面的 JSON `backup` / `import`。
-- 平台自带的 Durable Object Point-in-Time Recovery（30 天内 bookmark 恢复）属于原地覆盖操作，涉及恢复后任务重跑和邮件重复发送风险，本项目不提供一键恢复命令。
+- 平台自带的 Durable Object Point-in-Time Recovery（PITR，30 天内）会原地回滚 `"primary"` DO 的 SQLite 数据库（不修改其他 DO），若不做保护会面临回滚后旧闹钟/旧任务重跑、重复发邮件的风险。本项目提供了带**独立保护 DO** 的安全恢复协议（见下节）。
+
+### Durable Object PITR 安全恢复、撤销与独立保护 DO
+
+平台 PITR 只支持在**下一次 Durable Object 会话启动时**执行（`ctx.storage.onNextSessionRestoreBookmark(bookmark)` 设置恢复目标并返回一个 `undoBookmark` 撤销书签，随后需要结束当前会话以触发恢复）。本项目使用同一 `Automation` 类下的**独立命名实例 `"pitr-guard"`** 存储恢复保护记录（它位于独立的 SQLite 数据库中，**不会被恢复 `"primary"` 的回滚操作覆盖**）：
+
+- **Guard DO 严格隔离**：`src/worker.js` 通过 `ctx.id.equals(env.AUTOMATION.idFromName("pitr-guard"))` 识别 guard 实例。Guard 实例**不实例化 `AutomationService`**（不建业务表、不跑任务、不设闹钟），只暴露 3 个窄 RPC（`pitrGuardRead` / `pitrGuardWrite` / `pitrGuardClear`）读写 `ctx.storage` KV 中的保护记录；其 `fetch` / `alarm` / 业务 RPC 一律拒绝执行。`src/worker.js` 的 HTTP 路由**只把外部请求转发给 `"primary"`**，永不把外部 HTTP 请求发给 guard 实例；`/__admin/pitr/*` 在 Worker 层要求 Access **Service Token** JWT（`kind === "admin"`，浏览器用户 JWT 会被 403 拒绝），在 DO 内还会二次检查 `x-rngdle-access-kind === "admin"`。
+
+- **启动守卫与 Fail-Closed（故障关闭）保护**：
+  - `"primary"` 构造函数在 `ctx.blockConcurrencyWhile(...)` 中读取 guard DO：
+    - 若存在 guard 记录 → 强制 `meta.paused = true`、`storage.deleteAlarm()`，并将 `preparing` / `armed` 阶段收敛为 `phase: "restored_paused"` 写回 guard DO（标明恢复会话已启动且保持暂停）；
+    - 若读取 guard DO 失败/超时 → 内存标记 `guardUnavailable = true`（fail-closed），尽力强制 `paused = true` 并清除 DO Alarm。
+  - 只要 guard 记录存在**或** guard 读取不可达，以下所有副作用入口全部被阻断（抛带 `code` 的错误：guard 活跃时 `409 pitr_guard_active`，guard 不可达时 `503 pitr_guard_unavailable`）：工作流阶段执行（`runWorkflowStageStep` / `executeDueWorkflow`）、回赞（`tickReturnLikes` / `schedule` / `alarm`）、收信 magic link 登录（`processInboundEmail` / `authenticateLink`）、所有非只读 `/api/*`（`PATCH /api/settings`、`POST /api/email/send`、`POST /api/achievements/refresh`、`POST /api/auth-link`）、`/__admin/import`、`/__admin/verify`，以及 `resume`（`/__admin/resume` 返回 409；`pause` 仍允许）。
+  - 调度层面同样受保护：`readWorkflowState` 在 guard 激活期间返回 `action: "wait"`（`timeoutMs` 60 秒，已有 `DailyWorkflow` 实例安静等待而不是报错或误报 `complete`）；`workflowWatchdogSnapshot` 返回 `ensureWorkflow: false`；`0 1 * * *` 每日创建实例的 cron 在创建前先调用 `pitrGuardActive()`，为真或查询失败时直接跳过创建。只读接口（`status`、`export`、`GET /api/*`、`pitr-status`）仍可读取以便人工核对数据。
+
+- **安全恢复时序（`PitCoordinator.performPlan`）**（在 `exclusive` 串行队列内执行）：
+  1. 校验 `confirm: "RESTORE"` 与目标参数（`bookmark` 与 `timestamp` 二选一；`bookmark` 必须是非全零、非占位的合法字符串；`timestamp` 支持 ISO-8601 或毫秒时间戳并转为 `new Date(ms)` 传给 `getBookmarkForTime`）；支持可选的 `operationId`（8–64 位字母数字/下划线/连字符，缺省自动生成 UUID）。
+  2. 幂等与冲突检查：若 guard 中已有**相同 `operationId`** 且 `phase === "restored_paused"`，直接返回 `alreadyApplied: true`（**不重新恢复、不重新 abort**）；若已有**不同 `operationId`** 的 guard 记录，新 `restore` 一律返回 `409`（提示先 `pitr-clear-guard` 或用 `pitr-undo`）。同 `operationId` 处于 `preparing`/`armed` 的未完成重试会沿用 guard 中原始 `targetBookmark` / `preRestoreBookmark` 继续安全执行。
+  3. 在写 guard 之前先解析目标 bookmark（timestamp 查询后端不支持 PITR、时间超出 30 天保留期或返回无效书签时**立即返回 400/501**，此时 guard 未激活，业务不被误锁）。
+  4. **先写 guard DO（`phase: "preparing"`）**：包含 `operationId`、`mode`、`targetObjectId`（primary 十六进制 ID）、`requestedAt`、`targetBookmark`、尽力获取的 `preRestoreBookmark`。写失败则不进行后续步骤。
+  5. 将 primary `meta.paused = true` 并 `deleteAlarm()`。
+  6. 调用 `ctx.storage.onNextSessionRestoreBookmark(targetBookmark)` 取得返回的 `undoBookmark`：
+     - 若后端抛“不支持 point-in-time recovery”（例如**本地 Miniflare/workerd 本地存储**）→ 自动清理刚写入的 guard 记录并返回 **HTTP 501 `pitr_unsupported`**（保持业务暂停，**不会把操作员锁死在 guard 中，也不会 abort**）；
+     - 若发生其他未知错误 → **保留 guard** 继续 fail-closed 保护并返回 503。
+  7. 将 `{ undoBookmark, phase: "armed" }` 持久化到 guard DO（带有限重试）。若重试全部失败，**绝不调用 `ctx.abort()`**（避免没有持久化 `undoBookmark` 的裸奔恢复），guard 保持激活并返回 503。
+  8. 全部就绪后调用 `this.ctx.abort("PITR restore requested", { retryAlarm: false })`。这会立即终止当前 DO 会话（客户端会看到连接中断或 HTTP 5xx），下一次会话启动时平台执行 PITR 回滚，同时构造函数 `blockConcurrencyWhile` 读到独立 guard DO 中的记录，再次强制 `paused = true`、清闹钟并将 phase 推进到 `restored_paused`（`blockConcurrencyWhile` 保证在第一笔业务请求进入前完成）。
+  - 撤销（`pitr-undo`）使用**同一协议**，目标书签取 guard 记录中的 `undoBookmark || preRestoreBookmark`；不带 guard 记录或两个书签均不可用时返回 `409 pitr_undo_unavailable`。
+  - 解除保护（`pitr-clear-guard`）：先确保 `meta.paused = true` 并清除闹钟，然后删除 guard DO 记录，**业务仍保持 `paused = true`**（绝不自动恢复任务）；操作员核对恢复结果无误后再显式执行 `pnpm run cloudflare resume` 重新启用调度。
+
+- **CLI 命令与重连确认**（通过 Access Service Token 鉴权）：
+  ```bash
+  # 只读检查（生产验收只用这两条只读命令）：
+  pnpm run cloudflare pitr-bookmark
+  pnpm run cloudflare pitr-status
+
+  # 执行恢复（生产真实恢复属破坏性原地覆盖操作，需人工明确决策）：
+  pnpm run cloudflare pitr-restore <bookmark> [--operation-id <id>]
+  pnpm run cloudflare pitr-restore --timestamp "2026-12-29T01:00:00Z"
+  # 位置参数带 'T' ISO 时间或纯长数字毫秒会自动识别为 timestamp；也可用 --bookmark / --timestamp 显式指定
+
+  # 撤销最近一次恢复（回到撤销前记录的书签）：
+  pnpm run cloudflare pitr-undo [--operation-id <id>]
+
+  # 核对无误后解除保护（仍保持 paused），确认后再手动 resume：
+  pnpm run cloudflare pitr-clear-guard
+  pnpm run cloudflare resume
+  ```
+  - CLI 会为每次 `pitr-restore` / `pitr-undo` 生成 `operationId` 并发送 `confirm: "RESTORE"`。若请求返回明确的 JSON 4xx 或带结构化 `code` 的 5xx（如 `pitr_guard_active` 409、`pitr_unsupported` 501、`pitr_guard_persist_failed` 503），CLI **立即报错退出**，不会重试或误报成功。
+  - 若请求因 `ctx.abort()` 导致连接重置、网络错误或返回非 JSON 的 5xx 页面（DO 重启期间的正常表现），CLI 会打印提示并在有界次数内轮询 `pitr/status`（默认 30 次 × 2 秒，可用 `--poll-attempts` / `--poll-interval-ms` 或 `PITR_POLL_ATTEMPTS` / `PITR_POLL_INTERVAL_MS` 调整），**仅当 `operationId` 匹配、`phase === "restored_paused"` 且 `paused === true` 同时满足时**才输出 `confirmed: true` 并退出码 0；超时未达成则退出码非 0 并提示人工检查 `pitr-status`，绝不把连接中断本身当作恢复成功。
+  - **本地开发限制**：本地 workerd/Miniflare 的 SQLite 后端不实现 PITR journal，因此本地调用 `pitr-bookmark` 返回 501 `pitr_unsupported`，调用 `pitr-restore` 返回 501 且自动清理 guard 保持暂停。本 PR 的生产验收**只做只读检查（`pitr-bookmark` / `pitr-status`），严禁在生产 `"primary"` 上执行真实恢复**。
 
 ## 配置与安全
 

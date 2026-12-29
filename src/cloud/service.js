@@ -14,6 +14,7 @@ import { createCloudStore } from "./store.js";
 import { defaultDayRecord, determineWorkflowStage, notifyAuthenticationRequired, runWorkflowStep, isTerminalDay } from "./workflow.js";
 import { createReturnLikeState, isReturnLikeState, processReturnLikes } from "../rngdle-likes.js";
 import { parseInboundAuthEmail } from "../inbound-auth.js";
+import { PitError, parseRestoreRequest } from "./pitr.js";
 import {
   SETTINGS_STORAGE_KEY,
   sanitizeStoredOverrides,
@@ -72,6 +73,21 @@ export class AutomationService {
     this.env = env;
     this.dependencies = dependencies;
     this.pending = Promise.resolve();
+    this.pit = dependencies.pit ?? null;
+  }
+
+  async guardSnapshot() {
+    if (!this.pit) return { enabled: false, active: false, unavailable: false, blocked: false, record: null };
+    return this.pit.snapshot();
+  }
+
+  async assertGuardClear() {
+    if (this.pit) await this.pit.assertSideEffectsAllowed();
+  }
+
+  requirePit() {
+    if (!this.pit) throw new PitError("PITR management is unavailable on this service instance", 503, "pitr_guard_unavailable");
+    return this.pit;
   }
 
   exclusive(operation) {
@@ -91,7 +107,11 @@ export class AutomationService {
   }
 
   now() { return this.dependencies.now?.() ?? new Date(); }
-  async meta() { return (await this.storage.get("meta")) ?? { paused: true }; }
+  async meta() {
+    const meta = (await this.storage.get("meta")) ?? { paused: true };
+    if (this.pit?.guardUnavailable && !meta.paused) return { ...meta, paused: true, pitrGuardPaused: true };
+    return meta;
+  }
   async state() { return this.storage.listDays(); }
   async day(date) { return (await this.storage.getDay(date)) ?? null; }
   async readOverrides(store = this.storage) { return sanitizeStoredOverrides(await store.get(SETTINGS_STORAGE_KEY)); }
@@ -110,6 +130,7 @@ export class AutomationService {
   // Short storage transaction; does NOT hold `exclusive` so Settings saves are
   // never blocked behind a multi-minute AI poem generation.
   async updateSettings(patch) {
+    await this.assertGuardClear();
     const currentOverrides = await this.readOverrides();
     const nextOverrides = applySettingsPatch(currentOverrides, patch);
     const previousConfig = await workerConfig(this.env, this.storage, currentOverrides);
@@ -149,6 +170,8 @@ export class AutomationService {
   // driven by DailyWorkflow instances (readWorkflowState / runWorkflowStageStep),
   // never by DO alarms — avoiding dual-engine duplicate execution.
   async schedule() {
+    const guard = await this.guardSnapshot();
+    if (guard.blocked) return this.storage.deleteAlarm();
     const meta = await this.meta();
     if (meta.paused || meta.authenticated === false) return this.storage.deleteAlarm();
     let config;
@@ -197,6 +220,10 @@ export class AutomationService {
 
   async workflowWatchdogSnapshot(date) {
     assertDayDate(date);
+    const guard = await this.guardSnapshot();
+    if (guard.blocked) {
+      return { ensureWorkflow: false, paused: true, pitrGuard: true, guardUnavailable: guard.unavailable };
+    }
     const meta = await this.meta();
     const now = this.now();
     let scheduleTime = "01:00";
@@ -204,11 +231,16 @@ export class AutomationService {
     const due = now.getTime() >= Date.parse(`${date}T${scheduleTime}:00Z`);
     const day = await this.day(date);
     const ensureWorkflow = !meta.paused && meta.authenticated !== false && due && !isTerminalDay(day);
-    return { ensureWorkflow, paused: Boolean(meta.paused) };
+    return { ensureWorkflow, paused: Boolean(meta.paused), pitrGuard: false };
   }
 
   async ensureLikesAlarm() {
     return this.schedule();
+  }
+
+  async pitrGuardActive() {
+    const guard = await this.guardSnapshot();
+    return Boolean(guard.blocked);
   }
 
   async returnLikes(config, now = this.now()) {
@@ -244,6 +276,7 @@ export class AutomationService {
 
   // Internal step runner — caller MUST hold `exclusive`.
   async executeDueWorkflowUnlocked(date, options = {}) {
+    await this.assertGuardClear();
     const meta = await this.meta();
     if (meta.paused || meta.authenticated === false) return { executed: false, reason: "paused-or-unauthenticated" };
     let config;
@@ -305,6 +338,12 @@ export class AutomationService {
 
   async readWorkflowState(date) {
     assertDayDate(date);
+    const guard = await this.guardSnapshot();
+    if (guard.blocked) {
+      const config = await this.config().catch(() => null);
+      const stage = config ? determineWorkflowStage(await this.day(date), config.poem.enabled) : "rngdle";
+      return this.pit.waitPlan(stage);
+    }
     const meta = await this.meta();
     const config = await this.config();
     const day = await this.day(date);
@@ -351,6 +390,11 @@ export class AutomationService {
   // workflow stages.
   async tickReturnLikes() {
     return this.exclusive(async () => {
+      const guard = await this.guardSnapshot();
+      if (guard.blocked) {
+        await this.storage.deleteAlarm().catch(() => {});
+        return { skipped: true, reason: guard.unavailable ? "pitr-guard-unavailable" : "pitr-guard-active" };
+      }
       const meta = await this.meta();
       if (meta.paused || meta.authenticated === false) {
         await this.schedule();
@@ -383,6 +427,9 @@ export class AutomationService {
       if (isAdminPath) {
         if (request.headers.get(INTERNAL_HEADERS.kind) !== "admin") return json({ message: "Not found" }, 404);
         const action = url.pathname === "/__admin" ? "" : url.pathname.slice("/__admin/".length);
+        if (action === "pitr" || action.startsWith("pitr/")) {
+          return await this.exclusive(() => this.pitAdmin(request, url, action));
+        }
         if (request.method === "POST" && (action === "pause" || action === "resume")) {
           return await this.handlePauseResume(action);
         }
@@ -407,6 +454,7 @@ export class AutomationService {
   }
 
   async handlePauseResume(action) {
+    if (action === "resume") await this.assertGuardClear();
     const meta = await this.storage.updateMeta((current) => ({ ...current, paused: action === "pause" }));
     await this.schedule();
     await this.notifyWorkflowWake(action);
@@ -433,6 +481,7 @@ export class AutomationService {
   }
 
   async api(request, url) {
+    if (!["GET", "HEAD"].includes(request.method)) await this.assertGuardClear();
     const route = `${request.method} ${url.pathname}`;
     const config = await this.config();
     switch (route) {
@@ -543,6 +592,7 @@ export class AutomationService {
   }
 
   async authenticateLink(config, link, source = "control") {
+    await this.assertGuardClear();
     const follow = this.dependencies.followAuthenticationLink ?? followAuthenticationLink;
     await follow(await createRngdleSession(config), config, link);
     await this.storage.updateMeta((current) => ({ ...current, authenticated: true }));
@@ -575,6 +625,10 @@ export class AutomationService {
 
   async processInboundEmail({ from, to, authResults = "", raw }) {
     return this.exclusive(async () => {
+      const guard = await this.guardSnapshot();
+      if (guard.blocked) {
+        return { accepted: false, reason: "Automation is paused for PITR guard" };
+      }
       let config;
       try {
         config = await this.config();
@@ -629,8 +683,10 @@ export class AutomationService {
     if (request.method === "GET" && action === "status") {
       const state = await this.state();
       const latest = newestDay(state);
-      return json({ ...await this.meta(), days: Object.keys(state.days).length, latestDate: latest?.date ?? null,
-        latestStatus: latest?.day.status ?? null, nextAlarm: await this.storage.getAlarm() });
+      const pit = this.pit ? await this.pit.statusPayload() : null;
+      const paused = pit?.guardActive || pit?.guardUnavailable ? true : Boolean((await this.meta()).paused);
+      return json({ ...(await this.meta()), paused, days: Object.keys(state.days).length, latestDate: latest?.date ?? null,
+        latestStatus: latest?.day.status ?? null, nextAlarm: await this.storage.getAlarm(), ...(pit ? { pitr: pit } : {}) });
     }
     if (request.method === "GET" && action === "export") {
       const { storage: _storage, ...config } = await this.config();
@@ -643,6 +699,7 @@ export class AutomationService {
     }
     if (request.method !== "POST") return json({ message: "Not found" }, 404);
     if (action === "import") {
+      await this.assertGuardClear();
       const data = await readJson(request, 2 * 1024 * 1024);
       if (data.version !== 1 || data.state?.version !== 1 || !data.state.days || Array.isArray(data.state.days) ||
           data.cookies?.version !== 1 || !data.cookies.cookies) fail("Unsupported backup format");
@@ -660,6 +717,7 @@ export class AutomationService {
       return this.handlePauseResume(action);
     }
     if (action === "verify") {
+      await this.assertGuardClear();
       const { type } = await readJson(request);
       const config = await this.config();
       if (type === "smtp" || type === "email-binding") {
@@ -693,6 +751,40 @@ export class AutomationService {
       fail("Unknown verification type");
     }
     return json({ message: "Not found" }, 404);
+  }
+
+  // PITR admin endpoints (`/__admin/pitr/*`), reachable ONLY from Worker after
+  // Access Service Token verification (`INTERNAL_HEADERS.kind === "admin"`).
+  async pitAdmin(request, url, action) {
+    if (request.headers.get(INTERNAL_HEADERS.kind) !== "admin") {
+      fail("PITR endpoints require an Access Service Token admin session", 403, "admin_required");
+    }
+    const pit = this.requirePit();
+    const sub = action === "pitr" ? "" : action.slice("pitr/".length);
+
+    if (sub === "bookmark") {
+      if (request.method !== "GET") fail("Method not allowed for this PITR endpoint", 405, "method_not_allowed");
+      return json(await pit.bookmarkPayload());
+    }
+    if (sub === "status") {
+      if (request.method !== "GET") fail("Method not allowed for this PITR endpoint", 405, "method_not_allowed");
+      return json(await pit.statusPayload());
+    }
+    if (request.method !== "POST") {
+      fail("Method not allowed for this PITR endpoint", 405, "method_not_allowed");
+    }
+
+    if (sub === "restore" || sub === "undo") {
+      const body = await readJson(request, 32 * 1024);
+      const plan = parseRestoreRequest(body, { now: () => this.now(), forcedMode: sub === "undo" ? "undo" : "restore" });
+      const result = await pit.performPlan(plan);
+      return json(result, result.alreadyApplied ? 200 : 202);
+    }
+    if (sub === "clear-guard") {
+      await readJson(request, 32 * 1024);
+      return json(await pit.clearGuard());
+    }
+    fail("Unknown PITR endpoint", 404);
   }
 }
 
