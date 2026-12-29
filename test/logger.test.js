@@ -45,20 +45,56 @@ test("concurrent operations keep their Durable Object log sinks separate", async
   assert.deepEqual(second.map((entry) => entry.message), ["second operation"]);
 });
 
-test("log emits pure JSON lines for Workers Observability", () => {
+test("log emits redacted structured objects to Workers Observability matching the sink entry", () => {
   const original = console.log;
-  const lines = [];
-  console.log = (line) => lines.push(line);
+  const calls = [];
+  console.log = (...args) => calls.push(args);
+  let sinkEntry;
   try {
-    log("info", "json format check", { stage: "poem", attempt: 2, apiKey: "secret-val" });
+    withLogSink((entry) => { sinkEntry = entry; }, () => {
+      log("info", "json format check", { stage: "poem", attempt: 2, apiKey: "secret-val" });
+    });
   } finally {
     console.log = original;
   }
-  assert.equal(lines.length, 1);
-  const parsed = JSON.parse(lines[0]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].length, 1);
+  const parsed = calls[0][0];
+  assert.deepEqual(parsed, sinkEntry);
+  assert.equal(typeof parsed.timestamp, "string");
   assert.equal(parsed.level, "info");
   assert.equal(parsed.message, "json format check");
-  assert.equal(parsed.fields.stage, "poem");
-  assert.equal(parsed.fields.attempt, 2);
-  assert.equal(parsed.fields.apiKey, "[redacted]");
+  assert.deepEqual(parsed.fields, { stage: "poem", attempt: 2, apiKey: "[redacted]" });
+  assert.equal(parsed.stack, undefined);
+});
+
+test("log routes levels to the matching console method and protects top-level metadata", () => {
+  const originals = { log: console.log, warn: console.warn, error: console.error };
+  const seen = { log: [], warn: [], error: [] };
+  console.log = (value) => seen.log.push(value);
+  console.warn = (value) => seen.warn.push(value);
+  console.error = (value) => seen.error.push(value);
+  try {
+    log("info", "info message", { level: "spoof", message: "spoof", timestamp: "1970-01-01T00:00:00.000Z" });
+    log("warn", "warn message", { cookie: "abc" });
+    log("error", "error message", { token: "xyz" });
+  } finally {
+    Object.assign(console, originals);
+  }
+
+  assert.equal(seen.log.length, 1);
+  assert.equal(seen.log[0].level, "info");
+  assert.equal(seen.log[0].message, "info message");
+  assert.notEqual(seen.log[0].timestamp, "1970-01-01T00:00:00.000Z");
+  assert.deepEqual(seen.log[0].fields, { level: "spoof", message: "spoof", timestamp: "1970-01-01T00:00:00.000Z" });
+
+  assert.equal(seen.warn.length, 1);
+  assert.equal(seen.warn[0].level, "warn");
+  assert.deepEqual(seen.warn[0].fields, { cookie: "[redacted]" });
+
+  assert.equal(seen.error.length, 1);
+  assert.equal(seen.error[0].level, "error");
+  assert.deepEqual(seen.error[0].fields, { token: "[redacted]" });
+  assert.equal(seen.error[0] instanceof Error, false);
+  assert.equal(seen.error[0].stack, undefined);
 });

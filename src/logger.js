@@ -30,6 +30,8 @@ export function log(level, message, fields = {}) {
   const safeFields = sanitizedFields(fields);
   const entry = { timestamp, level, message, fields: safeFields };
   sinks.getStore()?.(entry);
-  const output = level === "error" ? console.error : console.log;
-  output(JSON.stringify(entry));
+  // Pass the redacted object so Workers Logs indexes level/message/fields directly.
+  // Never pass a raw Error/stack: it may contain unredacted request details.
+  const output = level === "error" ? console.error : level === "warn" ? console.warn : console.log;
+  output(entry);
 }

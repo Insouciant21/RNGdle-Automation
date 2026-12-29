@@ -65,6 +65,21 @@ mise run cloudflare backup backups/workers.json
 
 备份包含配置、DO 运行时设置覆盖（`runtimeOverrides`）、Cookie、每日状态和回赞去重记录。恢复时先向空 Worker 导入，再验证并启用调度；登录密码沿用目标 Worker 的 `CONTROL_PASSWORD` Secret。旧版备份仍可导入，其中的 Control 密码哈希不会恢复。
 
+此外可以用 Cloudflare 官方 `cf` CLI 直接导出 DO 底层完整的 SQLite 数据库文件（包含 `days`、`logs`、`asset_cache` 以及存有 `auth`/`meta`/`cookies`/`social`/`settings_overrides` 的 `kv_meta` 表），导出不唤醒 DO：
+
+```bash
+pnpm exec cf durable-objects export \
+  --worker rngdle-automation \
+  --class Automation \
+  --name primary \
+  --output backups/primary.sqlite
+```
+
+注意边界：
+- 该导出读取**冷存储快照与 WAL**，近期提交但尚未落冷存储的写入可能不在导出文件内（可用 `--bookmark` 或 `--timestamp` 指定历史点）；若数据库重建不完整，CLI 仍可能写出 `.sqlite` 文件并返回 `incomplete: true`，自动化场景需检查返回结果。
+- Cloudflare **没有提供把这个 `.sqlite` 文件直接导入回 DO 的官方接口**；因此 SQLite 导出定位为单实例全库快照留存与离线检查。跨 Worker/跨账号迁移与部署前备份门禁仍使用上面的 JSON `backup` / `import`。
+- 平台自带的 Durable Object Point-in-Time Recovery（30 天内 bookmark 恢复）属于原地覆盖操作，涉及恢复后任务重跑和邮件重复发送风险，本项目不提供一键恢复命令。
+
 ## 配置与安全
 
 项目仅支持 Cloudflare Workers。仓库已迁移到 Cloudflare 官方 `cf` CLI 与声明式配置 `cloudflare.config.ts`（配合 `@cloudflare/vite-plugin` 生成标准 Build Output），不再依赖 `wrangler`，并遵循 Cloudflare 官方配置最佳实践：
@@ -74,7 +89,9 @@ mise run cloudflare backup backups/workers.json
 - **Secrets 不入库、默认保留**：`RNGDLE_EMAIL`、`MAIL_FROM`、`MAIL_TO`、`CONTROL_PASSWORD`、`ADMIN_TOKEN` 以及可选的 `INBOUND_AUTH_TO` / `INBOUND_AUTH_FROM` 均不写入 `cloudflare.config.ts` 的 `env`，而是使用 Cloudflare Secrets。`cf deploy` 原生默认保留已有 Secrets，因此正常部署不会覆盖或删除线上任何 Secret。管理 Secret 使用 `pnpm exec cf workers secrets update <NAME> --worker rngdle-automation` 或 `mise run cloudflare secrets`（后者通过 `cf workers secrets bulk-edit` 从权限 `0600` 的临时文件上传）。
 - **本地开发隔离**：本地开发将 `.dev.vars.example` 复制为 `.dev.vars`（不提交）。`cloudflare.config.ts` 只在 `!isPreview && mode === "development" && NODE_ENV !== "production"`（即 `astro dev`）时把 `.dev.vars` 合并为本地绑定，方便用本地 URL 或开关调试；`astro build`、`cf build`、`cf deploy` 和预览都使用 `runtimeVars` 的入库值，不会把本地 `.dev.vars` 烧进部署产物。`astro.config.mjs` 的 `remoteBindings` 也只在 `astro dev` 开启：构建预渲染、preview 测试与 `cf build` 完全不连接远端 Workers AI、不要求 Cloudflare 凭证。仓库根目录遗留的 `.env` 不参与 Worker 绑定加载。
 - **声明式 Durable Object `exports` 单向说明**：按 Cloudflare 官方规则，从 `migrations` 迁到 `exports` 不迁移也不删除已有数据（现有 SQLite namespace 原样保留），但首次用 `exports` 部署后，后续部署就不能再退回旧式 `migrations` 配置。
-- **显式重构建部署**：`pnpm run deploy` / `mise run deploy` 先执行 `pnpm exec cf build`，直接对照 `cloudflare.config.ts` 导出的 `runtimeVars` 校验 `.cloudflare/output/v1/workers/default/worker.config.json` 的 text 绑定键集合与 `env` 键白名单（并确认 `EMAIL`/`LOGIN_RATE_LIMITER`/`AUTOMATION`/`AI`/`ASSETS` 资源绑定、域名、Cron、DO `exports` 均正确且不含 `unsafe` 元数据），确认无本地变量或 Secret 混入后再用 `cf deploy --prebuilt` 部署刚生成的 Build Output。修改 `runtimeVars` 的值后无需改动部署脚本；新增或删除变量键时同步更新 `runtimeVars` 即可。传 `--dry-run`（`pnpm run deploy -- --dry-run`）可完整跑完构建与校验、只干跑上传而不发布。
+- **入站 Email Routing 规则留在控制台管理**：`INBOUND_AUTH_TO` 按可选 Secret 管理，不写入公开的 `cloudflare.config.ts`（不使用 `triggers.email` 声明地址），既避免把私人收信地址提交进公开仓库，也避免声明式规则协调（reconcile）在删除/接管冲突时中断部署。对应收件地址到本 Worker 的 `Send to a Worker` 规则请在 Cloudflare `Email Service > Email Routing` 中维护。
+- **结构化对象日志**：`src/logger.js` 对脱敏后的 `{ timestamp, level, message, fields }` 对象直接调用对应的 `console.log` / `console.warn` / `console.error`（不拼接原始 Error 堆栈，避免未脱敏细节外泄），便于 Workers Logs 索引字段；DO SQLite 的 `logs` 表和 Control `Logs` 页结构完全不变。因此本地开发/预览的终端 stdout 会显示 Node 风格的对象格式而非逐行 JSON。
+- **显式重构建部署**：`pnpm run deploy` / `mise run deploy` 先执行 `pnpm exec cf build`，以生产模式（`mode: "production", isPreview: false`）评估 `cloudflare.config.ts` 并与 `.cloudflare/output/v1/workers/default/worker.config.json` 深比较（`env` 全量键与值、`text` 变量必须严格等于 `runtimeVars`、`EMAIL`/`LOGIN_RATE_LIMITER`/`AUTOMATION`/`AI`/`ASSETS` 资源绑定属性、`domains`、`triggers`、`compatibilityDate`/`compatibilityFlags`、`limits`、`observability`、DO `exports`），并拒绝 `unsafe`、顶层 `secrets` 以及任何 `secret`/`secret_text` 绑定，确认无本地变量或 Secret 混入后再用 `cf deploy --prebuilt` 部署刚生成的 Build Output。修改 `runtimeVars` 的值后无需改动部署脚本；新增或删除变量键时同步更新 `runtimeVars` 即可。传 `--dry-run`（`pnpm run deploy -- --dry-run`）可完整跑完构建与校验、只干跑上传而不发布。
 
 | 变量 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
