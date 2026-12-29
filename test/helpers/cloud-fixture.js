@@ -33,13 +33,51 @@ export class MemoryStorage {
   data = new Map();
   alarm = null;
   sql = new MemorySql();
+  #savepointSeq = 0;
+  #snapshot() {
+    return { entries: structuredClone([...this.data.entries()]), alarm: this.alarm };
+  }
+  #restore(snapshot) {
+    this.data = new Map(snapshot.entries);
+    this.alarm = snapshot.alarm;
+  }
   async get(key) { return structuredClone(this.data.get(key)); }
   async put(key, value) { this.data.set(key, structuredClone(value)); }
   async delete(key) { this.data.delete(key); }
   async setAlarm(at) { this.alarm = Number(at); }
   async getAlarm() { return this.alarm; }
   async deleteAlarm() { this.alarm = null; }
-  async transaction(operation) { return operation(this); }
+  async transaction(operation) {
+    const savepoint = `sp_${++this.#savepointSeq}`;
+    const snapshot = this.#snapshot();
+    this.sql.exec(`SAVEPOINT ${savepoint}`);
+    try {
+      const result = await operation(this);
+      this.sql.exec(`RELEASE ${savepoint}`);
+      return result;
+    } catch (error) {
+      try { this.sql.exec(`ROLLBACK TO ${savepoint}`); this.sql.exec(`RELEASE ${savepoint}`); } catch { /* DDL or non-SQL side effects */ }
+      this.#restore(snapshot);
+      throw error;
+    }
+  }
+  transactionSync(operation) {
+    const savepoint = `sp_${++this.#savepointSeq}`;
+    const snapshot = this.#snapshot();
+    this.sql.exec(`SAVEPOINT ${savepoint}`);
+    try {
+      const result = operation(this);
+      if (result && typeof result.then === "function") {
+        throw new Error("transactionSync callback must be synchronous");
+      }
+      this.sql.exec(`RELEASE ${savepoint}`);
+      return result;
+    } catch (error) {
+      try { this.sql.exec(`ROLLBACK TO ${savepoint}`); this.sql.exec(`RELEASE ${savepoint}`); } catch { /* ignore */ }
+      this.#restore(snapshot);
+      throw error;
+    }
+  }
 }
 
 export const fixtureConfig = {

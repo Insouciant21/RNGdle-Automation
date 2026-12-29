@@ -152,7 +152,7 @@ const RETRY_FIELDS = ["nextRngdleRetryAt", "nextPoemRetryAt", "nextEmailRetryAt"
 // waiting on retry deadlines computed from the previous settings.
 export function reconcileDayStateForSettings(state, previousConfig, nextConfig, date, now = new Date()) {
   const day = state?.days?.[date];
-  if (!day || day.status === "success" || day.status === "auth_required") return false;
+  if (!day || day.status === "success" || day.status === "auth_required" || day.status === "delivery_unknown") return false;
   const prev = previousConfig ?? nextConfig;
 
   const clearRetries = () => {

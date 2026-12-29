@@ -1,10 +1,10 @@
 ---
 import ControlLayout from '../layouts/ControlLayout.astro';
 import Settings from '../components/Settings.astro';
-import { controlApi } from '../control-api.js';
+import { controlOverview, controlSettings } from '../control-api.js';
 const [overview, settings] = await Promise.all([
-  controlApi(Astro.request, '/api/overview'),
-  controlApi(Astro.request, '/api/settings'),
+  controlOverview(),
+  controlSettings(),
 ]);
 ---
 <ControlLayout overview={overview} title="Settings"><Settings settings={settings} /></ControlLayout>

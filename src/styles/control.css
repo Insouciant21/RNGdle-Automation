@@ -530,6 +530,8 @@ a { color: inherit; }
 .stat-mail.is-sent .stat-value { color: var(--success); }
 .stat-mail.is-pending { border-color: var(--warning-outline); background: var(--warning-surface); }
 .stat-mail.is-pending .stat-value { color: var(--warning); }
+.stat-mail.is-warning { border-color: var(--danger-outline); background: var(--danger-surface); }
+.stat-mail.is-warning .stat-value { color: var(--danger); }
 
 /* Poem Plate — crisp vertical accent bar inset inside clean rounded container */
 .poem-block {

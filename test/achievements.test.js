@@ -9,6 +9,7 @@ import {
 } from "../src/achievements.js";
 import { AuthenticationRequiredError } from "../src/rngdle-http.js";
 import { advanceWorkflow } from "../src/cloud/workflow.js";
+import { createCloudStore } from "../src/cloud/store.js";
 import { buildRollMessage } from "../src/mail.js";
 import { MemoryStorage, fixtureConfig } from "./helpers/cloud-fixture.js";
 
@@ -135,26 +136,29 @@ test("fetchAchievementsSummary rejects unauthenticated sessions", async () => {
 
 test("workflow attaches achievements before email and never blocks email when achievements fail", async () => {
   const storage = new MemoryStorage();
-  const config = { ...fixtureConfig, poem: { ...fixtureConfig.poem, enabled: false }, storage: { adapter: storage } };
+  const store = createCloudStore(storage);
+  const config = { ...fixtureConfig, poem: { ...fixtureConfig.poem, enabled: false }, storage: { adapter: store } };
   const summary = summarizeAchievements(samplePayload, { date: "2026-12-28", displayName: "tester", baseUrl: "https://www.rngdle.com" });
   const sent = [];
   let fetches = 0;
 
   const state = { version: 1, days: {} };
+  await store.put("state", state);
   const okDeps = {
     getRoll: async () => ({ number: 123, earnedEp: 10, totalEp: 20, badges: [], poem: "seed" }),
     fetchAchievements: async () => { fetches++; return summary; },
     sendRoll: async (_cfg, date, result, options) => { sent.push({ date, number: result.number, achievements: options?.achievements }); return { messageId: "m1" }; },
   };
   await advanceWorkflow(config, state, "2026-12-28", okDeps);
-  await advanceWorkflow(config, await storage.get("state"), "2026-12-28", okDeps);
+  await advanceWorkflow(config, await store.get("state"), "2026-12-28", okDeps);
   assert.equal(fetches, 1);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].achievements.equippedTitle, "Troubadour");
-  assert.equal((await storage.get("state")).days["2026-12-28"].achievements.equippedTitle, "Troubadour");
+  assert.equal((await store.get("state")).days["2026-12-28"].achievements.equippedTitle, "Troubadour");
 
   // Failure path: email still goes out and snapshot fetch is not retried on later runs.
   const failingState = { version: 1, days: {} };
+  await store.put("state", failingState);
   let failures = 0;
   const failDeps = {
     getRoll: async () => ({ number: 456, earnedEp: 10, totalEp: 30, badges: [], poem: "seed" }),
@@ -167,15 +171,17 @@ test("workflow attaches achievements before email and never blocks email when ac
   await advanceWorkflow(config, failingState, "2026-12-29", failDeps);
   await advanceWorkflow(config, failingState, "2026-12-29", failDeps);
   assert.equal(failures, 1);
-  assert.equal(failingState.days["2026-12-29"].status, "success");
+  assert.equal((await store.getDay("2026-12-29")).status, "success");
 });
 
 test("workflow retry during email does not re-fetch achievements", async () => {
   const storage = new MemoryStorage();
-  const config = { ...fixtureConfig, storage: { adapter: storage } };
+  const store = createCloudStore(storage);
+  const config = { ...fixtureConfig, storage: { adapter: store } };
   let fetches = 0;
   let attempts = 0;
   const state = { version: 1, days: { "2026-12-28": { result: { number: 1, earnedEp: 1, totalEp: 1, badges: [], poem: "saved" }, status: "email_pending" } } };
+  await store.put("state", state);
   const deps = {
     fetchAchievements: async () => { fetches++; return summarizeAchievements(samplePayload, { date: "2026-12-28", displayName: "tester", baseUrl: "https://www.rngdle.com" }); },
     sendRoll: async (_cfg, _date, _result, { achievements }) => {
@@ -193,7 +199,8 @@ test("workflow retry during email does not re-fetch achievements", async () => {
 
 test("a snapshot taken before poem submission is refreshed after poem completes", async () => {
   const storage = new MemoryStorage();
-  const config = { ...fixtureConfig, storage: { adapter: storage } };
+  const store = createCloudStore(storage);
+  const config = { ...fixtureConfig, storage: { adapter: store } };
   let fetches = 0;
   const snapshots = [
     summarizeAchievements(samplePayload, { date: "2026-12-28", displayName: "tester", baseUrl: "https://www.rngdle.com" }),
@@ -213,12 +220,13 @@ test("a snapshot taken before poem submission is refreshed after poem completes"
     sendRoll: async (_cfg, _date, _result, { achievements }) => { sentSnapshot = achievements; return { messageId: "ok" }; },
   };
   const state = { version: 1, days: {} };
-  await advanceWorkflow(config, state, "2026-12-28", deps); // roll
+  await store.put("state", state);
+  await advanceWorkflow(config, await store.get("state"), "2026-12-28", deps); // roll
   // Simulate a manual Refresh during poem_pending (pre-poem snapshot persisted on day).
-  state.days["2026-12-28"].achievements = await deps.fetchAchievements();
-  state.days["2026-12-28"].achievementsCheckedAt = new Date().toISOString();
+  const manualSnapshot = await deps.fetchAchievements();
+  await store.updateDay("2026-12-28", (day) => ({ ...day, achievements: manualSnapshot, achievementsCheckedAt: manualSnapshot.fetchedAt }));
   await advanceWorkflow(config, state, "2026-12-28", deps); // poem -> invalidates pre-poem snapshot
-  assert.equal(state.days["2026-12-28"].achievements, undefined);
+  assert.equal((await store.getDay("2026-12-28")).achievements, undefined);
   await advanceWorkflow(config, state, "2026-12-28", deps); // email re-fetches after poem
   assert.equal(fetches, 2);
   assert.equal(sentSnapshot.poetry.total, 10);

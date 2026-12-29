@@ -35,6 +35,7 @@ function summarizeDay(date, day) {
     date,
     status: day.status,
     emailSent: Boolean(day.emailSentAt),
+    emailState: day.status === "delivery_unknown" ? "delivery_unknown" : day.emailSentAt ? "sent" : "pending",
     poemModel: day.poemModel ?? null,
     result,
     achievements: result ? day.achievements ?? null : null,
@@ -90,6 +91,8 @@ export function overviewPayload(config, status, state, social = null) {
           hasPoemDraft: Boolean(latest.day.poemDraft),
           lastError: latest.day.lastError ?? null,
           emailSent: Boolean(latest.day.emailSentAt),
+          emailState: latest.day.status === "delivery_unknown" ? "delivery_unknown" : latest.day.emailSentAt ? "sent" : "pending",
+          deliveryUnknownAt: latest.day.deliveryUnknownAt ?? null,
         }
       : null,
     result: resultSummary,

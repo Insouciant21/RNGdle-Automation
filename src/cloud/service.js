@@ -7,12 +7,12 @@ import { AuthenticationRequiredError, fetchHome, followAuthenticationLink } from
 import { inspectPoem } from "../poem-http.js";
 import { fetchAchievementsSummary } from "../achievements.js";
 import { generatePoem } from "../poem.js";
-import { utcDate, isWorkflowDue } from "../schedule.js";
+import { utcDate, isWorkflowDue, workflowRetryAt } from "../schedule.js";
 import { errorSummary, log, withLogSink } from "../logger.js";
 import { workerConfig } from "./config.js";
 import { nextWake } from "./schedule.js";
 import { createCloudStore } from "./store.js";
-import { advanceWorkflow } from "./workflow.js";
+import { defaultDayRecord, determineWorkflowStage, notifyAuthenticationRequired, runWorkflowStep, isTerminalDay } from "./workflow.js";
 import { createReturnLikeState, isReturnLikeState, processReturnLikes } from "../rngdle-likes.js";
 import { parseInboundAuthEmail } from "../inbound-auth.js";
 import {
@@ -25,8 +25,20 @@ import {
 } from "../runtime-settings.js";
 
 const EMPTY_STATE = () => ({ version: 1, days: {} });
+const DAY_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const json = (data, status = 200, headers = {}) => Response.json(data, { status, headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", ...headers } });
 function fail(message, statusCode = 400) { throw Object.assign(new Error(message), { statusCode }); }
+
+function assertDayDate(date) {
+  if (typeof date !== "string" || !DAY_DATE.test(date)) fail("Date must use YYYY-MM-DD format", 400);
+}
+
+function reconcileRowForSettings(day, previousConfig, nextConfig, date, now) {
+  if (!day) return day;
+  const wrapper = { version: 1, days: { [date]: structuredClone(day) } };
+  if (!reconcileDayStateForSettings(wrapper, previousConfig, nextConfig, date, now)) return day;
+  return wrapper.days[date];
+}
 
 async function readJson(request, maximum = 32768) {
   let size = 0;
@@ -63,36 +75,37 @@ export class AutomationService {
     });
   }
 
-  async meta() { return await this.storage.get("meta") ?? { paused: true }; }
-  async state() { return await this.storage.get("state") ?? EMPTY_STATE(); }
+  now() { return this.dependencies.now?.() ?? new Date(); }
+  async meta() { return (await this.storage.get("meta")) ?? { paused: true }; }
+  async state() { return this.storage.listDays(); }
+  async day(date) { return (await this.storage.getDay(date)) ?? null; }
   async readOverrides(store = this.storage) { return sanitizeStoredOverrides(await store.get(SETTINGS_STORAGE_KEY)); }
   async baseConfig() { return workerConfig(this.env, this.storage); }
   async config() { return workerConfig(this.env, this.storage, await this.readOverrides()); }
 
   async settingsPayload() {
     const overrides = await this.readOverrides();
-    const baseConfig = await this.baseConfig();
-    const config = await workerConfig(this.env, this.storage, overrides);
+    const [baseConfig, config] = await Promise.all([
+      workerConfig(this.env, this.storage),
+      workerConfig(this.env, this.storage, overrides),
+    ]);
     return settingsSnapshot(config, baseConfig, overrides);
   }
 
+  // Short storage transaction; does NOT hold `exclusive` so Settings saves are
+  // never blocked behind a multi-minute AI poem generation.
   async updateSettings(patch) {
     const currentOverrides = await this.readOverrides();
     const nextOverrides = applySettingsPatch(currentOverrides, patch);
-    // Validate the candidate configuration before persisting anything so an
-    // invalid combination can never lock the Control console.
-    const previousConfig = await this.config();
+    const previousConfig = await workerConfig(this.env, this.storage, currentOverrides);
     const nextConfig = await workerConfig(this.env, this.storage, nextOverrides);
-    const now = this.dependencies.now?.() ?? new Date();
+    const now = this.now();
     const date = utcDate(now);
 
-    await this.storage.transaction(async (tx) => {
-      if (Object.keys(nextOverrides).length) await tx.put(SETTINGS_STORAGE_KEY, nextOverrides);
-      else await tx.delete(SETTINGS_STORAGE_KEY);
-      const state = await tx.get("state");
-      if (state && reconcileDayStateForSettings(state, previousConfig, nextConfig, date, now)) {
-        await tx.put("state", state);
-      }
+    await this.storage.transactionSync((tx) => {
+      if (Object.keys(nextOverrides).length) tx.put(SETTINGS_STORAGE_KEY, nextOverrides);
+      else tx.delete(SETTINGS_STORAGE_KEY);
+      tx.updateDay(date, (currentDay) => reconcileRowForSettings(currentDay, previousConfig, nextConfig, date, now));
     });
     try {
       await this.schedule();
@@ -100,9 +113,11 @@ export class AutomationService {
       log("error", "Settings saved but scheduling failed", { error: errorSummary(error) });
       fail("Settings were saved, but re-arming the schedule failed. Save again to retry.", 503);
     }
-    log("info", "Control runtime settings updated", {
-      updated: Object.keys(patch).filter((key) => nextOverrides[key] !== undefined),
-      reset: Object.keys(patch).filter((key) => nextOverrides[key] === undefined),
+    await this.logged(async () => {
+      log("info", "Control runtime settings updated", {
+        updated: Object.keys(patch).filter((key) => nextOverrides[key] !== undefined),
+        reset: Object.keys(patch).filter((key) => nextOverrides[key] === undefined),
+      });
     });
     return this.settingsPayload();
   }
@@ -123,17 +138,17 @@ export class AutomationService {
     let config;
     try { config = await this.config(); }
     catch { return this.storage.deleteAlarm(); }
-    const at = nextWake(config, await this.state(), this.dependencies.now?.() ?? new Date(), await this.storage.get("social"));
+    const at = nextWake(config, await this.state(), this.now(), await this.storage.get("social"));
     await this.storage.setAlarm(at);
   }
 
-  async returnLikes(config, now = new Date()) {
+  async returnLikes(config, now = this.now()) {
     if (!config.likes?.enabled) return null;
     const current = await this.storage.get("social");
     const lastChecked = Date.parse(current?.lastCheckedAt);
     const interval = (config.likes.pollMinutes ?? 60) * 60_000;
     if (Number.isFinite(lastChecked) && lastChecked + interval > now.getTime()) return null;
-    const social = current ?? createReturnLikeState(now);
+    const social = structuredClone(current ?? createReturnLikeState(now));
     const session = await createRngdleSession(config);
     const process = this.dependencies.processReturnLikes ?? processReturnLikes;
     try {
@@ -151,26 +166,152 @@ export class AutomationService {
     }
   }
 
+  // Runs one due workflow stage step inside `exclusive` (serializing cookie
+  // updates and side effects with magic-link login / return likes), while all
+  // persistence itself goes through per-day transactions with lease checks.
+  async executeDueWorkflow(date, options = {}) {
+    return this.exclusive(() => this.executeDueWorkflowUnlocked(date, options));
+  }
+
+  // Internal step runner — caller MUST hold `exclusive`.
+  async executeDueWorkflowUnlocked(date, options = {}) {
+    const meta = await this.meta();
+    if (meta.paused || meta.authenticated === false) return { executed: false, reason: "paused-or-unauthenticated" };
+    let config;
+    try { config = await this.config(); }
+    catch (error) {
+      log("error", "Workflow skipped because configuration is invalid", { error: errorSummary(error) });
+      return { executed: false, reason: "invalid-config" };
+    }
+    const now = this.now();
+    if (utcDate(now) !== date) return { executed: false, reason: "not-today" };
+
+    const existing = await this.day(date);
+    if (isTerminalDay(existing)) {
+      return { executed: false, reason: "terminal", status: existing.status, day: existing };
+    }
+    const deps = {
+      ...this.dependencies,
+      now: () => this.now(),
+      options: {
+        requireDue: options.requireDue !== false,
+        attemptKey: options.attemptKey,
+        attemptToken: options.attemptToken,
+        expectedStage: options.expectedStage,
+        enforceDateGuard: true,
+      },
+    };
+    const result = await runWorkflowStep(config, this.storage, date, deps);
+    if (result.status === "auth_required") {
+      await this.storage.updateMeta((current) => ({ ...current, authenticated: false }));
+      await notifyAuthenticationRequired(config, this.storage, date, deps);
+    }
+    return result;
+  }
+
   async tick() {
     return this.exclusive(async () => {
       const meta = await this.meta();
-      if (meta.paused || meta.authenticated === false) return;
+      if (meta.paused || meta.authenticated === false) { await this.schedule(); return; }
       const config = await this.config();
-      const now = this.dependencies.now?.() ?? new Date();
+      const now = this.now();
       const date = utcDate(now);
-      const state = await this.state();
+      const day = await this.day(date);
       try {
-        if (isWorkflowDue({ now, dayState: state.days[date], scheduleTime: config.schedule.time })) {
+        if (!isTerminalDay(day) && isWorkflowDue({ now, dayState: day ?? undefined, scheduleTime: config.schedule.time })) {
           // Arm recovery before I/O; an eviction must never erase the next wake.
           await this.storage.setAlarm(Date.now() + 10 * 60000);
-          await advanceWorkflow(config, state, date, this.dependencies);
-          if (state.days[date]?.status === "auth_required") {
-            meta.authenticated = false;
-            await this.storage.put("meta", meta);
-          }
+          await this.executeDueWorkflowUnlocked(date, { requireDue: true });
         }
-        if (meta.authenticated !== false) await this.returnLikes(config, now);
+        if ((await this.meta()).authenticated !== false) await this.returnLikes(config, this.now());
       } finally { await this.schedule(); }
+    });
+  }
+
+  // ---- RPC surface used by the same-Worker entry, SSR, and (in PR 6) Workflows ----
+
+  async rpcOverview() {
+    const config = await this.config();
+    return overviewPayload(config, await this.status(), await this.state(), await this.storage.get("social"));
+  }
+
+  async rpcSettings() {
+    return this.settingsPayload();
+  }
+
+  async rpcLogs(options = {}) {
+    const level = options?.level ?? "all";
+    if (!["all", "info", "error"].includes(level)) fail("Invalid log level", 400);
+    const limit = Math.max(1, Math.min(500, Number(options?.limit) || 100));
+    const after = Math.max(0, Number(options?.after) || 0);
+    const query = typeof options?.query === "string" ? options.query.slice(0, 200) : "";
+    return { logs: await this.storage.queryLogs({ level, after, limit, query }) };
+  }
+
+  async rpcStatus() {
+    return this.status();
+  }
+
+  async rpcControlSession(cookieHeader) {
+    const meta = await this.meta();
+    if (!isControlPasswordConfigured(this.env.CONTROL_PASSWORD)) return { authenticated: false, configured: false };
+    const request = new Request("https://localhost/api/auth/session", { headers: cookieHeader ? { cookie: cookieHeader } : {} });
+    void meta;
+    const response = await this.fetch(request);
+    return response.ok ? response.json() : { authenticated: false, configured: true };
+  }
+
+  async readWorkflowState(date) {
+    assertDayDate(date);
+    const meta = await this.meta();
+    const config = await this.config();
+    const day = await this.day(date);
+    const now = this.now();
+    const dayEnd = Date.parse(date) + 24 * 60 * 60 * 1000;
+    let action = "execute";
+    const stage = determineWorkflowStage(day, config.poem.enabled);
+    let timeoutMs = 15 * 60_000;
+    if (meta.paused) { action = "wait"; }
+    else if (meta.authenticated === false || day?.status === "auth_required") { action = "wait"; }
+    else if (day && isTerminalDay(day)) { action = "finish"; }
+    else if (now.getTime() >= dayEnd) { action = "finish"; }
+    else if (day?.inFlight && Number(day.inFlight.leaseUntil) > now.getTime()) { action = "wait"; timeoutMs = Math.max(1000, Math.min(15 * 60_000, Number(day.inFlight.leaseUntil) - now.getTime())); }
+    else {
+      const fromSchedule = Date.parse(`${date}T${config.schedule.time}:00Z`) - now.getTime();
+      if (fromSchedule > 0) {
+        action = "wait";
+        timeoutMs = Math.min(15 * 60_000, fromSchedule);
+      } else {
+        const retryAt = Date.parse(workflowRetryAt(day) ?? "");
+        if (Number.isFinite(retryAt) && retryAt > now.getTime()) {
+          action = "wait";
+          timeoutMs = Math.min(15 * 60_000, retryAt - now.getTime(), Math.max(1000, dayEnd - now.getTime()));
+        }
+      }
+    }
+    const poemAttempts = Math.min(5, Math.max(1, Number(config.llm?.maxAttempts) || 3));
+    const modelTimeout = Number(config.llm?.timeoutMs) || 120_000;
+    const stepTimeout = stage === "poem"
+      ? Math.min(30 * 60_000, poemAttempts * 2 * modelTimeout + 5 * 60_000)
+      : stage === "email" ? 5 * 60_000 : 5 * 60_000;
+    return { action, stage, timeoutMs, stepTimeout };
+  }
+
+  async runWorkflowStageStep(date, stage, attemptKey) {
+    assertDayDate(date);
+    if (!["rngdle", "poem", "email"].includes(stage)) fail("Unknown workflow stage", 400);
+    await this.executeDueWorkflow(date, { requireDue: true, attemptKey: String(attemptKey ?? ""), expectedStage: stage });
+    return this.readWorkflowState(date);
+  }
+
+  async tickReturnLikes() {
+    return this.exclusive(async () => {
+      const meta = await this.meta();
+      if (meta.paused || meta.authenticated === false) return { skipped: true };
+      const config = await this.config();
+      await this.returnLikes(config, this.now());
+      await this.schedule();
+      return { skipped: false };
     });
   }
 
@@ -183,9 +324,20 @@ export class AutomationService {
         if (!expected || supplied.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(expected))) {
           return json({ message: "Not found" }, 404);
         }
+        // Pause/resume are short control-plane writes and stay responsive while
+        // a long stage is running; status/export are read-only; other admin
+        // operations (import, verify, manual mail) share the side-effect queue.
+        const action = url.pathname.slice("/__admin/".length);
+        if (action === "pause" || action === "resume") return await this.handlePauseResume(action);
+        if (request.method === "GET") return await this.admin(request, url);
         return await this.exclusive(() => this.admin(request, url));
       }
       if (request.method === "GET" && url.pathname === "/api/status") return json(await this.status());
+      // Fast short settings updates do not queue behind multi-minute poem runs.
+      if (request.method === "PATCH" && url.pathname === "/api/settings") {
+        await this.authorizeApi(request, url);
+        return json(await this.updateSettings(await readJson(request)));
+      }
       const run = () => this.api(request, url);
       return await (request.method === "GET" || request.method === "HEAD" ? run() : this.exclusive(run));
     } catch (error) {
@@ -195,23 +347,50 @@ export class AutomationService {
     }
   }
 
-  async api(request, url) {
-    const configured = isControlPasswordConfigured(this.env.CONTROL_PASSWORD);
-    if (!configured) {
-      if (url.pathname === "/api/auth/session") return json({ authenticated: false, configured: false });
-      fail("Set CONTROL_PASSWORD as a Worker secret (8–512 characters)", 503);
+  async handlePauseResume(action) {
+    if (!isControlPasswordConfigured(this.env.CONTROL_PASSWORD) && action === "resume") {
+      fail("Set CONTROL_PASSWORD as a Worker secret before enabling automation", 409);
     }
+    const meta = await this.storage.updateMeta((current) => ({ ...current, paused: action === "pause" }));
+    await this.schedule();
+    await this.logged(async () => {
+      log("info", meta.paused ? "Automation paused" : "Automation enabled");
+    });
+    return json({ paused: meta.paused, nextAlarm: await this.storage.getAlarm() });
+  }
+
+  async authorizeApi(request, url) {
+    const configured = isControlPasswordConfigured(this.env.CONTROL_PASSWORD);
+    if (!configured) fail("Set CONTROL_PASSWORD as a Worker secret (8–512 characters)", 503);
     const config = await this.config();
     const auth = await createControlAuth({ password: this.env.CONTROL_PASSWORD, storage: this.storage, sessionDays: config.control.sessionDays });
     const token = parseCookies(request).rngdle_control_session;
     const session = await auth.session(token);
-    const route = `${request.method} ${url.pathname}`;
-    const publicRoute = ["GET /api/auth/session", "POST /api/auth/login"].includes(route);
-    if (!publicRoute && !session) fail("Control authentication required.", 401);
+    if (!session) fail("Control authentication required.", 401);
     if (!["GET", "HEAD"].includes(request.method)) {
       const origin = request.headers.get("origin");
       if (origin && origin !== url.origin) fail("Cross-origin Control requests are not allowed.", 403);
-      if (!publicRoute && request.headers.get("x-csrf-token") !== session.csrfToken) fail("Invalid Control request token.", 403);
+      if (request.headers.get("x-csrf-token") !== session.csrfToken) fail("Invalid Control request token.", 403);
+    }
+    return { session, config, auth, token };
+  }
+
+  async api(request, url) {
+    const route = `${request.method} ${url.pathname}`;
+    const publicRoute = ["GET /api/auth/session", "POST /api/auth/login"].includes(route);
+    let auth, token, session, config;
+    if (!publicRoute) {
+      ({ auth, token, session, config } = await this.authorizeApi(request, url));
+    } else {
+      const configured = isControlPasswordConfigured(this.env.CONTROL_PASSWORD);
+      if (!configured) {
+        if (url.pathname === "/api/auth/session") return json({ authenticated: false, configured: false });
+        fail("Set CONTROL_PASSWORD as a Worker secret (8–512 characters)", 503);
+      }
+      config = await this.config();
+      auth = await createControlAuth({ password: this.env.CONTROL_PASSWORD, storage: this.storage, sessionDays: config.control.sessionDays });
+      token = parseCookies(request).rngdle_control_session;
+      session = await auth.session(token);
     }
     switch (route) {
       case "GET /api/auth/session":
@@ -255,7 +434,7 @@ export class AutomationService {
       case "POST /api/email/send": {
         const { type = "result", date = null } = await readJson(request);
         if (!["result", "authentication"].includes(type)) fail("Invalid email type");
-        if (date !== null && (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date))) fail("Email date must use YYYY-MM-DD format");
+        if (date !== null && (typeof date !== "string" || !DAY_DATE.test(date))) fail("Email date must use YYYY-MM-DD format");
         const selected = await this.selectedResult(date);
         if (type === "result" && !selected) fail("No roll result is available to send.", 404);
         try {
@@ -275,27 +454,36 @@ export class AutomationService {
       case "POST /api/achievements/refresh": {
         const body = await readJson(request);
         const requestedDate = body.date ?? null;
-        if (requestedDate !== null && (typeof requestedDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(requestedDate))) {
+        if (requestedDate !== null && (typeof requestedDate !== "string" || !DAY_DATE.test(requestedDate))) {
           fail("Achievements date must use YYYY-MM-DD format");
         }
-        const state = await this.state();
-        const selected = requestedDate
-          ? (state.days[requestedDate]?.result ? { date: requestedDate, day: state.days[requestedDate] } : null)
-          : newestDay(state, (day) => Boolean(day.result));
-        if (!selected) fail("No roll result is available to attach achievements to.", 404);
+        const targetDate = requestedDate ?? newestDay(await this.state(), (day) => Boolean(day.result))?.date;
+        const targetDay = targetDate ? await this.day(targetDate) : undefined;
+        if (!targetDay?.result) fail("No roll result is available to attach achievements to.", 404);
+        const expectedNumber = targetDay.result.number;
         const fetchSummary = this.dependencies.fetchAchievements ?? fetchAchievementsSummary;
         let summary;
         try {
-          summary = await fetchSummary(config, { date: selected.date });
+          summary = await fetchSummary(config, { date: targetDate });
         } catch (error) {
           log("error", "Control achievements refresh failed", { error: errorSummary(error) });
           fail(`Achievements refresh failed: ${errorSummary(error)}`, 502);
         }
-        state.days[selected.date].achievements = summary;
-        state.days[selected.date].achievementsCheckedAt = summary.fetchedAt ?? new Date().toISOString();
-        await this.storage.put("state", state);
-        log("info", "Control achievements snapshot refreshed", { date: selected.date, newToday: summary.newlyUnlocked?.length ?? 0 });
-        return json({ date: selected.date, achievements: summary });
+        // Write ONLY the achievement fields, and only if the roll is unchanged.
+        const outcome = await this.storage.mutateDay(targetDate, (day) => {
+          if (!day?.result || day.result.number !== expectedNumber) return { value: { written: false } };
+          return {
+            next: {
+              ...day,
+              achievements: summary,
+              achievementsCheckedAt: summary.fetchedAt ?? this.now().toISOString(),
+            },
+            value: { written: true },
+          };
+        });
+        if (!outcome.written) fail("Roll result changed while refreshing achievements; retry refresh.", 409);
+        log("info", "Control achievements snapshot refreshed", { date: targetDate, newToday: summary.newlyUnlocked?.length ?? 0 });
+        return json({ date: targetDate, achievements: summary });
       }
       default: return json({ message: "Not found" }, 404);
     }
@@ -304,18 +492,28 @@ export class AutomationService {
   async authenticateLink(config, link, source = "control") {
     const follow = this.dependencies.followAuthenticationLink ?? followAuthenticationLink;
     await follow(await createRngdleSession(config), config, link);
-    const meta = await this.meta();
-    meta.authenticated = true;
-    await this.storage.put("meta", meta);
-    const state = await this.state();
-    for (const day of Object.values(state.days)) {
-      if (day.status === "auth_required") {
-        day.status = day.result ? config.poem.enabled && !day.result.poem ? "poem_pending" : "email_pending" : "pending";
-        for (const field of ["nextRngdleRetryAt", "nextPoemRetryAt", "nextEmailRetryAt"]) day[field] = null;
-        day.authenticationNotifiedAt = null;
+    await this.storage.updateMeta((current) => ({ ...current, authenticated: true }));
+    await this.storage.transactionSync((tx) => {
+      const currentState = tx.get("state") ?? EMPTY_STATE();
+      for (const [date, day] of Object.entries(currentState.days)) {
+        if (day.status === "auth_required") {
+          tx.updateDay(date, (current) => {
+            const next = {
+              ...current,
+              status: current.result ? config.poem.enabled && !current.result.poem ? "poem_pending" : "email_pending" : "pending",
+              nextRngdleRetryAt: null,
+              nextPoemRetryAt: null,
+              nextEmailRetryAt: null,
+              authenticationNotifiedAt: null,
+            };
+            for (const key of ["nextRngdleRetryAt", "nextPoemRetryAt", "nextEmailRetryAt"]) {
+              if (next[key] === null) delete next[key];
+            }
+            return next;
+          });
+        }
       }
-    }
-    await this.storage.put("state", state);
+    });
     await this.schedule();
     log("info", "RNGdle HTTP authentication completed", { source });
   }
@@ -346,8 +544,7 @@ export class AutomationService {
             log("error", "Inbound auth session check failed", { error: message });
             return { accepted: false, reason: message };
           }
-          meta.authenticated = false;
-          await this.storage.put("meta", meta);
+          await this.storage.updateMeta((current) => ({ ...current, authenticated: false }));
         }
       }
       let lastError = null;
@@ -365,8 +562,11 @@ export class AutomationService {
   }
 
   async selectedResult(date) {
-    const state = await this.state();
-    return date ? state.days[date]?.result ? { date, day: state.days[date] } : null : newestDay(state, (day) => Boolean(day.result));
+    if (date) {
+      const day = await this.day(date);
+      return day?.result ? { date, day } : null;
+    }
+    return newestDay(await this.state(), (day) => Boolean(day.result));
   }
 
   async admin(request, url) {
@@ -379,11 +579,12 @@ export class AutomationService {
     }
     if (request.method === "GET" && action === "export") {
       const { storage: _storage, ...config } = await this.config();
+      const snapshot = await this.storage.readExport();
       return json({ version: 1, exportedAt: new Date().toISOString(), config,
-        runtimeOverrides: await this.readOverrides(),
-        state: await this.state(), cookies: await this.storage.get("cookies"),
-        social: await this.storage.get("social") ?? null,
-        meta: await this.meta() });
+        runtimeOverrides: sanitizeStoredOverrides(snapshot.runtimeOverridesRaw),
+        state: snapshot.state, cookies: snapshot.cookies,
+        social: snapshot.social,
+        meta: snapshot.meta });
     }
     if (request.method !== "POST") return json({ message: "Not found" }, 404);
     if (action === "import") {
@@ -394,35 +595,14 @@ export class AutomationService {
       let runtimeOverrides = {};
       try { runtimeOverrides = validateOverridesObject(data.runtimeOverrides); }
       catch (error) { fail(error.message); }
-      // Validate that restored overrides produce a valid runtime configuration
-      // together with this environment's Secrets and deployment settings.
       try { await workerConfig(this.env, this.storage, runtimeOverrides); }
       catch (error) { fail(error.message); }
-      await this.storage.transaction(async (transaction) => {
-        if ((await transaction.get("meta"))?.importedAt || await transaction.get("state") ||
-            Object.keys(sanitizeStoredOverrides(await transaction.get(SETTINGS_STORAGE_KEY))).length) {
-          fail("Import requires an empty target", 409);
-        }
-        await transaction.put("state", data.state);
-        await transaction.put("cookies", data.cookies);
-        if (data.social != null) await transaction.put("social", data.social);
-        if (Object.keys(runtimeOverrides).length) await transaction.put(SETTINGS_STORAGE_KEY, runtimeOverrides);
-        await transaction.delete("auth");
-        await transaction.put("meta", { paused: true, importedAt: new Date().toISOString(), authenticated: null });
-      });
-      log("info", "Backup imported", { days: Object.keys(data.state.days).length });
-      return json({ imported: true, days: Object.keys(data.state.days).length });
+      const result = await this.storage.importIntoEmptyTarget(data, runtimeOverrides);
+      log("info", "Backup imported", { days: result.days });
+      return json(result);
     }
     if (action === "pause" || action === "resume") {
-      const meta = await this.meta();
-      if (action === "resume" && !isControlPasswordConfigured(this.env.CONTROL_PASSWORD)) {
-        fail("Set CONTROL_PASSWORD as a Worker secret before enabling automation", 409);
-      }
-      meta.paused = action === "pause";
-      await this.storage.put("meta", meta);
-      await this.schedule();
-      log("info", meta.paused ? "Automation paused" : "Automation enabled");
-      return json({ paused: meta.paused, nextAlarm: await this.storage.getAlarm() });
+      return this.handlePauseResume(action);
     }
     if (action === "verify") {
       const { type } = await readJson(request);
@@ -434,10 +614,10 @@ export class AutomationService {
       if (type === "rngdle") {
         try {
           const home = await fetchHome(await createRngdleSession(config));
-          const meta = await this.meta(); meta.authenticated = true; await this.storage.put("meta", meta);
+          await this.storage.updateMeta((current) => ({ ...current, authenticated: true }));
           return json({ authenticated: true, hasRolledToday: home.hasRolledToday, number: home.lastRoll?.number, hasPoem: Boolean(home.lastRoll?.poem) });
         } catch (error) {
-          if (error.name === "AuthenticationRequiredError") { const meta = await this.meta(); meta.authenticated = false; await this.storage.put("meta", meta); }
+          if (error.name === "AuthenticationRequiredError") await this.storage.updateMeta((current) => ({ ...current, authenticated: false }));
           throw error;
         }
       }
@@ -457,3 +637,5 @@ export class AutomationService {
     return json({ message: "Not found" }, 404);
   }
 }
+
+export { defaultDayRecord };

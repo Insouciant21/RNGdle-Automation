@@ -19,24 +19,49 @@ export function isRngdleUrl(candidate, baseUrl) {
 export async function createRngdleSession(config) {
   const storage = config.storage.adapter;
   const cookies = Object.create(null);
+  function applyCookieMap(target, source) {
+    for (const [name, value] of Object.entries(source)) {
+      if (typeof value !== "string" || /[;\r\n]/.test(name + value)) throw new Error("Invalid cookie entry");
+      target[name] = value;
+    }
+  }
+  function validCookieDocument(document) {
+    return document && document.version === 1 && document.cookies && typeof document.cookies === "object" && !Array.isArray(document.cookies);
+  }
   try {
     const document = await storage.get("cookies") ?? { version: 1, cookies: {} };
-    if (document.version !== 1 || !document.cookies || typeof document.cookies !== "object" || Array.isArray(document.cookies)) {
-      throw new Error("Unsupported cookie format");
-    }
-    for (const [name, value] of Object.entries(document.cookies)) {
-      if (typeof value !== "string" || /[;\r\n]/.test(name + value)) throw new Error("Invalid cookie entry");
-      cookies[name] = value;
-    }
+    if (!validCookieDocument(document)) throw new Error("Unsupported cookie format");
+    applyCookieMap(cookies, document.cookies);
   } catch {
     throw new Error("Unable to read RNGdle cookie storage");
   }
-  // Serialize cookie writes when public assets are downloaded concurrently.
+  // Apply Set-Cookie deltas onto the latest stored document so concurrent
+  // sessions (or magic-link refreshes on another session) never overwrite
+  // unrelated cookies with a stale snapshot.
+  const hasAtomicCookieUpdate = typeof storage.updateCookies === "function";
   let pendingWrite = Promise.resolve();
-  function persist() {
-    const document = { version: 1, cookies: { ...cookies } };
-    pendingWrite = pendingWrite.then(() => storage.put("cookies", document));
-    return pendingWrite;
+  function persist(updates) {
+    const write = async () => {
+      if (hasAtomicCookieUpdate) {
+        const saved = await storage.updateCookies((current) => {
+          const next = { ...current };
+          for (const [name, value] of Object.entries(updates)) {
+            if (value === null) delete next[name];
+            else next[name] = value;
+          }
+          return next;
+        });
+        // Refresh our view from what was actually committed.
+        for (const name of Object.keys(cookies)) delete cookies[name];
+        if (validCookieDocument(saved)) applyCookieMap(cookies, saved.cookies);
+        return;
+      }
+      const document = { version: 1, cookies: { ...cookies } };
+      await storage.put("cookies", document);
+    };
+    const task = pendingWrite.then(write, write);
+    pendingWrite = task.catch(() => {});
+    return task;
   }
   async function request(candidate, options = {}) {
     const url = new URL(candidate, config.rngdle.baseUrl);
@@ -52,6 +77,7 @@ export async function createRngdleSession(config) {
     } catch {
       throw new Error("RNGdle HTTP request failed or timed out");
     }
+    const updates = {};
     let changed = false;
     for (const header of response.headers.getSetCookie()) {
       const [pair, ...attributes] = header.split(";");
@@ -59,15 +85,23 @@ export async function createRngdleSession(config) {
       if (separator < 1) continue;
       const name = pair.slice(0, separator).trim();
       const value = pair.slice(separator + 1).trim();
+      if (!name || /[;\r\n]/.test(name + value)) continue;
       const maxAge = attributes.find((attribute) => /^\s*max-age\s*=/i.test(attribute));
       const expires = attributes.find((attribute) => /^\s*expires\s*=/i.test(attribute));
       const deleted = !value || (maxAge
         ? Number(maxAge.slice(maxAge.indexOf("=") + 1)) <= 0
         : expires && Date.parse(expires.slice(expires.indexOf("=") + 1)) <= Date.now());
-      if (deleted && Object.hasOwn(cookies, name)) { delete cookies[name]; changed = true; }
-      else if (!deleted && cookies[name] !== value) { cookies[name] = value; changed = true; }
+      if (deleted) {
+        delete cookies[name];
+        updates[name] = null;
+        changed = true;
+      } else if (cookies[name] !== value || Object.hasOwn(updates, name)) {
+        cookies[name] = value;
+        updates[name] = value;
+        changed = true;
+      }
     }
-    if (changed) await persist();
+    if (changed) await persist(updates);
     return response;
   }
   const assetCache = storage && typeof storage.getAssetCache === "function"

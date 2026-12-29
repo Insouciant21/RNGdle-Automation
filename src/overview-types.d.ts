@@ -47,6 +47,7 @@ export interface HistoryDay {
   date: string;
   status?: string;
   emailSent?: boolean;
+  emailState?: "sent" | "pending" | "delivery_unknown" | string;
   poemModel?: string | null;
   result?: RollResultSummary | null;
   achievements?: AchievementSnapshot | null;
@@ -69,6 +70,8 @@ export interface LatestRunSummary {
   hasPoemDraft?: boolean;
   lastError?: string | null;
   emailSent?: boolean;
+  emailState?: "sent" | "pending" | "delivery_unknown" | string;
+  deliveryUnknownAt?: string | null;
 }
 
 export interface OverviewData {

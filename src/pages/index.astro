@@ -1,7 +1,7 @@
 ---
 import ControlLayout from '../layouts/ControlLayout.astro';
 import Overview from '../components/Overview.astro';
-import { controlApi } from '../control-api.js';
-const overview = await controlApi(Astro.request, '/api/overview');
+import { controlOverview } from '../control-api.js';
+const overview = await controlOverview();
 ---
 <ControlLayout overview={overview} title="Overview"><Overview overview={overview} /></ControlLayout>
