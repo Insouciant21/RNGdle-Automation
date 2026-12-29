@@ -160,14 +160,16 @@ test("cloudflare.config.ts merges .dev.vars only for local dev and never overrid
     assert.deepEqual(dev.env.POEM_ENABLED, { type: "text", value: "false" });
     assert.equal(dev.env.CONTROL_PASSWORD, undefined);
     assert.equal(dev.env.LOGIN_RATE_LIMITER, undefined);
-    // Production AUD values must never be replaced by local dev mode; local test harness sets ACCESS_LOCAL_* explicitly in its own runner, not astro dev.
     assert.deepEqual(dev.env.ACCESS_AUD, { type: "text", value: runtimeVars.ACCESS_AUD });
+    assert.deepEqual(dev.env.ACCESS_LOCAL_DEV_MODE, { type: "text", value: "1" });
+    assert.equal(dev.env.ACCESS_LOCAL_JWKS_JSON, undefined);
     assert.equal(dev.env.SMTP_PASSWORD, undefined);
     assert.equal(dev.env.EMAIL.type, "send-email");
     assert.deepEqual(dev.env.AUTOMATION, validWorkerConfig().env.AUTOMATION);
 
     process.env.NODE_ENV = "production";
     const guardedBuild = (await configFn({ mode: "development", isPreview: false })).worker;
+    assert.equal(guardedBuild.env.ACCESS_LOCAL_DEV_MODE, undefined);
     assert.deepEqual(guardedBuild.env.CONTROL_PUBLIC_URL, {
       type: "text",
       value: runtimeVars.CONTROL_PUBLIC_URL,
@@ -175,12 +177,14 @@ test("cloudflare.config.ts merges .dev.vars only for local dev and never overrid
 
     delete process.env.NODE_ENV;
     const prod = (await configFn({ mode: "production", isPreview: false })).worker;
+    assert.equal(prod.env.ACCESS_LOCAL_DEV_MODE, undefined);
     assert.deepEqual(prod.env.CONTROL_PUBLIC_URL, {
       type: "text",
       value: runtimeVars.CONTROL_PUBLIC_URL,
     });
 
     const preview = (await configFn({ mode: "development", isPreview: true })).worker;
+    assert.equal(preview.env.ACCESS_LOCAL_DEV_MODE, undefined);
     assert.deepEqual(preview.env.CONTROL_PUBLIC_URL, {
       type: "text",
       value: runtimeVars.CONTROL_PUBLIC_URL,

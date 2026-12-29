@@ -153,7 +153,22 @@ export function timingSafeEqualString(a, b) {
 export async function verifyAccessRequest(request, env, kind = "browser") {
   if (kind !== "browser" && kind !== "admin") throw new Error(`Unknown Access verification kind: ${kind}`);
   const assertion = extractAccessAssertion(request, { allowCookie: kind === "browser" });
-  if (!assertion) throw new AccessAuthError("Cloudflare Access authentication is required", 401, "missing_token");
+  if (!assertion) {
+    // Local `astro dev` convenience: ONLY on loopback with matching origin and
+    // ONLY when no explicit local test JWKS is configured (E2E sets ACCESS_LOCAL_JWKS_JSON
+    // and therefore always requires real signed JWTs). Never active in production builds.
+    if (
+      isLocalAccessTestMode(request, env) &&
+      (typeof env.ACCESS_LOCAL_JWKS_JSON !== "string" || !env.ACCESS_LOCAL_JWKS_JSON.trim())
+    ) {
+      const localSubject = kind === "admin" ? "local-dev-service-token.access" : "local-dev-user";
+      const csrfToken = kind === "browser"
+        ? await deriveCsrfToken("local-dev-only-session", env.ACCESS_AUD, localSubject)
+        : null;
+      return { kind, assertion: "local-dev-only-session", subject: localSubject, csrfToken, expiresAt: new Date(Date.now() + 3600_000).toISOString(), localDev: true };
+    }
+    throw new AccessAuthError("Cloudflare Access authentication is required", 401, "missing_token");
+  }
 
   const expectedAudience = kind === "admin" ? env?.ACCESS_ADMIN_AUD : env?.ACCESS_AUD;
   if (typeof expectedAudience !== "string" || !expectedAudience) {

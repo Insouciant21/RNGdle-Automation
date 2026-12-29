@@ -40,6 +40,9 @@ export default defineConfig(({ mode, isPreview }) => {
   // Only `astro dev` merges .dev.vars. `cf build` without --mode also passes
   // mode "development", so require NODE_ENV !== "production" as well.
   if (!isPreview && mode === "development" && process.env.NODE_ENV !== "production") {
+    // Enables loopback-only local dev login / local test JWKS in `astro dev`.
+    // verifyBuildOutput rejects any ACCESS_LOCAL_* binding in deployable builds.
+    (env as Record<string, unknown>).ACCESS_LOCAL_DEV_MODE = bindings.text("1");
     const resourceBindings = new Set(["EMAIL", "AUTOMATION", "ASSETS", "AI"]);
     for (const [name, value] of Object.entries(readLocalDevVars())) {
       if (resourceBindings.has(name) || typeof value !== "string") continue;

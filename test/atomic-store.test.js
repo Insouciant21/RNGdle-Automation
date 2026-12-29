@@ -654,7 +654,7 @@ test("P2: authenticated POST /api/email/send on a delivery_unknown day records e
     body: JSON.stringify({ type: "result", date: "2026-10-18" }),
   }));
   assert.equal(crossOriginWrite.status, 403);
-  assert.equal((await service.fetch(new Request("https://control.example.com/api/auth/login", { method: "POST" }))).status, 404);
+  assert.equal((await service.fetch(new Request("https://control.example.com/api/auth/login", { method: "POST", headers: serviceBrowserHeaders({ method: "POST" }) }))).status, 404);
 
   const resend = await service.fetch(new Request("https://control.example.com/api/email/send", {
     method: "POST",

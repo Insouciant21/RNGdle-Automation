@@ -74,6 +74,11 @@ const KNOWN_TEMPLATES = [
 ];
 
 export function alertErrorSummary(error, maxLength = 300) {
+  const summary = alertErrorSummaryInner(error);
+  return summary.length > maxLength && maxLength > 3 ? `${summary.slice(0, maxLength - 3)}...` : summary;
+}
+
+function alertErrorSummaryInner(error) {
   if (error === null || typeof error !== "object") return "Unclassified error";
   if (error?.name === "AuthenticationRequiredError") return "RNGdle authentication is required";
 

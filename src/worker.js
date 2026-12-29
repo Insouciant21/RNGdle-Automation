@@ -36,7 +36,6 @@ export class Automation extends DurableObject {
 
   // Same-Worker RPC surface (typed via Cloudflare.Env in src/env.d.ts).
   // Called only by this Worker's middleware/handlers after Access verification.
-  rpcControlSession(context = {}) { return this.service.rpcControlSession(context); }
   rpcStatus() { return this.service.rpcStatus(); }
   rpcOverview() { return this.service.rpcOverview(); }
   rpcSettings() { return this.service.rpcSettings(); }

@@ -4,7 +4,9 @@ import { env } from "cloudflare:workers";
 // loopback HTTP fetches. Browser identity is verified by Access in middleware;
 // only browser-originated data requests use HTTP /api/*.
 export async function controlOverview() {
-  return env.AUTOMATION.getByName("primary").rpcOverview();
+  return /** @type {import("./overview-types.js").OverviewData} */ (
+    await env.AUTOMATION.getByName("primary").rpcOverview()
+  );
 }
 
 export async function controlSettings() {

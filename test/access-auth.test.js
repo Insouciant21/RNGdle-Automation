@@ -192,3 +192,27 @@ test("buildInternalRequest strips client-supplied x-rngdle-* headers, assertion 
   assert.equal(internal.headers.get("x-rngdle-custom-evil"), null);
   assert.equal(await internal.text(), '{"POEM_ENABLED":false}');
 });
+
+test("local dev auto-login is strictly gated to loopback+origin match and disabled when test JWKS is set", async () => {
+  const f = await createJwtFixture();
+  // Without ACCESS_LOCAL_JWKS_JSON, local dev mode allows loopback browser with matching origin
+  const devEnv = { ...f.env };
+  delete devEnv.ACCESS_LOCAL_JWKS_JSON;
+  const s = await verifyAccessRequest(req(null, { headers: { accept: "text/html" } }), devEnv, "browser");
+  assert.equal(s.localDev, true);
+  assert.equal(s.subject, "local-dev-user");
+  assert.ok(s.csrfToken);
+
+  // Non-loopback host: never bypasses (returns 401 missing_token).
+  const publicReq = new Request("https://control.example.com/api/overview", { headers: { accept: "text/html" } });
+  await assert.rejects(verifyAccessRequest(publicReq, devEnv, "browser"), (err) => err.status === 401);
+
+  // Origin mismatch between request and CONTROL_PUBLIC_URL: never bypasses.
+  const wrongPortReq = new Request("http://[::1]:9999/api/overview");
+  await assert.rejects(verifyAccessRequest(wrongPortReq, devEnv, "browser"), (err) => err.status === 401);
+
+  // Non-loopback Host header on localhost hostname -> still loopback hostname check uses URL hostname; explicit non-loopback URL is blocked above.
+
+  // With ACCESS_LOCAL_JWKS_JSON set (E2E mode), missing JWT must return 401.
+  await assert.rejects(verifyAccessRequest(req(null), f.env, "browser"), (err) => err.status === 401 && err.code === "missing_token");
+});
