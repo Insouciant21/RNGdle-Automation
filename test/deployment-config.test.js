@@ -7,10 +7,49 @@ import test from "node:test";
 import configFn, { runtimeVars } from "../cloudflare.config.ts";
 import { projectRoot, verifyBuildOutput } from "../scripts/deploy.mjs";
 
+// Independent literal expectations for committed infrastructure settings:
+// validWorkerConfig() must NOT be derived from cloudflare.config.ts, otherwise
+// comparing worker.env to it only compares configFn() with itself.
+function expectedResourceEnv() {
+  return {
+    EMAIL: {
+      type: "send-email",
+      allowedSenderAddresses: ["rngdle-automation@notify.moeblue.top"],
+    },
+    LOGIN_RATE_LIMITER: {
+      type: "rate-limit",
+      namespace: "1001",
+      simple: { limit: 10, period: 60 },
+    },
+    AUTOMATION: {
+      type: "durable-object",
+      worker: "rngdle-automation",
+      exportName: "Automation",
+    },
+    ASSETS: { type: "assets" },
+    AI: { type: "ai", dev: { remote: true } },
+  };
+}
+
 function validWorkerConfig() {
-  const { worker } = configFn({ mode: "production", isPreview: false });
-  const { entrypoint: _entrypoint, ...built } = worker;
-  return JSON.parse(JSON.stringify(built));
+  return {
+    name: "rngdle-automation",
+    compatibilityDate: "2026-10-18",
+    compatibilityFlags: ["nodejs_compat"],
+    domains: ["rngdle.moeblue.top"],
+    workersDev: false,
+    previewUrls: false,
+    limits: { cpuMs: 30000 },
+    observability: { enabled: true },
+    triggers: [{ type: "scheduled", schedule: "5 * * * *" }],
+    env: {
+      ...expectedResourceEnv(),
+      ...Object.fromEntries(
+        Object.entries(runtimeVars).map(([name, value]) => [name, { type: "text", value }]),
+      ),
+    },
+    exports: { Automation: { type: "durable-object", storage: "sqlite" } },
+  };
 }
 
 test("cloudflare.config.ts declares committed production vars, domains, and resources without unsafe metadata", async () => {
@@ -24,6 +63,15 @@ test("cloudflare.config.ts declares committed production vars, domains, and reso
   assert.deepEqual(worker.exports, { Automation: { type: "durable-object", storage: "sqlite" } });
   assert.equal(worker.unsafe, undefined);
   assert.deepEqual(worker.env, validWorkerConfig().env);
+  for (const [name, expected] of Object.entries(expectedResourceEnv())) {
+    assert.deepEqual(worker.env[name], expected, `resource binding ${name} must match its committed settings`);
+  }
+  assert.deepEqual(Object.keys(runtimeVars).sort(), [
+    "CONTROL_PUBLIC_URL",
+    "CONTROL_SESSION_DAYS",
+    "LLM_MAX_ATTEMPTS",
+    "LLM_MODEL",
+  ]);
 });
 
 test("astro.config.mjs keeps remote bindings off unless `astro dev` is running", async () => {
