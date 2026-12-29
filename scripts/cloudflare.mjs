@@ -15,7 +15,13 @@ async function privateFile(file, value) {
   await fs.writeFile(file, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
   await fs.chmod(file, 0o600);
 }
-const read = async (file) => JSON.parse(await fs.readFile(file, "utf8"));
+const read = async (file) => {
+  let text;
+  try { text = await fs.readFile(file, "utf8"); }
+  catch (error) { throw Object.assign(new Error(`Unable to read file: ${file} (${error.code ?? "read error"})`), { code: error.code }); }
+  try { return JSON.parse(text); }
+  catch { throw new Error(`Invalid JSON in ${file}`); }
+};
 async function localVariables() {
   let local = {};
   try { local = parseEnv(await fs.readFile(".dev.vars", "utf8")); }
@@ -41,24 +47,31 @@ async function uploadSecrets(secrets, workerName) {
 const accessCredentialsPath = process.env.ACCESS_CLIENT_CREDENTIALS ?? "data/cloudflare-access-client.json";
 const DISABLE_BEARER = process.env.ADMIN_DISABLE_BEARER === "1";
 
+function validHeaderValue(value) {
+  // Must be non-empty and contain no control chars (incl. CR/LF) or leading/trailing spaces,
+  // so Headers construction can never throw a value-echoing error.
+  return typeof value === "string" && value.length > 0 && value === value.trim() && !/[\x00-\x1f\x7f]/.test(value);
+}
+
 async function readAccessServiceToken() {
   let stat;
   try { stat = await fs.stat(accessCredentialsPath); }
-  catch (error) { if (error.code === "ENOENT") return null; throw error; }
-  // Refuse world/group-readable credential files on POSIX systems.
-  if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
+  catch (error) { if (error.code === "ENOENT") return null; throw new Error(`Unable to stat ${accessCredentialsPath}`); }
+  if (process.platform !== "win32" && (stat.mode & 0o777) !== 0o600) {
     throw new Error(`${accessCredentialsPath} must have 0600 permissions (run: chmod 600 ${accessCredentialsPath})`);
   }
-  const raw = await read(accessCredentialsPath);
-  const clientId = raw.clientId ?? raw.client_id;
-  const clientSecret = raw.clientSecret ?? raw.client_secret;
-  if (typeof clientId !== "string" || !clientId.trim() || typeof clientSecret !== "string" || !clientSecret.trim()) {
-    throw new Error(`${accessCredentialsPath} must contain non-empty clientId and clientSecret strings`);
+  let raw;
+  try { raw = await read(accessCredentialsPath); }
+  catch { throw new Error(`${accessCredentialsPath} must be valid JSON containing clientId and clientSecret`); }
+  const clientId = raw?.clientId ?? raw?.client_id;
+  const clientSecret = raw?.clientSecret ?? raw?.client_secret;
+  if (!validHeaderValue(clientId) || !validHeaderValue(clientSecret)) {
+    throw new Error(`${accessCredentialsPath} must contain non-empty single-line clientId and clientSecret strings without control characters`);
   }
-  return { clientId: clientId.trim(), clientSecret: clientSecret.trim() };
+  return { clientId, clientSecret };
 }
 
-async function readBoundedBody(response, maximum = 64 * 1024) {
+async function readBoundedBody(response, maximum) {
   const chunks = [];
   let size = 0;
   for await (const chunk of response.body ?? []) {
@@ -95,13 +108,26 @@ async function endpoint(action, method = "GET", payload) {
     throw new Error("No admin credentials found: set token in data/cloudflare-admin.json or configure a 0600 Access Service Token file");
   }
 
+  if (!validHeaderValue(headers.Authorization)) {
+    delete headers.Authorization;
+  }
+  if (!headers.Authorization && !serviceToken) {
+    throw new Error("No valid admin credentials found: set token in data/cloudflare-admin.json or configure a 0600 Access Service Token file");
+  }
   // Never follow redirects with Service Token / Bearer credentials attached.
-  const response = await fetch(new URL(`/__admin/${action}`, origin), {
-    method,
-    headers,
-    redirect: "manual",
-    body: payload ? JSON.stringify(payload) : undefined,
-  });
+  let response;
+  try {
+    response = await fetch(new URL(`/__admin/${action}`, origin), {
+      method,
+      headers,
+      redirect: "manual",
+      body: payload ? JSON.stringify(payload) : undefined,
+    });
+  } catch (error) {
+    // Never echo raw fetch/header exception messages that might include request header values.
+    const code = error?.cause?.code ?? error?.code ?? "network error";
+    throw new Error(`Admin endpoint request failed (${code})`);
+  }
   const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
   if (response.status >= 300 && response.status < 400) {
     await response.body?.cancel().catch(() => {});
@@ -113,7 +139,11 @@ async function endpoint(action, method = "GET", payload) {
     }
     throw new Error(`Admin endpoint returned redirect HTTP ${response.status}${locationSummary} (Cloudflare Access may have rejected the Service Token or app path policy)`);
   }
-  const text = await readBoundedBody(response);
+  // Successful full backups can exceed 64 KiB (45 days of roll/poem/achievement data);
+  // allow up to the 2 MiB import ceiling on exports so any exportable backup is restorable.
+  // Error responses and small command responses stay bounded at 64 KiB.
+  const bodyLimit = response.ok ? (action === "export" ? 2 * 1024 * 1024 : 256 * 1024) : 64 * 1024;
+  const text = await readBoundedBody(response, bodyLimit);
   const looksHtml = contentType.includes("text/html") || /^\s*<!doctype html|^\s*<html/i.test(text);
   if (!contentType.includes("application/json") || looksHtml) {
     const snippet = text.replace(/\s+/g, " ").slice(0, 200);
@@ -176,12 +206,15 @@ if (command === "init") {
   await privateFile(credentialsPath, credentials);
   console.log(`Admin origin: ${credentials.origin}`);
 } else if (command === "import") {
-  if (!args[0]) throw new Error("Usage: pnpm cloudflare import <backup.json>");
-  console.log(JSON.stringify(await endpoint("import", "POST", await read(args[0]))));
+  const positionals = args.filter((arg) => arg !== "--no-bearer");
+  if (!positionals[0]) throw new Error("Usage: pnpm cloudflare import <backup.json>");
+  console.log(JSON.stringify(await endpoint("import", "POST", await read(positionals[0]))));
 } else if (["status", "pause", "resume"].includes(command)) {
   console.log(JSON.stringify(await endpoint(command, command === "status" ? "GET" : "POST"), null, 2));
 } else if (command === "verify") {
-  console.log(JSON.stringify(await endpoint("verify", "POST", { type: args[0] }), null, 2));
+  const positionals = args.filter((arg) => arg !== "--no-bearer");
+  if (!positionals[0]) throw new Error("Usage: pnpm cloudflare verify <email-binding|rngdle|poem|email>");
+  console.log(JSON.stringify(await endpoint("verify", "POST", { type: positionals[0] }), null, 2));
 } else if (command === "backup") {
   const fileArg = args.find((arg) => !arg.startsWith("--"));
   const destination = fileArg ?? `backups/workers-${new Date().toISOString().replaceAll(":", "-")}.json`;

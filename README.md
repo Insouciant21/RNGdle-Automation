@@ -55,7 +55,7 @@ mise run build
 
 ### Cloudflare Access Service Token（管理 CLI 过渡支持）
 
-`pnpm run cloudflare` 的 `/__admin/*` 请求支持 Cloudflare Access Service Token：将 Service Token 写入仓库根目录下权限为 `0600` 的私有文件 `data/cloudflare-access-client.json`（路径可用环境变量 `ACCESS_CLIENT_CREDENTIALS` 覆盖，`data/` 已被 `.gitignore` 忽略）：
+`pnpm run cloudflare` 的 `/__admin/*` 请求支持 Cloudflare Access Service Token：将 Service Token 写入仓库根目录下权限严格为 `0600` 的私有文件 `data/cloudflare-access-client.json`（路径可用环境变量 `ACCESS_CLIENT_CREDENTIALS` 覆盖，`data/` 已被 `.gitignore` 忽略）：
 
 ```json
 {

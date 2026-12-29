@@ -227,3 +227,120 @@ test("CLI never follows redirects with credentials and handles HTML or non-JSON 
   assert.match(unauthorized.stderr, /Not found/);
   await assert.rejects(() => fs.stat(path.join(directory, "backup.json")));
 });
+
+
+test("CLI saves exports larger than 64 KiB (up to 2 MiB) while keeping error responses bounded", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-export-size-test-"));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const adminFile = path.join(directory, "admin.json");
+  await writePrivate(adminFile, { origin: "https://unused.invalid", token: "synthetic-bearer" });
+
+  // Build a realistic export > 64 KiB.
+  const bigDays = {};
+  for (let i = 0; i < 45; i++) {
+    const date = new Date(Date.UTC(2026, 0, i + 1)).toISOString().slice(0, 10);
+    bigDays[date] = {
+      status: "success",
+      emailSentAt: `${date}T01:05:00Z`,
+      result: { number: 100000 + i, earnedEp: 200, totalEp: 5000, badges: [{ id: "A", label: "Alpha badge", emoji: "✨", description: "Synthetic badge description text", score: 50 }], poem: "mountains rise above the quiet valley" },
+      achievements: { totalAwards: 10, newlyUnlocked: [], poetry: { total: 10 } },
+    };
+  }
+  const exportPayload = {
+    version: 1,
+    state: { version: 1, days: bigDays },
+    cookies: { version: 1, cookies: { session: "synthetic-cookie-value" } },
+    meta: { paused: false },
+    filler: "x".repeat(80 * 1024),
+  };
+  const serialized = JSON.stringify(exportPayload);
+  assert.ok(Buffer.byteLength(serialized) > 64 * 1024);
+
+  const mock = await startMockAdmin(context, (_req, res, count) => {
+    if (count === 1) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(serialized);
+      return;
+    }
+    // Error response larger than 64 KiB is rejected.
+    res.writeHead(500, { "content-type": "application/json" });
+    res.end(JSON.stringify({ message: "boom", detail: "y".repeat(100 * 1024) }));
+  });
+  const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
+  const env = { PATH: process.env.PATH, ADMIN_CREDENTIALS: adminFile, ACCESS_CLIENT_CREDENTIALS: path.join(directory, "absent.json"), ADMIN_ORIGIN: mock.origin };
+
+  const backup = await runCli(script, ["backup", path.join(directory, "out.json")], { cwd: directory, env });
+  assert.equal(backup.status, 0, backup.stderr);
+  const saved = JSON.parse(await fs.readFile(path.join(directory, "out.json"), "utf8"));
+  assert.equal(Object.keys(saved.state.days).length, 45);
+  assert.equal((await fs.stat(path.join(directory, "out.json"))).mode & 0o777, 0o600);
+
+  const tooBigError = await runCli(script, ["status"], { cwd: directory, env });
+  assert.notEqual(tooBigError.status, 0);
+  assert.match(tooBigError.stderr, /unexpectedly large response/);
+});
+
+test("CLI never leaks sentinel clientSecret on malformed JSON or control characters", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-secret-redaction-test-"));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const sentinel = "SENTINEL_SECRET_DO_NOT_PRINT_987654321";
+  const accessFile = path.join(directory, "access.json");
+  const adminFile = path.join(directory, "admin.json");
+  await writePrivate(adminFile, { origin: "https://unused.invalid", token: "synthetic-bearer" });
+
+  const mock = await startMockAdmin(context, (_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
+  const env = { PATH: process.env.PATH, ADMIN_CREDENTIALS: adminFile, ACCESS_CLIENT_CREDENTIALS: accessFile, ADMIN_ORIGIN: mock.origin };
+
+  // Case 1: malformed one-line JSON containing sentinel trailing comma.
+  await fs.writeFile(accessFile, `{"clientId":"cid.access","clientSecret":"${sentinel}",}\n`, { mode: 0o600 });
+  await fs.chmod(accessFile, 0o600);
+  const badJson = await runCli(script, ["status"], { cwd: directory, env });
+  assert.notEqual(badJson.status, 0);
+  assert.doesNotMatch(badJson.stdout + badJson.stderr, new RegExp(sentinel));
+  assert.match(badJson.stderr, /must be valid JSON/);
+
+  // Case 2: embedded newline inside clientSecret (Headers.append would echo value).
+  await writePrivate(accessFile, { clientId: "cid.access", clientSecret: `line1\n${sentinel}` }, 0o600);
+  const badHeader = await runCli(script, ["status"], { cwd: directory, env });
+  assert.notEqual(badHeader.status, 0);
+  assert.doesNotMatch(badHeader.stdout + badHeader.stderr, new RegExp(sentinel));
+
+  // Case 3: 0700 permissions are rejected.
+  await writePrivate(accessFile, { clientId: "cid.access", clientSecret: sentinel }, 0o700);
+  const badMode = await runCli(script, ["status"], { cwd: directory, env });
+  assert.notEqual(badMode.status, 0);
+  assert.match(badMode.stderr, /0600/);
+  assert.equal(mock.requests.length, 0);
+});
+
+test("--no-bearer works in any argument position for import and verify", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-flag-order-test-"));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const accessFile = path.join(directory, "access.json");
+  await writePrivate(accessFile, { clientId: "cid.access", clientSecret: "synthetic-client-secret" });
+  const adminFile = path.join(directory, "admin.json");
+  await writePrivate(adminFile, { origin: "https://unused.invalid", token: "synthetic-legacy-bearer" });
+  const backupFile = path.join(directory, "backup.json");
+  await writePrivate(backupFile, { version: 1 });
+
+  const mock = await startMockAdmin(context, (req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
+  const env = { PATH: process.env.PATH, ADMIN_CREDENTIALS: adminFile, ACCESS_CLIENT_CREDENTIALS: accessFile, ADMIN_ORIGIN: mock.origin };
+
+  const imp = await runCli(script, ["import", "--no-bearer", backupFile], { cwd: directory, env });
+  assert.equal(imp.status, 0, imp.stderr);
+  assert.equal(mock.requests[0].url, "/__admin/import");
+  assert.equal(mock.requests[0].headers.authorization, undefined);
+  assert.equal(mock.requests[0].body, JSON.stringify({ version: 1 }));
+
+  const ver = await runCli(script, ["verify", "--no-bearer", "email-binding"], { cwd: directory, env });
+  assert.equal(ver.status, 0, ver.stderr);
+  assert.equal(mock.requests[1].body, JSON.stringify({ type: "email-binding" }));
+});
