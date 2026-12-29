@@ -428,7 +428,7 @@ export class AutomationService {
         if (request.headers.get(INTERNAL_HEADERS.kind) !== "admin") return json({ message: "Not found" }, 404);
         const action = url.pathname === "/__admin" ? "" : url.pathname.slice("/__admin/".length);
         if (action === "pitr" || action.startsWith("pitr/")) {
-          return await this.exclusive(() => this.pitAdmin(request, url, action));
+          return await this.exclusive(() => this.pitAdmin(request, action));
         }
         if (request.method === "POST" && (action === "pause" || action === "resume")) {
           return await this.handlePauseResume(action);
@@ -755,7 +755,7 @@ export class AutomationService {
 
   // PITR admin endpoints (`/__admin/pitr/*`), reachable ONLY from Worker after
   // Access Service Token verification (`INTERNAL_HEADERS.kind === "admin"`).
-  async pitAdmin(request, url, action) {
+  async pitAdmin(request, action) {
     if (request.headers.get(INTERNAL_HEADERS.kind) !== "admin") {
       fail("PITR endpoints require an Access Service Token admin session", 403, "admin_required");
     }

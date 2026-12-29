@@ -131,24 +131,31 @@ pnpm exec cf durable-objects export \
 
 - **启动守卫与 Fail-Closed（故障关闭）保护**：
   - `"primary"` 构造函数在 `ctx.blockConcurrencyWhile(...)` 中读取 guard DO：
-    - 若存在 guard 记录 → 强制 `meta.paused = true`、`storage.deleteAlarm()`，并将 `preparing` / `armed` 阶段收敛为 `phase: "restored_paused"` 写回 guard DO（标明恢复会话已启动且保持暂停）；
+    - 若存在 guard 记录 → **总是强制 `meta.paused = true` 并 `storage.deleteAlarm()`**（覆盖任何从旧快照恢复出的 `paused: false`），然后按是否有“恢复已登记”的证据分别处理：
+      - `phase === "armed"`（前一会话已成功调用 `onNextSessionRestoreBookmark` 并把返回的 `undoBookmark` 持久化到独立 guard DO，现又处于**新会话**，说明平台已完成下一次会话的恢复边界）：收敛为 `phase: "restored_paused"` 写回 guard DO，同时保持 `paused: true`；
+      - `phase === "preparing"`（在调用 `onNextSessionRestoreBookmark` **之前**写入的占位记录，或登记结果未知的记录，**没有恢复已登记的证据**）：**绝不**推进为 `restored_paused`，而是保持 `phase: "preparing"` 并标记 `uncertain: true`、`paused: true` 写回 guard DO，继续 fail-closed 阻断所有副作用，避免 CLI 或同 `operationId` 幂等重试把一次中断在登记前的操作误判为“已恢复”；
+    - 若启动收敛写回 guard DO 失败（例如 guard 临时不可达）→ 记录 `_startupNeedsConvergence = true` 与启动时观察到的 `operationId`，内存标记 `guardUnavailable = true`；后续 `pitr-status` 会对**同一笔启动时观察到的操作**重试收敛，**直到收敛写回成功后才返回 `phase: "restored_paused"` 与 `guardUnavailable: false`**（期间业务一直保持暂停）；
     - 若读取 guard DO 失败/超时 → 内存标记 `guardUnavailable = true`（fail-closed），尽力强制 `paused = true` 并清除 DO Alarm。
   - 只要 guard 记录存在**或** guard 读取不可达，以下所有副作用入口全部被阻断（抛带 `code` 的错误：guard 活跃时 `409 pitr_guard_active`，guard 不可达时 `503 pitr_guard_unavailable`）：工作流阶段执行（`runWorkflowStageStep` / `executeDueWorkflow`）、回赞（`tickReturnLikes` / `schedule` / `alarm`）、收信 magic link 登录（`processInboundEmail` / `authenticateLink`）、所有非只读 `/api/*`（`PATCH /api/settings`、`POST /api/email/send`、`POST /api/achievements/refresh`、`POST /api/auth-link`）、`/__admin/import`、`/__admin/verify`，以及 `resume`（`/__admin/resume` 返回 409；`pause` 仍允许）。
   - 调度层面同样受保护：`readWorkflowState` 在 guard 激活期间返回 `action: "wait"`（`timeoutMs` 60 秒，已有 `DailyWorkflow` 实例安静等待而不是报错或误报 `complete`）；`workflowWatchdogSnapshot` 返回 `ensureWorkflow: false`；`0 1 * * *` 每日创建实例的 cron 在创建前先调用 `pitrGuardActive()`，为真或查询失败时直接跳过创建。只读接口（`status`、`export`、`GET /api/*`、`pitr-status`）仍可读取以便人工核对数据。
 
 - **安全恢复时序（`PitCoordinator.performPlan`）**（在 `exclusive` 串行队列内执行）：
   1. 校验 `confirm: "RESTORE"` 与目标参数（`bookmark` 与 `timestamp` 二选一；`bookmark` 必须是非全零、非占位的合法字符串；`timestamp` 支持 ISO-8601 或毫秒时间戳并转为 `new Date(ms)` 传给 `getBookmarkForTime`）；支持可选的 `operationId`（8–64 位字母数字/下划线/连字符，缺省自动生成 UUID）。
-  2. 幂等与冲突检查：若 guard 中已有**相同 `operationId`** 且 `phase === "restored_paused"`，直接返回 `alreadyApplied: true`（**不重新恢复、不重新 abort**）；若已有**不同 `operationId`** 的 guard 记录，新 `restore` 一律返回 `409`（提示先 `pitr-clear-guard` 或用 `pitr-undo`）。同 `operationId` 处于 `preparing`/`armed` 的未完成重试会沿用 guard 中原始 `targetBookmark` / `preRestoreBookmark` 继续安全执行。
+  2. 幂等与冲突检查：若 guard 中已有**相同 `operationId`** 且 `phase === "restored_paused"`，直接返回 `alreadyApplied: true`（**不重新恢复、不重新 abort**）；若已有**不同 `operationId`** 的 guard 记录，新 `restore` 一律返回 `409`（处于 `preparing`/`armed` 时返回 `pitr_operation_in_progress`，已完成 `restored_paused` 时返回 `pitr_guard_active` 提示先 `pitr-clear-guard` 或用 `pitr-undo`）。同 `operationId` 处于 `preparing`（含重启后 `uncertain: true` 的未确认记录）的未完成重试会沿用 guard 中原始 `targetBookmark` / `preRestoreBookmark` 继续安全执行（不会返回 `alreadyApplied: true`，也不会被 CLI 当作成功）；同 `operationId` 处于 `armed` 且会话尚未重启时只补发 `abort` 而不重复登记恢复。
   3. 在写 guard 之前先解析目标 bookmark（timestamp 查询后端不支持 PITR、时间超出 30 天保留期或返回无效书签时**立即返回 400/501**，此时 guard 未激活，业务不被误锁）。
   4. **先写 guard DO（`phase: "preparing"`）**：包含 `operationId`、`mode`、`targetObjectId`（primary 十六进制 ID）、`requestedAt`、`targetBookmark`、尽力获取的 `preRestoreBookmark`。写失败则不进行后续步骤。
   5. 将 primary `meta.paused = true` 并 `deleteAlarm()`。
   6. 调用 `ctx.storage.onNextSessionRestoreBookmark(targetBookmark)` 取得返回的 `undoBookmark`：
      - 若后端抛“不支持 point-in-time recovery”（例如**本地 Miniflare/workerd 本地存储**）→ 自动清理刚写入的 guard 记录并返回 **HTTP 501 `pitr_unsupported`**（保持业务暂停，**不会把操作员锁死在 guard 中，也不会 abort**）；
-     - 若发生其他未知错误 → **保留 guard** 继续 fail-closed 保护并返回 503。
-  7. 将 `{ undoBookmark, phase: "armed" }` 持久化到 guard DO（带有限重试）。若重试全部失败，**绝不调用 `ctx.abort()`**（避免没有持久化 `undoBookmark` 的裸奔恢复），guard 保持激活并返回 503。
+     - 若发生其他未知错误 → 登记结果**不确定**（`_sessionRestoreRegistration = "uncertain"`），**保留 guard** 继续 fail-closed 保护并返回 503 `pitr_preparation_failed`。
+  7. 将 `{ undoBookmark, phase: "armed" }` 持久化到 guard DO（带有限重试）。若重试全部失败，**绝不调用 `ctx.abort()`**（避免在没有持久化 `undoBookmark` 的情况下主动重启），guard 保持激活并返回 503 `pitr_guard_persist_failed`。**注意：此时恢复已在存储层登记（只是 `undoBookmark` 尚未写入 guard），原会话绝不会静默撤销该登记。**
   8. 全部就绪后调用 `this.ctx.abort("PITR restore requested", { retryAlarm: false })`。这会立即终止当前 DO 会话（客户端会看到连接中断或 HTTP 5xx），下一次会话启动时平台执行 PITR 回滚，同时构造函数 `blockConcurrencyWhile` 读到独立 guard DO 中的记录，再次强制 `paused = true`、清闹钟并将 phase 推进到 `restored_paused`（`blockConcurrencyWhile` 保证在第一笔业务请求进入前完成）。
   - 撤销（`pitr-undo`）使用**同一协议**，目标书签取 guard 记录中的 `undoBookmark || preRestoreBookmark`；不带 guard 记录或两个书签均不可用时返回 `409 pitr_undo_unavailable`。
-  - 解除保护（`pitr-clear-guard`）：先确保 `meta.paused = true` 并清除闹钟，然后删除 guard DO 记录，**业务仍保持 `paused = true`**（绝不自动恢复任务）；操作员核对恢复结果无误后再显式执行 `pnpm run cloudflare resume` 重新启用调度。
+  - 解除保护（`pitr-clear-guard`）的安全限制（**防止删除保护后旧快照带着 `paused: false` 自动执行**）：
+    - 若**当前会话**已经调用过 `onNextSessionRestoreBookmark`（成功，或结果未知尚未跨会话重启），`pitr-clear-guard` **一律拒绝并返回 `409 pitr_restore_pending_restart`**——因为平台会在下一次会话启动时把数据库回滚到旧快照（旧快照里可能是 `paused: false`），若此刻删掉独立 guard，下一会话启动时将没有 guard 拦住它重跑任务/发信。
+    - 若 guard 记录处于 `armed`（已登记恢复但尚未完成跨会话启动收敛），同样拒绝清除并返回 `409 pitr_restore_pending_restart`。
+    - 正确的处理方式是：若想让恢复真正落地，用**相同 `operationId`** 重新执行 `pitr-restore` / `pitr-undo` 补齐 `armed` 持久化并触发 `abort()` 进入新会话；新会话 `startup()` 会在任何业务请求进入前强制 `paused = true`、把 `armed` 收敛为 `restored_paused`（若此前卡在 `preparing` 则保持 `preparing` + `uncertain: true`，不会报成功）。平台 PITR 只在登记的“下一次会话”启动时应用一次，进入新会话后不会再遗留待执行的恢复，此时在任何业务仍处于 `paused: true` 的前提下执行 `pitr-clear-guard` 都是安全的。
+    - 只有在允许清除的情况下，`pitr-clear-guard` 才会先确保 `meta.paused = true` 并清除闹钟，再删除 guard DO 记录，**业务仍保持 `paused = true`**（绝不自动恢复任务）；操作员核对恢复结果无误后再显式执行 `pnpm run cloudflare resume` 重新启用调度。
 
 - **CLI 命令与重连确认**（通过 Access Service Token 鉴权）：
   ```bash
@@ -156,7 +163,11 @@ pnpm exec cf durable-objects export \
   pnpm run cloudflare pitr-bookmark
   pnpm run cloudflare pitr-status
 
-  # 执行恢复（生产真实恢复属破坏性原地覆盖操作，需人工明确决策）：
+  # 【必做前置步骤】手动导出一份完整业务备份到本地（CLI 不会自动备份，不会替你生成导出文件）：
+  # 注意：该导出包含业务历史数据，保存在已被 .gitignore 忽略的 backups/ 目录（权限 0600）。
+  pnpm run cloudflare backup "backups/workers-pre-pitr-$(date -u +%Y%m%dT%H%M%SZ).json"
+
+  # 执行恢复（生产真实恢复属破坏性原地覆盖操作，需人工明确决策；必须先完成上面的手动 backup）：
   pnpm run cloudflare pitr-restore <bookmark> [--operation-id <id>]
   pnpm run cloudflare pitr-restore --timestamp "2026-12-29T01:00:00Z"
   # 位置参数带 'T' ISO 时间或纯长数字毫秒会自动识别为 timestamp；也可用 --bookmark / --timestamp 显式指定
@@ -169,7 +180,8 @@ pnpm exec cf durable-objects export \
   pnpm run cloudflare resume
   ```
   - CLI 会为每次 `pitr-restore` / `pitr-undo` 生成 `operationId` 并发送 `confirm: "RESTORE"`。若请求返回明确的 JSON 4xx 或带结构化 `code` 的 5xx（如 `pitr_guard_active` 409、`pitr_unsupported` 501、`pitr_guard_persist_failed` 503），CLI **立即报错退出**，不会重试或误报成功。
-  - 若请求因 `ctx.abort()` 导致连接重置、网络错误或返回非 JSON 的 5xx 页面（DO 重启期间的正常表现），CLI 会打印提示并在有界次数内轮询 `pitr/status`（默认 30 次 × 2 秒，可用 `--poll-attempts` / `--poll-interval-ms` 或 `PITR_POLL_ATTEMPTS` / `PITR_POLL_INTERVAL_MS` 调整），**仅当 `operationId` 匹配、`phase === "restored_paused"` 且 `paused === true` 同时满足时**才输出 `confirmed: true` 并退出码 0；超时未达成则退出码非 0 并提示人工检查 `pitr-status`，绝不把连接中断本身当作恢复成功。
+  - 参数在本地严格校验后才发请求：`pitr-restore` 要求位置参数与 `--bookmark` / `--timestamp` **合计恰好 1 个目标**（多传、混传、重复 flag 或未知 flag 直接在本地报错退出，发送 0 个 HTTP 请求）；`pitr-undo` **拒绝任何位置目标参数以及 `--bookmark` / `--timestamp`**。
+  - 若请求因 `ctx.abort()` 导致连接重置、网络错误、读取 5xx 响应体中途断开，或返回非 JSON 的 5xx 页面（DO 重启期间的正常表现），CLI 会打印提示并在有界次数内轮询 `pitr/status`（默认 30 次 × 2 秒，可用 `--poll-attempts` / `--poll-interval-ms` 或 `PITR_POLL_ATTEMPTS` / `PITR_POLL_INTERVAL_MS` 调整），**仅当 `operationId` 匹配、`phase === "restored_paused"` 且 `paused === true` 同时满足时**才输出 `confirmed: true` 并退出码 0；`phase` 停留在 `preparing`（例如 `uncertain: true`）永远不会满足确认条件。超时未达成则退出码非 0 并提示人工检查 `pitr-status`，绝不把连接中断本身当作恢复成功。明确拒绝（4xx 或带结构化 `code` 的 5xx）与响应体超过大小上限（64 KiB / 导出 2 MiB）会**立即报错退出、不进入轮询**。
   - **本地开发限制**：本地 workerd/Miniflare 的 SQLite 后端不实现 PITR journal，因此本地调用 `pitr-bookmark` 返回 501 `pitr_unsupported`，调用 `pitr-restore` 返回 501 且自动清理 guard 保持暂停。本 PR 的生产验收**只做只读检查（`pitr-bookmark` / `pitr-status`），严禁在生产 `"primary"` 上执行真实恢复**。
 
 ## 配置与安全

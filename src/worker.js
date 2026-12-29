@@ -60,7 +60,7 @@ export class Automation extends DurableObject {
 
     let pit = null;
     if (hasFullDoContext) {
-      const guardBackend = createGuardDoBackend(namespace.getByName(PITR_GUARD_NAME));
+      const guardBackend = createGuardDoBackend(() => namespace.getByName(PITR_GUARD_NAME));
       pit = new PitCoordinator({
         rawStorage: ctx.storage,
         serviceStorage: null, // wired after service construction below
@@ -122,23 +122,25 @@ export class Automation extends DurableObject {
     return this.service.tickReturnLikes();
   }
 
-  inboundEmail(payload) {
+  async inboundEmail(payload) {
     this.assertPrimary();
-    return Promise.resolve(this.guardReady).then(() => this.service.processInboundEmail(payload));
+    await this.guardReady;
+    return this.service.processInboundEmail(payload);
   }
 
   // Same-Worker RPC surface (typed via Cloudflare.Env in src/env.d.ts).
   // Called only by this Worker's middleware/handlers after Access verification.
-  rpcStatus() { this.assertPrimary(); return Promise.resolve(this.guardReady).then(() => this.service.rpcStatus()); }
-  rpcOverview() { this.assertPrimary(); return Promise.resolve(this.guardReady).then(() => this.service.rpcOverview()); }
-  rpcSettings() { this.assertPrimary(); return Promise.resolve(this.guardReady).then(() => this.service.rpcSettings()); }
-  rpcLogs(options) { this.assertPrimary(); return Promise.resolve(this.guardReady).then(() => this.service.rpcLogs(options)); }
-  readWorkflowState(date) { this.assertPrimary(); return Promise.resolve(this.guardReady).then(() => this.service.readWorkflowState(date)); }
-  runWorkflowStageStep(date, stage, attemptKey) { this.assertPrimary(); return Promise.resolve(this.guardReady).then(() => this.service.runWorkflowStageStep(date, stage, attemptKey)); }
-  tickReturnLikes() { this.assertPrimary(); return Promise.resolve(this.guardReady).then(() => this.service.tickReturnLikes()); }
-  workflowWatchdogSnapshot(date) { this.assertPrimary(); return Promise.resolve(this.guardReady).then(() => this.service.workflowWatchdogSnapshot(date)); }
-  ensureLikesAlarm() { this.assertPrimary(); return Promise.resolve(this.guardReady).then(() => this.service.ensureLikesAlarm()); }
-  pitrGuardActive() { this.assertPrimary(); return Promise.resolve(this.guardReady).then(() => this.service.pitrGuardActive()); }
+  async #forPrimary(fn) { this.assertPrimary(); await this.guardReady; return fn(this.service); }
+  rpcStatus() { return this.#forPrimary((s) => s.rpcStatus()); }
+  rpcOverview() { return this.#forPrimary((s) => s.rpcOverview()); }
+  rpcSettings() { return this.#forPrimary((s) => s.rpcSettings()); }
+  rpcLogs(options) { return this.#forPrimary((s) => s.rpcLogs(options)); }
+  readWorkflowState(date) { return this.#forPrimary((s) => s.readWorkflowState(date)); }
+  runWorkflowStageStep(date, stage, attemptKey) { return this.#forPrimary((s) => s.runWorkflowStageStep(date, stage, attemptKey)); }
+  tickReturnLikes() { return this.#forPrimary((s) => s.tickReturnLikes()); }
+  workflowWatchdogSnapshot(date) { return this.#forPrimary((s) => s.workflowWatchdogSnapshot(date)); }
+  ensureLikesAlarm() { return this.#forPrimary((s) => s.ensureLikesAlarm()); }
+  pitrGuardActive() { return this.#forPrimary((s) => s.pitrGuardActive()); }
 }
 
 export default {

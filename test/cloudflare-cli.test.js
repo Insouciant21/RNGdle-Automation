@@ -572,3 +572,144 @@ test("CLI PITR commands build exact requests, enforce confirmation, and poll sta
   assert.equal(JSON.parse(clearOut.stdout).cleared, true);
   assert.ok(mock.requests.some((r) => r.url === "/__admin/pitr/clear-guard" && r.method === "POST"));
 });
+
+test("CLI P2 #5: partial-body 5xx socket disconnect triggers status polling; oversized body and explicit 5xx codes do NOT", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-pitr-stream-cli-test-"));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const accessFile = path.join(directory, "access.json");
+  await writePrivate(accessFile, { clientId: "cid.access", clientSecret: "synthetic-pitr-stream-secret" });
+
+  const VALID_BM = "00000001-00000002-a1b2c3d4e5f6a7b8c9d0e1f2";
+  let mode = "partial-body-disconnect";
+  let expectedOpId = null;
+  let pollCount = 0;
+  const statusRequests = () => mock.requests.filter((r) => r.url === "/__admin/pitr/status");
+
+  const mock = await startMockAdmin(context, (req, res) => {
+    const lastReq = mock.requests[mock.requests.length - 1];
+    const url = new URL(lastReq.url, "http://localhost");
+    if (url.pathname === "/__admin/pitr/status" && req.method === "GET") {
+      pollCount++;
+      res.writeHead(200, { "content-type": "application/json" });
+      if (mode === "partial-body-disconnect") {
+        // Also exercise startup-convergence retry shape: armed for first 2 polls, then restored_paused
+        const phase = pollCount < 3 ? "armed" : "restored_paused";
+        res.end(JSON.stringify({ operationId: expectedOpId, phase, paused: true, guardActive: true, guardUnavailable: false }));
+      } else if (mode === "stuck-preparing") {
+        res.end(JSON.stringify({ operationId: expectedOpId, phase: "preparing", uncertain: true, paused: true, guardActive: true, guardUnavailable: false }));
+      } else {
+        res.end(JSON.stringify({ operationId: null, phase: null, paused: false, guardActive: false }));
+      }
+      return;
+    }
+    if (url.pathname === "/__admin/pitr/restore" && req.method === "POST") {
+      const parsed = JSON.parse(lastReq.body);
+      expectedOpId = parsed.operationId;
+      pollCount = 0;
+      if (mode === "partial-body-disconnect") {
+        // Server sends HTTP 500 + partial JSON body, then destroys socket before completing body
+        res.writeHead(500, { "content-type": "application/json" });
+        res.write('{"message":"PITR restore re');
+        res.flushHeaders?.();
+        setTimeout(() => req.socket.destroy(), 25);
+        return;
+      }
+      if (mode === "oversized-body") {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ message: "x".repeat(80 * 1024) })); // > 64 KiB error body limit
+        return;
+      }
+      if (mode === "structured-5xx") {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ message: "Restore was registered on storage, but persisting undoBookmark failed", code: "pitr_guard_persist_failed" }));
+        return;
+      }
+      if (mode === "stuck-preparing") {
+        req.socket.destroy();
+        return;
+      }
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
+  const env = {
+    PATH: process.env.PATH,
+    ACCESS_CLIENT_CREDENTIALS: accessFile,
+    ADMIN_ORIGIN: mock.origin,
+    PITR_POLL_INTERVAL_MS: "10",
+    PITR_POLL_ATTEMPTS: "10",
+  };
+  const run = (...args) => runCli(script, args, { cwd: directory, env });
+
+  // 1. Partial-body 500 then socket close -> polls and confirms restored_paused
+  const partial = await run("pitr-restore", VALID_BM, "--operation-id", "op_partial_body_500");
+  assert.equal(partial.status, 0, `stdout=${partial.stdout}\nstderr=${partial.stderr}`);
+  assert.equal(JSON.parse(partial.stdout).confirmed, true);
+  assert.equal(pollCount, 3, "polled until third status returned restored_paused");
+
+  // 2. Oversized (>64 KiB) response body -> non-zero exit, ZERO status polls
+  mode = "oversized-body";
+  const beforeOversizedPolls = statusRequests().length;
+  const oversized = await run("pitr-restore", VALID_BM, "--operation-id", "op_oversized_body1");
+  assert.notEqual(oversized.status, 0);
+  assert.match(oversized.stderr, /unexpectedly large response/);
+  assert.equal(statusRequests().length - beforeOversizedPolls, 0, "size-limit error must NOT trigger polling");
+
+  // 3. Structured 503 with `code` -> explicit rejection, ZERO status polls
+  mode = "structured-5xx";
+  const before5xxPolls = statusRequests().length;
+  const structured5xx = await run("pitr-restore", VALID_BM, "--operation-id", "op_struct_5xx_persist");
+  assert.notEqual(structured5xx.status, 0);
+  assert.match(structured5xx.stderr, /persisting undoBookmark failed/);
+  assert.equal(statusRequests().length - before5xxPolls, 0, "structured 5xx with code must NOT trigger polling");
+
+  // 4. Uncertain connection drop where guard stays `preparing` (uncertain) -> NEVER confirms restored_paused
+  mode = "stuck-preparing";
+  const stuck = await run("pitr-restore", VALID_BM, "--operation-id", "op_stuck_preparing", "--poll-attempts", "4");
+  assert.notEqual(stuck.status, 0);
+  assert.match(stuck.stderr, /Did not observe phase "restored_paused"/);
+});
+
+test("CLI P2 #6: restore requires exactly one target and undo rejects target arguments locally with ZERO HTTP requests", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-pitr-args-cli-test-"));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const accessFile = path.join(directory, "access.json");
+  await writePrivate(accessFile, { clientId: "cid.access", clientSecret: "synthetic-pitr-args-secret" });
+
+  const mock = await startMockAdmin(context, (_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
+  const env = {
+    PATH: process.env.PATH,
+    ACCESS_CLIENT_CREDENTIALS: accessFile,
+    ADMIN_ORIGIN: mock.origin,
+  };
+  const run = (...args) => runCli(script, args, { cwd: directory, env });
+  const BM1 = "00000001-00000002-a1b2c3d4e5f6a7b8c9d0e1f2";
+  const BM2 = "00000003-00000004-f6e5d4c3b2a1908070605040";
+
+  const invalidInvocations = [
+    ["pitr-restore", BM1, "--timestamp", "2026-10-18T01:00:00Z"],
+    ["pitr-restore", "--bookmark", BM1, "--timestamp", "2026-10-18T01:00:00Z"],
+    ["pitr-restore", BM1, BM2],
+    ["pitr-restore", BM1, "--bookmark", BM1],
+    ["pitr-restore"], // zero targets
+    ["pitr-restore", "--bookmark", BM1, "--timestamp"], // missing value
+    ["pitr-restore", BM1, "--bookmark", BM2, "--bookmark", BM1], // duplicate flag
+    ["pitr-undo", BM1],
+    ["pitr-undo", "--bookmark", BM1],
+    ["pitr-undo", "--timestamp", "2026-10-18T01:00:00Z"],
+    ["pitr-undo", "--unknown-flag", "x"],
+  ];
+
+  for (const invocation of invalidInvocations) {
+    const res = await run(...invocation);
+    assert.notEqual(res.status, 0, `Expected failure for ${invocation.join(" ")}`);
+    assert.equal(mock.requests.length, 0, `Expected ZERO HTTP requests for ${invocation.join(" ")} (sent ${JSON.stringify(mock.requests)})`);
+  }
+});

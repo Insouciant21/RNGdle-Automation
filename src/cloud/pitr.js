@@ -69,21 +69,24 @@ export function createMemoryGuardBackend(initial = null) {
  * stores the guard record in its OWN ctx.storage KV (separate SQLite database
  * from "primary", never rolled back by restoring "primary").
  */
-export function createGuardDoBackend(guardStub, { timeoutMs = 8000 } = {}) {
-  if (!guardStub || typeof guardStub.pitrGuardRead !== "function") {
-    throw new Error("Guard Durable Object stub must implement pitrGuardRead/pitrGuardWrite/pitrGuardClear");
-  }
+export function createGuardDoBackend(guardStubOrFactory, { timeoutMs = 8000 } = {}) {
+  const getStub = typeof guardStubOrFactory === "function"
+    ? guardStubOrFactory
+    : () => guardStubOrFactory;
+  // Always resolve a FRESH stub via namespace.getByName() on every call: after
+  // the guard DO restarts or a connection breaks, workerd invalidates the
+  // previous stub, and reusing that cached stub makes every retry fail.
   return {
     async read() {
-      const rec = await withTimeout(Promise.resolve(guardStub.pitrGuardRead()), timeoutMs, "Guard DO read");
+      const rec = await withTimeout(Promise.resolve(getStub().pitrGuardRead()), timeoutMs, "Guard DO read");
       return rec ?? null;
     },
     async write(record) {
-      const rec = await withTimeout(Promise.resolve(guardStub.pitrGuardWrite(structuredClone(record))), timeoutMs, "Guard DO write");
+      const rec = await withTimeout(Promise.resolve(getStub().pitrGuardWrite(structuredClone(record))), timeoutMs, "Guard DO write");
       return rec ?? structuredClone(record);
     },
     async clear() {
-      await withTimeout(Promise.resolve(guardStub.pitrGuardClear()), timeoutMs, "Guard DO clear");
+      await withTimeout(Promise.resolve(getStub().pitrGuardClear()), timeoutMs, "Guard DO clear");
     },
   };
 }
@@ -183,12 +186,26 @@ export class PitCoordinator {
 
     // Cached startup snapshot for read-only surfaces; side-effect guards always
     // do a fresh guardBackend.read() to avoid stale-cache TOCTOU.
+    // Tracks whether THIS (still-running, pre-restart) session has invoked or may
+    // have invoked onNextSessionRestoreBookmark():
+    // - "none": this session has NOT registered a restore (or platform rejected
+    //   it with explicit unsupported error). Safe to clear a stale preparing guard.
+    // - "registered": onNextSessionRestoreBookmark succeeded in this session and
+    //   returned this._sessionUndoBookmark. Platform WILL restore on next session
+    //   start. Clearing guard now would let an old snapshot (possibly paused:false)
+    //   boot later WITHOUT guard protection!
+    // - "uncertain": onNextSessionRestoreBookmark was called and threw a
+    //   non-unsupported error (outcome unknown). Must remain protected.
+    this._sessionRestoreRegistration = "none";
+    this._sessionUndoBookmark = null;
+    this._sessionRegisteredOperationId = null;
     this.guardUnavailable = false;
     this.cachedRecord = null;
     // Set ONLY when startup (new DO session) saw an active guard record but
     // could not yet persist paused/convergence state due to a transient guard
     // error. Never set during live performPlan in this session.
     this._startupNeedsConvergence = false;
+    this._startupConvergeOperationId = null;
   }
 
   enabled() {
@@ -200,10 +217,11 @@ export class PitCoordinator {
     let record;
     try {
       record = await this.guardBackend.read();
-    } catch (error) {
+    } catch {
       this.guardUnavailable = true;
       this.cachedRecord = null;
       this._startupNeedsConvergence = true;
+      this._startupConvergeOperationId = null;
       await this.#forcePausedBestEffort();
       return { guardActive: false, guardUnavailable: true, record: null };
     }
@@ -211,16 +229,26 @@ export class PitCoordinator {
     if (!record) {
       this.guardUnavailable = false;
       this.cachedRecord = null;
-      // In case guard was cleared while this object was in memory, leave meta as
-      // stored (it was forced paused while guard existed).
+      this._startupNeedsConvergence = false;
+      this._startupConvergeOperationId = null;
       return { guardActive: false, guardUnavailable: false, record: null };
     }
 
     return this.#convergePausedGuard(record);
   }
 
-  // Forces business paused, clears DO alarm, and advances preparing/armed phases
-  // to `restored_paused` once we know a new session is running under the guard.
+  // Startup protection convergence (new DO session only):
+  // - ALWAYS persists `meta.paused = true` and deletes DO alarms (overriding any
+  //   `paused: false` restored from an older snapshot). Only after this succeeds
+  //   can `restored_paused` be trusted to mean "automation is protected/paused".
+  // - `armed` means a prior session SUCCEEDED in onNextSessionRestoreBookmark
+  //   AND persisted `undoBookmark` to the independent guard DO before its session
+  //   ended. Because we are NOW in a NEW session, the platform's next-session
+  //   restore boundary has been crossed -> advance to `restored_paused`.
+  // - `preparing` means restore registration was NEVER confirmed (written before
+  //   calling onNextSessionRestoreBookmark, or outcome uncertain). It is NEVER
+  //   promoted to `restored_paused` — it stays `preparing` with `uncertain: true`
+  //   while keeping business paused (fail-closed).
   async #convergePausedGuard(record) {
     try {
       await this.serviceStorage.updateMeta((current) => ({ ...current, paused: true }));
@@ -228,21 +256,41 @@ export class PitCoordinator {
     } catch {
       this.guardUnavailable = true;
       this.cachedRecord = record;
+      this._startupNeedsConvergence = true;
+      this._startupConvergeOperationId = record.operationId;
       return { guardActive: true, guardUnavailable: true, record };
     }
 
-    let nextRecord = { ...record, paused: true };
-    if (record.phase === "preparing" || record.phase === "armed") {
+    let nextRecord;
+    if (record.phase === "armed") {
       nextRecord = {
-        ...nextRecord,
+        ...record,
         phase: "restored_paused",
+        paused: true,
         restoredSessionAt: this.now().toISOString(),
       };
+    } else if (record.phase === "preparing") {
+      nextRecord = {
+        ...record,
+        paused: true,
+        uncertain: true,
+      };
+    } else {
+      nextRecord = { ...record, paused: true };
+    }
+
+    // Persist only if fields actually changed.
+    const changed = nextRecord.phase !== record.phase || record.uncertain !== nextRecord.uncertain || record.paused !== nextRecord.paused;
+    if (changed) {
       try {
         await this.guardBackend.write(nextRecord);
       } catch {
         this.guardUnavailable = true;
         this.cachedRecord = nextRecord;
+        // Preserve retry obligation for startup convergence so status polling
+        // retries this exact write when guard storage becomes reachable again.
+        this._startupNeedsConvergence = true;
+        this._startupConvergeOperationId = record.operationId;
         return { guardActive: true, guardUnavailable: true, record: nextRecord };
       }
     }
@@ -250,6 +298,7 @@ export class PitCoordinator {
     this.guardUnavailable = false;
     this.cachedRecord = nextRecord;
     this._startupNeedsConvergence = false;
+    this._startupConvergeOperationId = null;
     return { guardActive: true, guardUnavailable: false, record: nextRecord };
   }
 
@@ -292,8 +341,12 @@ export class PitCoordinator {
           "pitr_guard_unavailable",
         );
       }
+      const inProgress = state.record.phase === "preparing" || state.record.phase === "armed";
+      const guidance = inProgress
+        ? `Restore completion is not yet confirmed (phase ${state.record.phase}). Inspect \`pnpm run cloudflare pitr-status\` and retry the original command with --operation-id ${state.record.operationId} (do NOT run pitr-clear-guard before session restart convergence).`
+        : "Run `pnpm run cloudflare pitr-clear-guard` after verifying the restored state, then `resume` explicitly.";
       throw new PitError(
-        `Automation side effects are blocked by an active PITR guard (operation ${state.record.operationId}, phase ${state.record.phase}, automation paused). Run \`pnpm run cloudflare pitr-clear-guard\` after verifying the restored state, then \`resume\` explicitly.`,
+        `Automation side effects are blocked by an active PITR guard (operation ${state.record.operationId}, phase ${state.record.phase}, automation paused). ${guidance}`,
         409,
         "pitr_guard_active",
       );
@@ -326,17 +379,21 @@ export class PitCoordinator {
         record = await this.guardBackend.read();
         this.guardUnavailable = false;
         this.cachedRecord = record;
-        // ONLY advance phase to `restored_paused` from status if a PRIOR session's
-        // startup could not converge due to guard storage unavailability. We
-        // NEVER advance phase from `pitr-status` for a live in-progress restore
-        // in this process (that would falsely signal completion before abort).
+        // If this session's startup() failed to read or write convergence due to
+        // transient guard DO unavailability, retry the startup protection pass
+        // here (only outside active performPlan). Note #convergePausedGuard NEVER
+        // promotes `preparing` to `restored_paused`.
         if (this._startupNeedsConvergence && !this._operationInProgress) {
-          if (record) {
+          // Only converge if guard holds the exact operation observed at startup
+          // (or is still unreachable/null after startup read failure). Never
+          // touch a newer record created after startup.
+          if (record && (this._startupConvergeOperationId === null || record.operationId === this._startupConvergeOperationId)) {
             const conv = await this.#convergePausedGuard(record);
             record = conv.record;
             guardUnavailable = conv.guardUnavailable;
-          } else {
+          } else if (record === null && this._startupConvergeOperationId === null) {
             this._startupNeedsConvergence = false;
+            guardUnavailable = false;
           }
         }
       } catch {
@@ -387,6 +444,8 @@ export class PitCoordinator {
    */
   async performPlan(plan) {
     this._operationInProgress = true;
+    this._startupNeedsConvergence = false;
+    this._startupConvergeOperationId = null;
     try {
       return await this.#performPlanInner(plan);
     } finally {
@@ -400,21 +459,25 @@ export class PitCoordinator {
     }
 
     const existing = await this.#readGuardOrThrow();
+
     if (existing && existing.operationId === plan.operationId) {
       if ((existing.mode ?? "restore") !== plan.mode) {
         throw new PitError(`operationId ${plan.operationId} was already used for a ${existing.mode ?? "restore"} operation`, 409, "pitr_operation_conflict");
       }
       if (existing.phase === "restored_paused") {
-        // Strictly idempotent: same operationId already completed in a prior
-        // session -> report restored_paused state WITHOUT re-arming or aborting.
+        // Strictly idempotent: only reached when a prior session armed restore
+        // AND a subsequent session confirmed protection via startup().
         return { ok: true, alreadyApplied: true, paused: true, operationId: plan.operationId, phase: "restored_paused", guard: existing };
       }
+      if (existing.phase === "armed") {
+        // Already registered AND persisted undoBookmark in guard; only missing
+        // session abort. Re-issue abort without re-registering.
+        this.abortFn("PITR restore requested", { retryAlarm: false });
+        throw new PitError("Session abort did not terminate the current execution context; check pitr-status to verify operation phase", 503, "pitr_abort_not_effective");
+      }
+      // phase === "preparing" with same operationId: continue below to complete
+      // registration safely (reusing cached undoBookmark if already obtained).
     } else if (existing) {
-      // Any existing guard record with a DIFFERENT operationId:
-      // - another in-flight operation (`preparing`/`armed`) or completed guard
-      //   (`restored_paused`) blocks starting a brand-new `restore` -> 409.
-      // - `undo` is explicitly permitted on top of a `restored_paused` guard
-      //   (that's its purpose: roll back the most recent restore).
       if (GUARD_PROGRESS_PHASES.has(existing.phase)) {
         throw new PitError(`Another PITR operation (${existing.operationId}, phase ${existing.phase}) is currently in progress`, 409, "pitr_operation_in_progress");
       }
@@ -423,23 +486,28 @@ export class PitCoordinator {
       }
     }
 
-    const isRetryInFlight = Boolean(existing && existing.operationId === plan.operationId && GUARD_PROGRESS_PHASES.has(existing.phase));
-    // On an in-flight retry of the SAME operationId, reuse the exact targetBookmark
-    // and preRestoreBookmark persisted in guard so a partial state is never used
-    // as the undo target.
-    const targetBookmark = isRetryInFlight
+    // Never start an unrelated new operation while THIS session has an
+    // un-converged pending restore registration.
+    if (this._sessionRestoreRegistration !== "none" && this._sessionRegisteredOperationId !== plan.operationId) {
+      throw new PitError("This session already registered a pending restore that is not yet converged in the guard store; retry with its original operationId", 409, "pitr_restore_pending_restart");
+    }
+
+    // Resolve target bookmark (reuse original target on in-flight retry).
+    const targetBookmark = existing && existing.operationId === plan.operationId && existing.targetBookmark
       ? existing.targetBookmark
       : await this.#resolveTargetBookmark(plan, existing);
 
-    // Best-effort preRestoreBookmark of the current state so operators can
-    // always undo back to "where we were just before this restore".
-    let preRestoreBookmark = null;
-    try {
-      const bm = await this.rawStorage.getCurrentBookmark?.();
-      if (isUsableBookmark(bm)) preRestoreBookmark = bm;
-    } catch (error) {
-      if (isPitrUnsupportedError(error)) {
-        throw new PitError("PITR is not supported by this storage back-end", 501, "pitr_unsupported");
+    let preRestoreBookmark = existing && existing.operationId === plan.operationId
+      ? (existing.preRestoreBookmark ?? null)
+      : null;
+    if (!preRestoreBookmark) {
+      try {
+        const bm = await this.rawStorage.getCurrentBookmark?.();
+        if (isUsableBookmark(bm)) preRestoreBookmark = bm;
+      } catch (error) {
+        if (isPitrUnsupportedError(error)) {
+          throw new PitError("PITR is not supported by this storage back-end", 501, "pitr_unsupported");
+        }
       }
     }
 
@@ -448,18 +516,16 @@ export class PitCoordinator {
       operationId: plan.operationId,
       mode: plan.mode,
       targetObjectId: this.objectId,
-      requestedAt: existing && existing.operationId === plan.operationId && existing.requestedAt
-        ? existing.requestedAt
-        : requestedAtIso,
+      requestedAt: existing?.requestedAt ?? requestedAtIso,
       targetBookmark,
-      preRestoreBookmark: isRetryInFlight ? (existing.preRestoreBookmark ?? null) : (preRestoreBookmark ?? existing?.preRestoreBookmark ?? null),
-      undoBookmark: existing && existing.operationId === plan.operationId ? (existing.undoBookmark ?? null) : null,
+      preRestoreBookmark,
+      undoBookmark: null,
       phase: "preparing",
       paused: true,
     };
 
     // 1. Write guard FIRST in the independent guard DO. If this fails we have
-    //    not touched primary or abort -> safe to abort with error.
+    //    not touched primary or abort -> safe to return error.
     try {
       await this.guardBackend.write(record);
     } catch {
@@ -473,26 +539,44 @@ export class PitCoordinator {
       await this.serviceStorage.updateMeta((current) => ({ ...current, paused: true }));
       await this.rawStorage.deleteAlarm();
     } catch {
-      throw new PitError("PITR guard is armed (automation held paused) but clearing primary state failed; refusing to restore", 503, "pitr_pause_failed");
+      throw new PitError("PITR guard is active (automation held paused) but persisting primary pause failed; refusing to restore", 503, "pitr_pause_failed");
     }
 
-    // 3. Schedule session restore via onNextSessionRestoreBookmark and obtain
-    //    the undoBookmark (bookmark to return to THIS pre-restore state).
-    let undoBookmark = record.undoBookmark ?? null;
-    try {
-      const returned = await this.rawStorage.onNextSessionRestoreBookmark(targetBookmark);
-      if (isUsableBookmark(returned)) undoBookmark = returned;
-    } catch (error) {
-      if (isPitrUnsupportedError(error)) {
-        // Local / unsupported back-end: clear guard so operator is NOT locked out,
-        // keep automation paused (safe), and report 501.
-        try { await this.guardBackend.clear(); } catch { /* keep fail-closed */ }
-        this.guardUnavailable = false;
-        this.cachedRecord = null;
-        throw new PitError("PITR is not supported by this storage back-end; guard was cleared and automation remains paused", 501, "pitr_unsupported");
+    // 3. Obtain undoBookmark & ensure restore registration:
+    //    - If this session ALREADY got undoBookmark from onNextSessionRestoreBookmark
+    //      earlier (e.g. a prior attempt persisted `preparing` but failed to persist
+    //      `armed`), reuse that undoBookmark rather than registering again.
+    //    - Otherwise call onNextSessionRestoreBookmark(targetBookmark).
+    let undoBookmark = this._sessionUndoBookmark ?? null;
+    if (!undoBookmark) {
+      // Mark registration as UNCERTAIN *before* awaiting so that an unexpected
+      // exception, timeout, or rejection (other than explicit unsupported
+      // backend) prevents clear-guard in this session until a new session boots.
+      this._sessionRestoreRegistration = "uncertain";
+      let returned;
+      try {
+        if (typeof this.rawStorage.onNextSessionRestoreBookmark !== "function") {
+          throw new PitError("PITR restore is not supported by this storage back-end", 501, "pitr_unsupported");
+        }
+        returned = await this.rawStorage.onNextSessionRestoreBookmark(targetBookmark);
+      } catch (error) {
+        if (isPitrUnsupportedError(error) || error?.code === "pitr_unsupported") {
+          // Explicit backend rejection -> platform did NOT register a restore.
+          this._sessionRestoreRegistration = "none";
+          this._sessionUndoBookmark = null;
+          try { await this.guardBackend.clear(); } catch { /* keep fail-closed if clear fails */ }
+          this.guardUnavailable = false;
+          this.cachedRecord = null;
+          throw new PitError("PITR is not supported by this storage back-end; guard was cleared and automation remains paused", 501, "pitr_unsupported");
+        }
+        // Unknown failure: outcome uncertain -> KEEP guard active and block clear-guard.
+        throw new PitError("Failed to prepare PITR session restore (registration outcome uncertain); guard remains active and automation paused. Retry with the same operationId or restart the session before inspecting status.", 503, "pitr_preparation_failed");
       }
-      // Unknown failure during preparation: KEEP guard active (fail-closed).
-      throw new PitError("Failed to prepare PITR session restore; guard remains active and automation paused. Inspect with pitr-status or run pitr-clear-guard to clear.", 503, "pitr_preparation_failed");
+      if (isUsableBookmark(returned)) undoBookmark = returned;
+      else undoBookmark = returned ?? null;
+      this._sessionUndoBookmark = undoBookmark;
+      this._sessionRestoreRegistration = "registered";
+      this._sessionRegisteredOperationId = plan.operationId;
     }
 
     // 4. Persist { undoBookmark, phase: "armed" } to guard DO with bounded retry.
@@ -510,18 +594,20 @@ export class PitCoordinator {
       }
     }
     if (!persisted) {
-      // Do NOT abort without persisted undoBookmark! Guard DO still holds the
-      // `preparing` record from step 1 so side effects remain blocked.
-      throw new PitError("Unable to persist undoBookmark to guard store; session restore was NOT triggered (abort skipped). Guard remains active.", 503, "pitr_guard_persist_failed");
+      // DO NOT call abort() without persisted undoBookmark, and DO NOT allow
+      // clear-guard in this session: a restore is registered on the platform and
+      // will run on next session start. Guard (`preparing`) in guard DO keeps
+      // protection fail-closed.
+      throw new PitError(
+        "Restore was registered on storage, but persisting undoBookmark to guard store failed; abort() was skipped to avoid an unrecorded rollback. Guard protection is LOCKED (clear-guard refused in this session). Retry pitr-restore with the same operationId to finish arming and restart.",
+        503,
+        "pitr_guard_persist_failed",
+      );
     }
     this.cachedRecord = record;
 
     // 5. Abort the current Durable Object session to trigger restore on next session.
-    //    Never returns normally in production workerd.
     this.abortFn("PITR restore requested", { retryAlarm: false });
-
-    // Reached only if runtime/mock abortFn returned without restarting:
-    // do NOT report success — CLI polling decides once restored_paused appears.
     throw new PitError("Session abort did not terminate the current execution context; check pitr-status to verify operation phase", 503, "pitr_abort_not_effective");
   }
 
@@ -567,6 +653,32 @@ export class PitCoordinator {
     if (!this.guardBackend) {
       throw new PitError("PITR guard backend is not configured", 503, "pitr_guard_unavailable");
     }
+
+    // Refuse to remove protection while THIS session has a pending platform
+    // restore registered (or outcome uncertain). If guard were deleted now, the
+    // next session restore would apply the OLD snapshot (possibly `paused: false`)
+    // and resume side effects with NO guard left to stop it.
+    if (this._sessionRestoreRegistration !== "none") {
+      throw new PitError(
+        "A session restore was registered (or its outcome is uncertain) in this session and has not completed across a session restart. Refusing to clear PITR guard. Retry pitr-restore with the same operationId to converge, or inspect pitr-status after the session restarts.",
+        409,
+        "pitr_restore_pending_restart",
+      );
+    }
+
+    const existing = await this.#readGuardOrThrow();
+    if (existing && existing.phase === "armed") {
+      // `armed` is persisted in the independent guard DO and means restore was
+      // registered by a session that has not yet converged via startup(). Never
+      // clear an armed guard; startup() of the next session will convert it to
+      // `restored_paused` safely under blockConcurrencyWhile.
+      throw new PitError(
+        "PITR guard is in `armed` state (restore registered, session restart convergence pending). Refusing to clear guard before startup protection runs.",
+        409,
+        "pitr_restore_pending_restart",
+      );
+    }
+
     // Ensure business stays paused and never auto-resumes when clearing guard.
     try {
       await this.serviceStorage.updateMeta((current) => ({ ...current, paused: true }));

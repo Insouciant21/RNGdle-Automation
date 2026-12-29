@@ -78,7 +78,9 @@ async function readBoundedBody(response, maximum) {
     size += chunk.byteLength;
     if (size > maximum) {
       await response.body?.cancel().catch(() => {});
-      throw new Error(`Admin endpoint returned an unexpectedly large response (HTTP ${response.status})`);
+      throw Object.assign(new Error(`Admin endpoint returned an unexpectedly large response (HTTP ${response.status})`), {
+        isSizeLimitError: true,
+      });
     }
     chunks.push(Buffer.from(chunk));
   }
@@ -141,7 +143,20 @@ async function endpoint(action, method = "GET", payload) {
   // allow up to the 2 MiB import ceiling on exports so any exportable backup is restorable.
   // Error responses and small command responses stay bounded at 64 KiB.
   const bodyLimit = response.ok ? (action === "export" ? 2 * 1024 * 1024 : 256 * 1024) : 64 * 1024;
-  const text = await readBoundedBody(response, bodyLimit);
+  let text;
+  try {
+    text = await readBoundedBody(response, bodyLimit);
+  } catch (error) {
+    // Size-limit violations are explicit non-polling errors. Socket/stream errors
+    // while reading a 5xx body (e.g. server aborts mid-response after writing
+    // partial 500 headers/body) are transport interruptions -> uncertain.
+    if (error?.isSizeLimitError) throw error;
+    throw Object.assign(new Error(`Admin endpoint response interrupted while reading body (HTTP ${response.status})`), {
+      isNetworkError: true,
+      pitrUncertain: !response.ok && response.status >= 500,
+      httpStatus: response.status,
+    });
+  }
   const looksHtml = contentType.includes("text/html") || /^\s*<!doctype html|^\s*<html/i.test(text);
   if (!contentType.includes("application/json") || looksHtml) {
     const snippet = text.replace(/\s+/g, " ").slice(0, 200);
@@ -182,35 +197,59 @@ function looksLikeTimestampInput(value) {
 }
 
 async function runPitrMutation(command) {
-  const positionals = args.filter((arg, index) => {
-    if (arg.startsWith("--")) return false;
-    const prev = args[index - 1];
-    if (prev && ["--bookmark", "--timestamp", "--operation-id", "--poll-attempts", "--poll-interval-ms"].includes(prev)) return false;
-    return true;
-  });
+  const valueFlagsForRestore = new Set(["--bookmark", "--timestamp", "--operation-id", "--poll-attempts", "--poll-interval-ms"]);
+  const valueFlagsForUndo = new Set(["--operation-id", "--poll-attempts", "--poll-interval-ms"]);
+  const valueFlags = command === "pitr-undo" ? valueFlagsForUndo : valueFlagsForRestore;
+  const booleanFlags = new Set(["--no-bearer", "--bearer"]);
+  const allowedFlags = new Set([...valueFlags, ...booleanFlags]);
+
+  const positionals = [];
+  const seenFlags = new Set();
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.startsWith("--")) {
+      if (!allowedFlags.has(arg)) {
+        if (command === "pitr-undo" && (arg === "--bookmark" || arg === "--timestamp")) {
+          throw new Error(`pitr-undo does not accept ${arg}; Usage: pnpm run cloudflare pitr-undo [--operation-id <id>]`);
+        }
+        throw new Error(`Unknown or unsupported flag ${arg} for ${command}`);
+      }
+      if (seenFlags.has(arg)) throw new Error(`Duplicate flag ${arg}`);
+      seenFlags.add(arg);
+      if (valueFlags.has(arg)) {
+        flagValue(arg); // validates flag has a non-empty value not starting with --
+        i++; // skip flag value
+      }
+    } else {
+      positionals.push(arg);
+    }
+  }
 
   const operationId = flagValue("--operation-id") ?? crypto.randomUUID();
   if (!/^[A-Za-z0-9_-]{8,64}$/.test(operationId)) {
     throw new Error("--operation-id must be 8-64 alphanumeric, underscore, or hyphen characters");
   }
 
+  const bookmarkFlag = seenFlags.has("--bookmark") ? flagValue("--bookmark") : undefined;
+  const timestampFlag = seenFlags.has("--timestamp") ? flagValue("--timestamp") : undefined;
+
   const payload = { confirm: PITR_CONFIRM_PHRASE, operationId };
   let route;
   if (command === "pitr-undo") {
+    if (positionals.length > 0 || bookmarkFlag !== undefined || timestampFlag !== undefined) {
+      throw new Error("Usage: pnpm run cloudflare pitr-undo [--operation-id <id>] — pitr-undo does not accept bookmark, timestamp, or positional target arguments");
+    }
     route = "pitr/undo";
   } else {
     route = "pitr/restore";
-    const bookmarkFlag = flagValue("--bookmark");
-    const timestampFlag = flagValue("--timestamp");
-    if (bookmarkFlag && timestampFlag) throw new Error("Provide either --bookmark or --timestamp, not both");
-    if (bookmarkFlag) payload.bookmark = bookmarkFlag;
-    else if (timestampFlag) payload.timestamp = timestampFlag;
-    else if (positionals[0]) {
-      if (looksLikeTimestampInput(positionals[0])) payload.timestamp = positionals[0];
-      else payload.bookmark = positionals[0];
-    } else {
-      throw new Error("Usage: pnpm cloudflare pitr-restore <bookmark|timestamp> [--bookmark <bm> | --timestamp <iso-or-ms>] [--operation-id <id>]");
+    const targetCount = positionals.length + (bookmarkFlag !== undefined ? 1 : 0) + (timestampFlag !== undefined ? 1 : 0);
+    if (targetCount !== 1) {
+      throw new Error("Usage: pnpm run cloudflare pitr-restore <bookmark|timestamp> | --bookmark <bm> | --timestamp <iso-or-ms> — provide EXACTLY ONE target (positional or flag, not both)");
     }
+    if (bookmarkFlag !== undefined) payload.bookmark = bookmarkFlag;
+    else if (timestampFlag !== undefined) payload.timestamp = timestampFlag;
+    else if (looksLikeTimestampInput(positionals[0])) payload.timestamp = positionals[0];
+    else payload.bookmark = positionals[0];
   }
 
   const pollAttemptsRaw = Number(flagValue("--poll-attempts") ?? process.env.PITR_POLL_ATTEMPTS ?? 30);
@@ -332,6 +371,6 @@ if (command === "init") {
   await privateFile(destination, data);
   console.log(JSON.stringify({ file: destination, days: Object.keys(data.state.days).length }));
 } else {
-  console.log("Commands: init <url>, secrets [config-or-backup.json] [--local] [--merge-local-vars], origin <url>, import <backup.json> [--bearer], status, pause, resume, verify <email-binding|rngdle|poem|email> [--bearer], backup [file] [--bearer], pitr-bookmark, pitr-status, pitr-restore <bookmark|timestamp> [--bookmark <bm> | --timestamp <iso-or-ms>] [--operation-id <id>], pitr-undo [--operation-id <id>], pitr-clear-guard");
+  console.log("Commands: init <url>, secrets [config-or-backup.json] [--local] [--merge-local-vars], origin <url>, import <backup.json> [--bearer], status, pause, resume, verify <email-binding|rngdle|poem|email> [--bearer], backup [file] [--bearer], pitr-bookmark, pitr-status, pitr-restore <bookmark|timestamp> | --bookmark <bm> | --timestamp <iso-or-ms> [--operation-id <id>], pitr-undo [--operation-id <id>], pitr-clear-guard");
   process.exitCode = command ? 1 : 0;
 }
