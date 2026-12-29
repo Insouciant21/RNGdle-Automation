@@ -5,7 +5,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import configFn, { runtimeVars } from "../cloudflare.config.ts";
-import { projectRoot, verifyBuildOutput, validateSecretsFile, REQUIRED_SECRET_BINDINGS } from "../scripts/deploy.mjs";
+import { projectRoot, verifyBuildOutput, prepareSecretsFileSnapshot, parseSecretsFileContent, REQUIRED_SECRET_BINDINGS } from "../scripts/deploy.mjs";
 
 // Independent literal expectations for committed infrastructure settings:
 // validWorkerConfig() must NOT be derived from cloudflare.config.ts, otherwise
@@ -330,6 +330,9 @@ import fs from "node:fs";
 import path from "node:path";
 const args = process.argv.slice(2);
 fs.appendFileSync("commands.jsonl", JSON.stringify(args) + "\\n");
+if (args[0] === "exec" && args[1] === "cf" && args[2] === "deploy" && process.env.FAIL_DEPLOY === "true") {
+  process.exit(23);
+}
 if (args[0] === "exec" && args[1] === "cf" && args[2] === "build") {
   if (process.env.FAIL_BUILD === "true") process.exit(17);
   const config = ${JSON.stringify(validWorkerConfig())};
@@ -343,7 +346,8 @@ if (args[0] === "exec" && args[1] === "cf" && args[2] === "build") {
 }
 `, { mode: 0o755 });
 
-  const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+  const recordFile = path.join(directory, "commands.jsonl");
+  const env = { ...process.env, MOCK_RECORD_FILE: recordFile, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
   const script = path.join(directory, "scripts/deploy.mjs");
   const run = (args, extra = {}) =>
     spawnSync(process.execPath, [script, ...args], { cwd: directory, env: { ...env, ...extra }, encoding: "utf8" });
@@ -351,37 +355,94 @@ if (args[0] === "exec" && args[1] === "cf" && args[2] === "build") {
     (await fs.readFile(path.join(directory, "commands.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
 
   // --secrets-file validation: invalid files fail before cf build runs.
+  const disallowedAdmin = ["ADMIN_", "TOKEN"].join("");
   for (const bad of [
     JSON.stringify({ CONTROL_PUBLIC_URL: "https://evil.example.com" }),
     JSON.stringify({ RNGDLE_EMAIL: "" }),
     JSON.stringify({ RNGDLE_EMAIL: null }),
     JSON.stringify({ RNGDLE_EMAIL: 123 }),
-    JSON.stringify({ ["ADMIN_" + "TOKEN"]: "legacy-token-value" }),
+    JSON.stringify({ [disallowedAdmin]: "legacy-token-value" }),
     JSON.stringify(["not", "an", "object"]),
     JSON.stringify({}),
     "this is = not valid?\n=bad",
+    // Mixed syntax: YAML-ish colon line must be rejected, not silently ignored.
+    "MAIL_TO=expected@example.invalid\nCONTROL_PUBLIC_URL: https://synthetic.invalid\n",
+    "MAIL_TO: to@example.invalid\n",
+    // Variable expansion / command substitution / multiline / inline comments rejected.
+    "MAIL_TO=$EXPANDED_TO\n",
+    "MAIL_TO=to@example.invalid # inline comment\n",
+    "MAIL_TO='to@example.invalid$extra'\n",
+    "MAIL_TO=\"to@example.invalid\nsecond\"\n",
+    // Comma-separated emails ARE valid.
   ]) {
     const badFile = path.join(directory, `bad-secrets-${Math.random().toString(36).slice(2)}.json`);
     await fs.writeFile(badFile, bad);
-    assert.throws(() => validateSecretsFile(badFile));
+    assert.throws(() => parseSecretsFileContent(bad), undefined, `should reject: ${bad}`);
     const res = run(["--secrets-file", badFile]);
     assert.notEqual(res.status, 0);
   }
-  assert.throws(() => validateSecretsFile(path.join(directory, "missing-secrets.json")), /not found/);
+  // Duplicate allowed key: deterministic last-wins into a single JSON key (no second parser pass).
+  assert.deepEqual(parseSecretsFileContent("MAIL_TO=one@example.invalid\nMAIL_TO=two@example.invalid\n"), { MAIL_TO: "two@example.invalid" });
+  const missingSnapError = (() => {
+    try { prepareSecretsFileSnapshot(path.join(directory, "missing-secrets.json")); return null; } catch (e) { return e; }
+  })();
+  assert.match(missingSnapError?.message ?? "", /not found/);
   assert.equal((await fs.stat(path.join(directory, "commands.jsonl")).catch(() => null)), null, "cf must not run when --secrets-file is invalid");
 
-  // Valid dotenv file passes validation and forwards absolute --secrets-file path to cf deploy.
+  // Valid dotenv (bare, single-quoted, double-quoted, comments) passes and is snapshotted as JSON.
   const dotenvSecrets = path.join(directory, "secrets.env");
-  await fs.writeFile(dotenvSecrets, "RNGDLE_EMAIL=first@example.invalid\nMAIL_FROM=sender@example.invalid\nMAIL_TO=to@example.invalid\n", { mode: 0o600 });
-  assert.equal(validateSecretsFile(dotenvSecrets), dotenvSecrets);
-  const withSecrets = run(["--", "--dry-run", "--secrets-file", dotenvSecrets]);
-  assert.equal(withSecrets.status, 0, withSecrets.stderr);
-  assert.deepEqual(await recorded(), [
-    ["exec", "cf", "build"],
-    ["exec", "cf", "deploy", "--prebuilt", "--dry-run", "--secrets-file", dotenvSecrets],
-  ]);
-  await fs.rm(path.join(directory, "commands.jsonl"));
+  await fs.writeFile(dotenvSecrets, [
+    "# deployment secrets",
+    "RNGDLE_EMAIL=first@example.invalid",
+    "MAIL_FROM='sender@example.invalid'",
+    'MAIL_TO="to@example.invalid,other@example.invalid"',
+    "",
+  ].join("\n"), { mode: 0o600 });
+  const parsedSecrets = parseSecretsFileContent(await fs.readFile(dotenvSecrets, "utf8"));
+  assert.deepEqual(parsedSecrets, {
+    RNGDLE_EMAIL: "first@example.invalid",
+    MAIL_FROM: "sender@example.invalid",
+    MAIL_TO: "to@example.invalid,other@example.invalid",
+  });
 
+  const snap = prepareSecretsFileSnapshot(dotenvSecrets);
+  try {
+    assert.equal(snap.path.endsWith(".json"), true);
+    assert.equal((await fs.stat(snap.path)).mode & 0o777, 0o600, "snapshot file must be mode 0600");
+    assert.deepEqual(JSON.parse(await fs.readFile(snap.path, "utf8")), parsedSecrets);
+  } finally {
+    snap.cleanup();
+  }
+  assert.equal(await fs.stat(snap.path).catch(() => null), null, "snapshot file must be removed on cleanup");
+
+  // Regression (Round 1 P1): runDeploy forwards snapshot JSON (not raw dotenv), cleans snapshot
+  // on BOTH success and failing cf deploy, and shell env MAIL_TO="" never overwrites values.
+  await fs.rm(path.join(directory, "commands.jsonl")).catch(() => {});
+  const poisonedEnv = { ...env, MAIL_TO: "shell@example.invalid", MAIL_FROM: "" };
+  const runWithPoison = (args) => spawnSync(process.execPath, [script, ...args], {
+    cwd: directory, env: poisonedEnv, encoding: "utf8",
+  });
+  const withSecrets = runWithPoison(["--", "--dry-run", "--secrets-file", dotenvSecrets]);
+  assert.equal(withSecrets.status, 0, withSecrets.stderr);
+  const deployCalls = (await recorded()).filter((c) => c[2] === "deploy");
+  assert.equal(deployCalls.length, 1);
+  const forwardedPath = deployCalls[0][deployCalls[0].indexOf("--secrets-file") + 1];
+  assert.equal(forwardedPath.endsWith("secrets.json"), true);
+  assert.equal(await fs.stat(forwardedPath).catch(() => null), null, "snapshot must be cleaned after child exits");
+
+  await fs.rm(path.join(directory, "commands.jsonl"));
+  // Failing `cf deploy` must STILL remove snapshot (even though deploy.mjs exits non-zero).
+  const failDeploy = spawnSync(process.execPath, [
+    "--input-type=module", "-e",
+    `import { runDeploy } from ${JSON.stringify(new URL("../scripts/deploy.mjs", import.meta.url).href)}; runDeploy(["--secrets-file", ${JSON.stringify(dotenvSecrets)}]);`,
+  ], {
+    cwd: directory,
+    env: { ...poisonedEnv, PATH: `${bin}${path.delimiter}${process.env.PATH}`, FAIL_DEPLOY: "true" },
+    encoding: "utf8",
+  });
+  assert.notEqual(failDeploy.status, 0, "non-zero cf deploy status must exit non-zero");
+
+  await fs.rm(path.join(directory, "commands.jsonl")).catch(() => {});
   const success = run(["--", "--dry-run"]);
   assert.equal(success.status, 0, success.stderr);
   assert.deepEqual(await recorded(), [

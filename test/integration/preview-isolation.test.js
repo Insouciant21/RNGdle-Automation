@@ -166,3 +166,38 @@ test("isolated preview falls back to synthetic placeholders (not process.env sec
   assert.equal(result.status.state, "idle");
   assert.equal(result.tempDirDeleted, true);
 });
+
+test("SIGINT/SIGTERM during startup after config write but before ready cleans the temp directory", async () => {
+  for (const signal of ["SIGTERM", "SIGINT"]) {
+    const port = await freePort();
+    const beforeDirs = new Set((await fs.readdir(os.tmpdir())).filter((n) => n.startsWith("rngdle-preview-isolated-")));
+
+    const child = spawn(process.execPath, [
+      path.join(root, "scripts/preview-isolated.mjs"),
+      "--dev-vars", path.join(root, "nonexistent-dev-vars.env"),
+    ], {
+      cwd: root,
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, PORT: String(port), NODE_ENV: "production" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let targetDir = null;
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline && !targetDir) {
+      if (child.exitCode !== null) throw new Error(`preview exited early (${child.exitCode}) before signal could be sent`);
+      const entries = (await fs.readdir(os.tmpdir())).filter((n) => n.startsWith("rngdle-preview-isolated-") && !beforeDirs.has(n));
+      for (const entry of entries) {
+        const candidate = path.join(os.tmpdir(), entry);
+        const cfgExists = await fs.access(path.join(candidate, ".cloudflare/output/v1/workers/default/worker.config.json")).then(() => true, () => false);
+        if (cfgExists) { targetDir = candidate; break; }
+      }
+      if (!targetDir) await new Promise((r) => setTimeout(r, 10));
+    }
+
+    assert.ok(targetDir, "preview must create its temp directory with worker.config.json");
+    child.kill(signal);
+    await new Promise((resolve) => child.once("exit", resolve));
+
+    assert.equal(await fs.access(targetDir).then(() => true, () => false), false, `${signal} during startup must delete ${targetDir}`);
+  }
+});

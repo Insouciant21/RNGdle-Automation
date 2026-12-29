@@ -56,31 +56,45 @@ if (!Number.isInteger(port) || port <= 0 || port > 65535) {
 const publicUrl = `http://[::1]:${port}`;
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-preview-isolated-"));
 let server;
-let cleaned = false;
+let shuttingDown = false;
 
-// Vite preview registers its own SIGTERM handler that calls process.exit() as soon
-// as its closeServer promise settles, and also exits on stdin end. A synchronous
-// `exit` hook is the only hook guaranteed to run on EVERY process.exit path.
+// Synchronous `exit` hook guarantees temp dir removal even if an internal
+// library (or uncaught path) calls process.exit() directly.
+// Deliberately unconditional (rmSync with force is idempotent): if a signal
+// arrives mid-startup and an in-flight fs.cp recreates files after our first
+// synchronous delete, the process `exit` hook removes them once more.
 function removeTempDirectorySync() {
-  if (cleaned) return;
-  cleaned = true;
   try {
     rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   } catch { /* best-effort on abrupt kill */ }
 }
-process.once("exit", removeTempDirectorySync);
 
 async function shutdown(code) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  // Delete config/state synchronously FIRST so no .dev.vars-derived values
+  // remain on disk even if server.close() hangs; also hook process exit.
+  removeTempDirectorySync();
   try {
     await Promise.race([
       server?.close(),
-      new Promise((resolve) => setTimeout(resolve, 2500)),
+      new Promise((resolve) => setTimeout(resolve, 2000)),
     ]);
   } finally {
-    removeTempDirectorySync();
     process.exit(code);
   }
 }
+
+// Register signal handlers IMMEDIATELY after mkdtemp, BEFORE any `await` of
+// file copies or Vite startup, and keep them prepended ahead of Vite's own handlers.
+process.once("exit", removeTempDirectorySync);
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.prependListener(signal, () => { void shutdown(0); });
+}
+process.on("uncaughtException", (error) => {
+  console.error(error);
+  void shutdown(1);
+});
 
 try {
   const devVars = await readAllowlistedDevVars(devVarsPath);
@@ -108,15 +122,8 @@ try {
   console.log(`\n[isolated preview] Serving on ${publicUrl} (IPv6 loopback only; open this exact URL)`);
   console.log("[isolated preview] State is temporary and isolated (not production). AI binding disabled; send_email stays local.");
   console.log(`[isolated preview] Temp directory: ${directory} (deleted on exit)`);
+  if (shuttingDown) { removeTempDirectorySync(); process.exit(0); }
 } catch (error) {
   console.error(error);
   await shutdown(1);
 }
-
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.prependListener(signal, () => { void shutdown(0); });
-}
-process.on("uncaughtException", (error) => {
-  console.error(error);
-  void shutdown(1);
-});

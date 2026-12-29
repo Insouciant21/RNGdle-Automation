@@ -56,6 +56,10 @@ export async function prepareIsolatedWorkerConfig({
     name: workerName,
     domains: undefined,
     unsafe: undefined,
+    // Ensure Vite's preview mode always treats this worker as having a user
+    // module bundle (partial manifest scanned from bundle/ by build-output-utils),
+    // never falling back to an assets-only worker if a prior tool omitted manifest.
+    manifest: original.manifest ?? { type: "partial", mainModule: "entry.mjs", modules: {} },
     env,
   };
   await fs.writeFile(configPath, JSON.stringify(sanitized, null, 2));

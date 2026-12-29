@@ -14,5 +14,13 @@ export default defineConfig({
   // 127.0.0.1 SYNs for unbound ports to a virtual gateway (no fast RST), which
   // stalls Playwright's pre-launch availability probe for minutes.
   use: { baseURL: "http://[::1]:4322", browserName: "chromium", launchOptions: chromium ? { executablePath: chromium } : {} },
-  webServer: { command: "pnpm build && node scripts/preview-test.mjs", url: "http://[::1]:4322/favicon.png", timeout: 60000, reuseExistingServer: false },
+  webServer: {
+    command: "pnpm build && node scripts/preview-test.mjs",
+    url: "http://[::1]:4322/favicon.png",
+    timeout: 60000,
+    reuseExistingServer: false,
+    // Send SIGTERM to the process group so preview-test.mjs can delete its temp
+    // directory and 0600 private JWK instead of being SIGKILLed by default.
+    gracefulShutdown: { signal: "SIGTERM", timeout: 10_000 },
+  },
 });
