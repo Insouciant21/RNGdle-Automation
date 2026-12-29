@@ -46,10 +46,16 @@ export async function createDailyInstanceBinding(workflowBinding, date) {
 
 /**
  * Ensures the `daily-${date}` instance exists and is not stranded in
- * `errored` / `terminated` state. Never throws — all failures are logged so
- * best-effort wakeups and watchdogs cannot break settings/auth/API operations.
+ * `errored` / `terminated` state. When `restartComplete` is true (only allowed
+ * from callers that already verified today's DO task is non-terminal and
+ * actionable, or from the watchdog's `ensureWorkflow` gate), a `complete`
+ * instance is also restarted so tasks that re-enter a pending stage after
+ * `auth_required` (re-login) or `delivery_unknown` (manual resend explicitly
+ * rejected) resume automatically.
+ * Never throws — all failures are logged so best-effort wakeups and watchdogs
+ * cannot break settings/auth/API operations.
  */
-export async function ensureDailyWorkflowForDate(workflowBinding, date, { restartFailed = true } = {}) {
+export async function ensureDailyWorkflowForDate(workflowBinding, date, { restartFailed = true, restartComplete = false } = {}) {
   if (!workflowBinding || typeof workflowBinding.createBatch !== "function") {
     return { skipped: true, reason: "no-binding" };
   }
@@ -76,10 +82,11 @@ export async function ensureDailyWorkflowForDate(workflowBinding, date, { restar
     const instance = await workflowBinding.get(id);
     const statusResult = await instance.status();
     const status = statusResult?.status ?? statusResult;
-    if (status === "errored" || status === "terminated") {
+    const shouldRestart = status === "errored" || status === "terminated" || (restartComplete && status === "complete");
+    if (shouldRestart) {
       try {
         await instance.restart();
-        log("info", "Restarted errored daily workflow instance", { id, previousStatus: status });
+        log("info", "Restarted stopped daily workflow instance", { id, previousStatus: status });
         return { created: false, restarted: true, id };
       } catch (restartError) {
         log("warn", "Workflow instance restart failed; trying fresh create", { id, error: errorSummary(restartError) });
@@ -132,9 +139,11 @@ export async function runDailyCreateCron(env, now = new Date()) {
 }
 
 /**
- * Cron `5 * * * *` watchdog: keep today's workflow instance alive (if due and
- * not finished/paused/unauthenticated) and ensure the return-like alarm is armed.
- * Never throws.
+ * Cron `5 * * * *` watchdog (runs at minute 5 of every hour, i.e. HH:05, NOT every
+ * 5 minutes): keep today's workflow instance alive if due and not
+ * finished/paused/unauthenticated (restarting `errored`/`terminated`, and
+ * restarting `complete` only while `ensureWorkflow` confirms the day is still
+ * non-terminal), and re-align the return-like DO alarm. Never throws.
  */
 export async function runWatchdogCron(env, now = new Date()) {
   const stub = env?.AUTOMATION?.getByName?.("primary");
@@ -146,7 +155,7 @@ export async function runWatchdogCron(env, now = new Date()) {
       const snapshot = await stub.workflowWatchdogSnapshot(date);
       summary.alarmChecked = true;
       if (snapshot?.ensureWorkflow && env?.DAILY_WORKFLOW) {
-        summary.workflow = await ensureDailyWorkflowForDate(env.DAILY_WORKFLOW, date, { restartFailed: true });
+        summary.workflow = await ensureDailyWorkflowForDate(env.DAILY_WORKFLOW, date, { restartFailed: true, restartComplete: true });
       }
       // Re-arm or clear the return-like DO alarm to match current settings/pause state.
       if (typeof stub.ensureLikesAlarm === "function") {

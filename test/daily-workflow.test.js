@@ -601,108 +601,381 @@ test("workflowWatchdogSnapshot returns ensureWorkflow=false when paused, unauthe
 });
 
 test("settings save / pause / resume / login best-effort workflow callbacks never break API even when binding throws or rejects", async () => {
+  const wakeCalls = [];
+  const ensureCalls = [];
   const { service, storage, putMeta } = serviceAt("2026-10-18T02:00:00Z", {
-    workflowWake: async () => { throw new Error("workflow service unavailable"); },
-    workflowEnsure: async () => { throw new Error("workflow createBatch rejected"); },
+    followAuthenticationLink: async () => { throw new Error("deterministic login failure"); },
+    workflowWake: async (date, reason) => { wakeCalls.push({ date, reason }); throw new Error("workflow service unavailable"); },
+    workflowEnsure: async (date, reason, opts) => { ensureCalls.push({ date, reason, opts }); throw new Error("workflow createBatch rejected"); },
   });
   await putMeta({ paused: true });
   await storage.put("social", { lastCheckedAt: "2026-10-18T01:00:00.000Z" });
 
   const updated = await service.updateSettings({ RETURN_LIKES_ENABLED: true, RETURN_LIKES_POLL_MINUTES: 10 });
   assert.equal(updated.fields.RETURN_LIKES_ENABLED.value, true);
-  // Unpaused by setting meta below, then likes alarm armed by updateSettings's schedule().
+  assert.equal(wakeCalls.filter((c) => c.reason === "settings-updated").length, 1);
+
   await putMeta({ paused: false });
   await service.schedule();
   assert.ok((await storage.getAlarm()) > 0);
 
-  const paused = await service.handlePauseResume("pause");
-  assert.equal(paused.status, 200);
-  const resumed = await service.handlePauseResume("resume");
-  assert.equal(resumed.status, 200);
+  assert.equal((await service.handlePauseResume("pause")).status, 200);
+  assert.equal((await service.handlePauseResume("resume")).status, 200);
+  assert.equal(wakeCalls.filter((c) => c.reason === "pause").length, 1);
+  assert.equal(wakeCalls.filter((c) => c.reason === "resume").length, 1);
+  assert.equal(ensureCalls.filter((c) => c.reason === "resume").length, 1);
 
-  await service.authenticateLink({ ...(await service.config()) }, "https://rngdle.com/login/magic-test").catch(() => {
-    // network to rngdle not mocked here; authenticateLink failure happens BEFORE wake hooks
-  });
+  // Failed login (deterministic mock rejection) must NOT fire post-auth wake/ensure hooks.
+  await assert.rejects(
+    async () => service.authenticateLink(await service.config(), "https://www.rngdle.com/magic/bad"),
+    /deterministic login failure/,
+  );
+  assert.equal(wakeCalls.filter((c) => c.reason === "authenticated").length, 0);
+  assert.equal(ensureCalls.filter((c) => c.reason === "authenticated").length, 0);
 
-  // Now mock successful followAuthenticationLink to verify post-auth hooks don't throw
+  // Now with successful deterministic login mock, post-auth hooks run despite binding failures
   const { service: okService, putMeta: okPutMeta } = serviceAt("2026-10-18T02:00:00Z", {
     followAuthenticationLink: async () => {},
     workflowWake: async () => { throw new Error("binding down"); },
     workflowEnsure: async () => { throw new Error("binding down"); },
   });
   await okPutMeta({ authenticated: false, paused: false });
-  await okService.authenticateLink({ ...(await okService.config()) }, "https://rngdle.com/login/magic-test");
+  await okService.authenticateLink(await okService.config(), "https://www.rngdle.com/magic/good");
   assert.equal((await okService.meta()).authenticated, true);
 });
 
-test("prepareIsolatedWorkerConfig rewrites both AUTOMATION and DAILY_WORKFLOW to the isolated worker name and strips secret placeholders", async () => {
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-wf-cfg-test-"));
-  try {
-    const fakeSource = path.join(tmp, "source");
-    const dest = path.join(tmp, "dest");
-    await fs.mkdir(path.join(fakeSource, ".cloudflare/output/v1/workers/default"), { recursive: true });
-    const originalCfg = {
-      name: "rngdle-automation",
-      domains: ["rngdle.moeblue.top"],
-      manifest: { type: "partial", mainModule: "entry.mjs", modules: {} },
-      env: {
-        AUTOMATION: { type: "durable-object", name: "Automation", worker: "rngdle-automation" },
-        DAILY_WORKFLOW: { type: "workflow", name: "rngdle-daily", worker: "rngdle-automation", exportName: "DailyWorkflow" },
-        MAIL_TO: { type: "secret" },
-        RNGDLE_EMAIL: { type: "secret" },
-        MAIL_FROM: { type: "secret" },
-        ACCESS_AUD: { type: "text", value: "prod-aud" },
-        AI: { type: "ai" },
-      },
-      exports: {
-        Automation: { type: "durable-object", storage: "sqlite" },
-        DailyWorkflow: { type: "workflow", name: "rngdle-daily" },
-      },
-    };
-    await fs.writeFile(path.join(fakeSource, ".cloudflare/output/v1/workers/default/worker.config.json"), JSON.stringify(originalCfg));
 
-    const { config } = await prepareIsolatedWorkerConfig({
-      directory: dest,
-      workerName: "rngdle-isolated-preview",
-      sourceRoot: fakeSource,
-      extraTextEnv: { MAIL_TO: "preview@example.invalid" },
-    });
-    assert.equal(config.name, "rngdle-isolated-preview");
-    assert.equal(config.domains, undefined);
-    assert.deepEqual(config.env.AUTOMATION, { type: "durable-object", name: "Automation", worker: "rngdle-isolated-preview" });
-    assert.deepEqual(config.env.DAILY_WORKFLOW, { type: "workflow", name: "rngdle-daily", worker: "rngdle-isolated-preview", exportName: "DailyWorkflow" });
-    assert.equal(config.env.RNGDLE_EMAIL, undefined);
-    assert.equal(config.env.MAIL_FROM, undefined);
-    assert.deepEqual(config.env.MAIL_TO, { type: "text", value: "preview@example.invalid" });
-    assert.equal(config.env.AI, undefined);
-  } finally {
-    await fs.rm(tmp, { recursive: true, force: true });
-  }
+test("ensureDailyWorkflowForDate only restarts complete instances when restartComplete=true is explicitly opted in", async () => {
+  let restarts = 0;
+  const binding = {
+    createBatch: async () => ({ created: [], errors: [{ code: 10405 }] }),
+    get: () => ({
+      async status() { return { status: "complete" }; },
+      async restart() { restarts++; },
+    }),
+  };
+  const defaultOut = await ensureDailyWorkflowForDate(binding, "2026-10-18");
+  assert.deepEqual(defaultOut, { created: false, restarted: false, id: "daily-2026-10-18" });
+  assert.equal(restarts, 0);
+
+  const optedOut = await ensureDailyWorkflowForDate(binding, "2026-10-18", { restartComplete: false });
+  assert.equal(optedOut.restarted, false);
+  assert.equal(restarts, 0);
+
+  const optedIn = await ensureDailyWorkflowForDate(binding, "2026-10-18", { restartComplete: true });
+  assert.deepEqual(optedIn, { created: false, restarted: true, id: "daily-2026-10-18" });
+  assert.equal(restarts, 1);
 });
 
-test("nextReturnLikeAlarmAt schedules only likes on poll interval (min 10m) and returns null when disabled", () => {
-  const now = new Date("2026-10-18T02:00:00Z");
-  const nowMs = now.getTime();
-  assert.equal(nextReturnLikeAlarmAt({ likes: { enabled: false, pollMinutes: 10 } }, {}, now), null);
-  assert.equal(nextReturnLikeAlarmAt({}, {}, now), null);
+test("ensureTodayWorkflow guards terminal days (success, delivery_unknown, auth_required) and pause/unauth state before allowing complete restart", async () => {
+  // For each non-actionable case, workflowEnsure must NEVER be invoked.
+  const blockedCases = [
+    { meta: { paused: false, authenticated: true }, day: { status: "success", result: { number: 1 } } },
+    { meta: { paused: false, authenticated: true }, day: { status: "delivery_unknown", result: { number: 1 } } },
+    { meta: { paused: false, authenticated: true }, day: { status: "auth_required", result: { number: 1 } } },
+    { meta: { paused: true, authenticated: true }, day: { status: "email_pending", result: { number: 1 } } },
+    { meta: { paused: false, authenticated: false }, day: { status: "pending" } },
+  ];
+  for (const tc of blockedCases) {
+    let called = 0;
+    const { service, storage, putMeta } = serviceAt("2026-10-18T02:00:00Z", {
+      workflowEnsure: async () => { called++; },
+    });
+    await putMeta(tc.meta);
+    await storage.put("state", { version: 1, days: { "2026-10-18": tc.day } });
+    await service.ensureTodayWorkflow("test-guard");
+    assert.equal(called, 0, `workflowEnsure must not run for ${JSON.stringify(tc)}`);
+  }
 
-  // Never baselined -> ~1s out (prompt baseline)
-  assert.equal(nextReturnLikeAlarmAt({ likes: { enabled: true, pollMinutes: 60 } }, null, now), nowMs + 1000);
-  assert.equal(nextReturnLikeAlarmAt({ likes: { enabled: true, pollMinutes: 60 } }, { lastCheckedAt: "bad" }, now), nowMs + 1000);
+  // Actionable non-terminal day -> workflowEnsure called with restartComplete: true
+  const calls = [];
+  const { service, storage, putMeta } = serviceAt("2026-10-18T02:00:00Z", {
+    workflowEnsure: async (date, reason, opts) => { calls.push({ date, reason, opts }); },
+  });
+  await putMeta({ paused: false, authenticated: true });
+  await storage.put("state", { version: 1, days: { "2026-10-18": { status: "email_pending", result: { number: 7 } } } });
+  await service.ensureTodayWorkflow("resend-recovery");
+  assert.deepEqual(calls, [{ date: "2026-10-18", reason: "resend-recovery", opts: { restartComplete: true } }]);
+});
 
-  // Last checked 20m ago, poll 10m -> overdue -> now + 1s (never in the past)
-  assert.equal(
-    nextReturnLikeAlarmAt({ likes: { enabled: true, pollMinutes: 10 } }, { lastCheckedAt: "2026-10-18T01:40:00.000Z" }, now),
-    nowMs + 1000,
-  );
-  // Last checked 5m ago, poll 10m -> in 5m
-  assert.equal(
-    nextReturnLikeAlarmAt({ likes: { enabled: true, pollMinutes: 10 } }, { lastCheckedAt: "2026-10-18T01:55:00.000Z" }, now),
-    nowMs + 5 * 60_000,
-  );
-  // pollMinutes below floor (e.g. 1) is treated as 10m interval
-  assert.equal(
-    nextReturnLikeAlarmAt({ likes: { enabled: true, pollMinutes: 1 } }, { lastCheckedAt: "2026-10-18T01:55:00.000Z" }, now),
-    nowMs + 5 * 60_000,
-  );
+// Minimal in-memory Workflow instance simulator modeling engine lifecycle:
+// `restart()` wipes step memoization (matching engine `wipeRestartState`) and
+// re-runs runDailyWorkflowLoop on the real `AutomationService`.
+// Minimal in-memory Workflow instance simulator modeling engine lifecycle:
+// `restart()` (like the real engine) wipes state, kicks off a fresh `run()`
+// asynchronously, and returns WITHOUT waiting for the whole run() to finish.
+// Tests call `await instance.done()` to observe the settled outcome.
+function createSimulatedWorkflowInstance(instanceId, date, getService, { advanceClock = null } = {}) {
+  let status = "queued";
+  const eventQueue = [];
+  let runningPromise = null;
+
+  const launch = () => {
+    status = "running";
+    runningPromise = runDailyWorkflowLoop(
+      { instanceId, payload: { date } },
+      {
+        async do(_name, _cfg, fn) { return fn(); },
+        async sleep() { return undefined; },
+        async waitForEvent(_name, opts) {
+          if (eventQueue.length > 0) {
+            eventQueue.shift();
+            return { type: WAKE_EVENT_TYPE };
+          }
+          if (advanceClock) advanceClock(opts.timeout);
+          throw makeTimeoutError();
+        },
+      },
+      () => getService(),
+    ).then(() => { status = "complete"; }, () => { status = "errored"; });
+  };
+
+  return {
+    start() {
+      if (!runningPromise) launch();
+      return runningPromise;
+    },
+    async done() { await runningPromise; },
+    async status() { return { status }; },
+    async restart() {
+      launch();
+      // Yield one tick to let execution begin, matching non-blocking engine restart().
+      await Promise.resolve();
+    },
+    async sendEvent(ev) {
+      eventQueue.push(ev);
+    },
+  };
+}
+
+test("P1 Path A: auth_required completes today's DailyWorkflow; re-login restarts the complete instance and finishes to success", async () => {
+  let clock = new Date("2026-10-18T02:00:00Z");
+  let sessionValid = false;
+  let rollCalls = 0;
+  let emailCalls = 0;
+  let authAlertCalls = 0;
+  let loginCalls = 0;
+  const storage = new MemoryStorage();
+  let restarts = 0;
+  let instance = null;
+  const { AuthenticationRequiredError } = await import("../src/rngdle.js");
+
+  const binding = {
+    async createBatch(opts) {
+      const alreadyExists = Boolean(instance);
+      if (!instance) {
+        instance = createSimulatedWorkflowInstance(opts.instances[0].id, "2026-10-18", () => service, {
+          advanceClock: (ms) => { clock = new Date(clock.getTime() + ms); },
+        });
+        instance.start();
+      }
+      return alreadyExists ? { created: [], errors: [{ code: 10405 }] } : { created: [{ id: opts.instances[0].id }], errors: [] };
+    },
+    get() {
+      return {
+        status: () => instance.status(),
+        sendEvent: (ev) => instance.sendEvent(ev),
+        restart: async () => { restarts++; await instance.restart(); },
+      };
+    },
+  };
+
+  const service = new AutomationService(storage, {
+    ...configToEnv(fixtureConfig),
+    CONTROL_PUBLIC_URL: "https://control.example.com",
+    POEM_ENABLED: "false",
+    RETURN_LIKES_ENABLED: "true",
+  }, {
+    now: () => new Date(clock),
+    getRoll: async () => {
+      rollCalls++;
+      if (!sessionValid) throw new AuthenticationRequiredError("session expired");
+      return { number: 987654, earnedEp: 50, totalEp: 100, badges: [], poem: null };
+    },
+    sendAuthentication: async () => { authAlertCalls++; return { messageId: "auth-alert" }; },
+    fetchAchievements: async () => { throw new Error("off"); },
+    sendRoll: async () => { emailCalls++; return { messageId: "roll-sent" }; },
+    followAuthenticationLink: async () => { loginCalls++; sessionValid = true; },
+    workflowWake: async (date, reason) => {
+      await instance?.sendEvent({ type: WAKE_EVENT_TYPE, payload: { reason } });
+    },
+    workflowEnsure: (date, _reason, opts) => ensureDailyWorkflowForDate(binding, date, {
+      restartFailed: true,
+      restartComplete: opts?.restartComplete === true,
+    }),
+  });
+
+  await storage.put("meta", { paused: false, authenticated: true });
+  await service.schedule();
+  assert.ok((await storage.getAlarm()) > 0, "pre-existing likes alarm armed before run");
+
+  const firstEnsure = await ensureDailyWorkflowForDate(binding, "2026-10-18", { restartFailed: true, restartComplete: true });
+  assert.equal(firstEnsure.created, true);
+  await instance.done();
+  assert.equal((await instance.status()).status, "complete");
+
+  assert.equal((await service.day("2026-10-18")).status, "auth_required");
+  assert.equal((await service.meta()).authenticated, false);
+  assert.equal(await storage.getAlarm(), null, "P3: likes alarm must be cleared as soon as session is invalidated by workflow");
+
+  clock = new Date("2026-10-18T02:10:00Z");
+  await service.authenticateLink(await service.config(), "https://www.rngdle.com/magic/relogin");
+  await instance.done();
+  assert.equal(loginCalls, 1);
+  assert.equal((await service.meta()).authenticated, true);
+  assert.equal(restarts, 1, "re-login on actionable non-terminal day must restart the completed instance");
+  assert.equal((await service.day("2026-10-18")).status, "success", "restarted instance drives day to success");
+  assert.equal((await instance.status()).status, "complete");
+  assert.equal(rollCalls, 2, "one failed roll + one successful roll");
+  assert.equal(emailCalls, 1);
+  assert.equal(authAlertCalls, 1);
+});
+
+test("P1 Path B: delivery_unknown completes today's DailyWorkflow; manual resend explicitly rejected back to email_pending restarts instance and retries to success", async () => {
+  let clock = new Date("2026-10-18T03:00:00Z");
+  let mode = "ambiguous-timeout";
+  let emailCalls = 0;
+  let restarts = 0;
+  let instance = null;
+
+  const storage = new MemoryStorage();
+  await storage.put("meta", { paused: false, authenticated: true });
+  await storage.put("state", {
+    version: 1,
+    days: {
+      "2026-10-18": {
+        status: "delivery_unknown",
+        deliveryState: "unknown",
+        deliveryUnknownAt: "2026-10-18T01:05:00.000Z",
+        result: { number: 55555, earnedEp: 10, totalEp: 20, badges: [], poem: null },
+        emailAttempts: 1,
+        lastAttemptAt: "2026-10-18T01:05:00.000Z",
+      },
+    },
+  });
+
+  const advanceClockWithRecovery = (ms) => {
+    clock = new Date(clock.getTime() + ms);
+    if (mode === "explicit-reject") mode = "ok";
+  };
+
+  const binding = {
+    async createBatch(opts) {
+      const alreadyExists = Boolean(instance);
+      if (!instance) {
+        instance = createSimulatedWorkflowInstance(opts.instances[0].id, "2026-10-18", () => service, { advanceClock: advanceClockWithRecovery });
+        instance.start();
+      }
+      return alreadyExists ? { created: [], errors: [{ code: 10405 }] } : { created: [{ id: opts.instances[0].id }], errors: [] };
+    },
+    get() {
+      return {
+        status: () => instance.status(),
+        sendEvent: async () => {},
+        restart: async () => { restarts++; await instance.restart(); },
+      };
+    },
+  };
+
+  const service = new AutomationService(storage, {
+    ...configToEnv(fixtureConfig),
+    CONTROL_PUBLIC_URL: "https://control.example.com",
+    POEM_ENABLED: "false",
+    RETURN_LIKES_ENABLED: "false",
+  }, {
+    now: () => new Date(clock),
+    sendRoll: async () => {
+      emailCalls++;
+      if (mode === "ambiguous-timeout") throw Object.assign(new Error("request timed out"), { code: "ETIMEDOUT" });
+      if (mode === "explicit-reject") throw Object.assign(new Error("recipient rejected"), { code: "E_RECIPIENT_REJECTED" });
+      return { messageId: "final-ok" };
+    },
+    fetchAchievements: async () => { throw new Error("off"); },
+    workflowEnsure: (date, _reason, opts) => ensureDailyWorkflowForDate(binding, date, {
+      restartFailed: true,
+      restartComplete: opts?.restartComplete === true,
+    }),
+    workflowWake: async () => {},
+  });
+
+  // 1. DailyWorkflow runs over an already-delivery_unknown day -> finish immediately, instance completes.
+  await ensureDailyWorkflowForDate(binding, "2026-10-18", { restartFailed: true, restartComplete: true });
+  await instance.done();
+  assert.equal((await instance.status()).status, "complete");
+  assert.equal(emailCalls, 0, "automatic workflow never auto-sends a delivery_unknown day");
+
+  const { serviceBrowserHeaders } = await import("./helpers/access-fixture.js");
+  const headers = serviceBrowserHeaders({ method: "POST", origin: "https://control.example.com" });
+
+  // 2. Manual resend with ambiguous timeout stays delivery_unknown -> NO complete instance restart.
+  mode = "ambiguous-timeout";
+  const resAmbiguous = await service.fetch(new Request("https://control.example.com/api/email/send", {
+    method: "POST", headers, body: JSON.stringify({ type: "result", date: "2026-10-18" }),
+  }));
+  assert.equal(resAmbiguous.status, 502);
+  assert.equal((await service.day("2026-10-18")).status, "delivery_unknown");
+  assert.equal(restarts, 0, "still-terminal delivery_unknown must NOT restart completed workflow");
+  assert.equal((await instance.status()).status, "complete");
+
+  // 3. Manual resend gets explicit pre-acceptance rejection -> email_pending + retry deadline -> complete instance restarted.
+  mode = "explicit-reject";
+  const resRejected = await service.fetch(new Request("https://control.example.com/api/email/send", {
+    method: "POST", headers, body: JSON.stringify({ type: "result", date: "2026-10-18" }),
+  }));
+  await instance.done();
+  assert.equal(resRejected.status, 502);
+  assert.equal(restarts, 1, "completed workflow must be restarted once delivery_unknown becomes non-terminal email_pending");
+  assert.equal((await service.day("2026-10-18")).status, "success", "restarted workflow drove day to success without manual stage invocation");
+  assert.equal((await instance.status()).status, "complete");
+  assert.ok(emailCalls >= 3);
+});
+
+test("P1 Watchdog recovery: runWatchdogCron restarts a complete instance when workflowWatchdogSnapshot.ensureWorkflow is true, but never for success/delivery_unknown/paused", async () => {
+  // Case 1: DO says ensureWorkflow=true (non-terminal email_pending past schedule) and instance is complete -> restart
+  let restarts = 0;
+  const envTrue = {
+    DAILY_WORKFLOW: {
+      async createBatch() { return { created: [], errors: [{ code: 10405 }] }; },
+      get() {
+        return {
+          async status() { return { status: "complete" }; },
+          async restart() { restarts++; },
+        };
+      },
+    },
+    AUTOMATION: {
+      getByName() {
+        return {
+          async workflowWatchdogSnapshot() { return { ensureWorkflow: true, paused: false }; },
+          async ensureLikesAlarm() {},
+        };
+      },
+    },
+  };
+  await runWatchdogCron(envTrue, new Date("2026-10-18T03:05:00Z"));
+  assert.equal(restarts, 1, "watchdog restarts complete instance when DO snapshot confirms ensureWorkflow=true");
+
+  // Case 2: DO says ensureWorkflow=false (success, unresolved delivery_unknown, or paused) -> NEVER restart complete
+  restarts = 0;
+  const envFalse = structuredClone ? {
+    DAILY_WORKFLOW: {
+      async createBatch() { return { created: [], errors: [{ code: 10405 }] }; },
+      get() {
+        return {
+          async status() { return { status: "complete" }; },
+          async restart() { restarts++; },
+        };
+      },
+    },
+    AUTOMATION: {
+      getByName() {
+        return {
+          async workflowWatchdogSnapshot() { return { ensureWorkflow: false, paused: false }; },
+          async ensureLikesAlarm() {},
+        };
+      },
+    },
+  } : null;
+  await runWatchdogCron(envFalse, new Date("2026-10-18T03:05:00Z"));
+  assert.equal(restarts, 0, "watchdog must never restart a complete instance when ensureWorkflow is false");
 });

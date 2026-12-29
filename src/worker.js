@@ -41,7 +41,7 @@ export class Automation extends DurableObject {
     const workflowBinding = env?.DAILY_WORKFLOW;
     this.service = new AutomationService(ctx.storage, env, {
       workflowWake: (date, reason) => wakeDailyWorkflow(workflowBinding, date, reason),
-      workflowEnsure: (date) => ensureDailyWorkflowForDate(workflowBinding, date, { restartFailed: true }),
+      workflowEnsure: (date, _reason, opts) => ensureDailyWorkflowForDate(workflowBinding, date, { restartFailed: true, restartComplete: opts?.restartComplete === true }),
     });
   }
   fetch(request) { return this.service.fetch(request); }

@@ -12,7 +12,7 @@ Astro 控制台与 Cloudflare Workers 每日自动化服务。每天在 UTC `01:
 - 同源 `/api/*` 与邮件预览接口，实际邮件与预览使用同一模板
 - 邮件通过 Workers 原生 `send_email` 绑定发送，无需 SMTP 主机或应用密码
 - SQLite Durable Object 关系表持久化 Cookie、45 天每日状态、静态脚本元数据缓存与最近 2,000 条日志（首次启动自动从旧版 KV 键平滑迁移）
-- Cloudflare Workflows（`DailyWorkflow` / 工作流名 `rngdle-daily`）驱动每日 `roll → poem → email` 阶段编排与确定性等待/唤醒，独立 DO Alarm **只负责回赞轮询**；Cron Trigger（`0 1 * * *` 创建当日实例、`5 * * * *` 看门狗兜底）确保实例存在并自愈异常状态；每个阶段独立持久化和重试
+- Cloudflare Workflows（`DailyWorkflow` / 工作流名 `rngdle-daily`）驱动每日 `roll → poem → email` 阶段编排与确定性等待/唤醒，独立 DO Alarm **只负责回赞轮询**；Cron Trigger（`0 1 * * *` 创建当日实例、`5 * * * *` 每小时第 5 分钟看门狗兜底）确保实例存在并自愈异常状态；每个阶段独立持久化和重试
 - 产生外部副作用的操作（roll/诗歌/邮件阶段、magic link 登录、回赞、成就刷新、人工发信与导入）在 Durable Object 内串行执行；每次阶段执行在 `days` 行内持久化带唯一 token 与过期时间的执行权（`inFlight`），外部提交与草稿落库前校验 token，过期旧执行者不能覆盖新结果。Settings 保存与暂停/恢复使用短事务，不会被长时间模型调用阻塞；Astro SSR 页面通过同 Worker RPC 读取 DO 数据（页面身份由 Access 中间件直接校验 JWT，不走 HTTP 回环）
 - 登录失效时暂停任务并提示重新认证，支持控制台手动提交 magic link 或通过 Cloudflare Email Routing（Outlook 规则转发）自动解析续期（仅在当前会话确实失效时才消费链接，避免抢占本人浏览器登录）
 - 结构化 JSON 日志输出至 Workers Observability；登录认证与暴力破解防护由 Cloudflare Access 边缘策略承担
@@ -49,15 +49,15 @@ mise run build
 - **每日阶段编排（Cloudflare Workflows）**：Worker 导出 `DailyWorkflow extends WorkflowEntrypoint`（绑定 `env.DAILY_WORKFLOW`，工作流名 `rngdle-daily`，`exportName: "DailyWorkflow"`，`concurrency.limit: 1`，成功/失败实例保留 3 天 / 7 天，不绑定 Workflow 自身的 schedules，纯由代码创建实例）。
   - **实例 ID 与创建**：实例 ID 固定为 `daily-YYYY-MM-DD`（UTC 日期），通过 `DAILY_WORKFLOW.createBatch` 幂等创建（错误码 `10405` 已存在、`10415` 批内重复视为正常，不报错）。
   - **Cron `0 1 * * *`**：每天到点创建当日 `daily-YYYY-MM-DD` 实例（若此前因异常处于 `errored`/`terminated` 状态则调用 `instance.restart()` 重启）。
-  - **Cron `5 * * * *`（每 5 分钟看门狗）**：读取主 DO（`AUTOMATION.getByName("primary")`）的 `workflowWatchdogSnapshot(date)`：仅当**未暂停、已认证、已过当日计划时间且当天未达终态**时才调用 `ensureDailyWorkflowForDate` 创建/重启实例；同时调用 `ensureLikesAlarm()` 校准回赞 DO Alarm（暂停、未认证或回赞关闭时删除 Alarm）。看门狗本身永不抛出异常。
-  - **立即唤醒（`wake` 事件）**：Control 保存 Settings、`resume`/`pause`、magic link 登录成功后，DO 会向当日实例发送 `{ type: "wake", payload: { reason } }` 事件（`sendEvent` 失败或实例不存在时静默忽略）；`resume` 与登录成功还会立即调用 `ensureDailyWorkflowForDate`，无需等下一个 5 分钟看门狗。
+  - **Cron `5 * * * *`（每小时第 5 分钟看门狗，即每天 `HH:05` 触发，不是每 5 分钟触发一次）**：读取主 DO（`AUTOMATION.getByName("primary")`）的 `workflowWatchdogSnapshot(date)`：仅当**未暂停、已认证、已过当日计划时间且当天未达终态**时才调用 `ensureDailyWorkflowForDate`（`restartComplete: true`）创建/重启实例；同时调用 `ensureLikesAlarm()` 校准回赞 DO Alarm（暂停、未认证或回赞关闭时删除 Alarm）。若某次恢复创建失败（如 02:05 失败），下一次看门狗要等到 03:05；而日常操作触发的唤醒/恢复由下面的即时路径负责。看门狗本身永不抛出异常。
+  - **立即唤醒（`wake` 事件）**：Control 保存 Settings、`resume`/`pause`、magic link 登录成功后，DO 会向当日实例发送 `{ type: "wake", payload: { reason } }` 事件（`sendEvent` 失败或实例不存在时静默忽略）；`resume`、登录成功，或当日 `delivery_unknown` 被人工补发遭明确拒绝后重新进入非终态 `email_pending` 时，还会立即调用 `ensureTodayWorkflow`（先由 DO 校验当天未暂停、已认证且**当天记录仍为非终态**，再以 `restartComplete: true` 调用 `ensureDailyWorkflowForDate`），把此前因 `auth_required` / `delivery_unknown` 已正常 `complete` 的实例重新 `restart()` 拉起，无需等下一个整点 `:05` 看门狗；仍处于 `success` 或未解除的 `delivery_unknown` 终态以及暂停/未认证状态绝不会重启已完成实例。
   - **Workflow 循环（`src/cloud/workflow-loop.js`）**：每轮迭代先执行 `step.do("plan-i", ...)` 通过同 Worker RPC `readWorkflowState(date)` 读取状态：
     - `finish`（当天已达 `success` / `delivery_unknown` 等终态，或 UTC 日期已过）：立即正常结束实例。
     - `execute`（到点且当前阶段可执行）：执行 `step.do("execute-i-<stage>", ...)` 调用 `runWorkflowStageStep(date, stage, attemptKey)` RPC。DO 内部仍会校验暂停/认证/UTC 日期/重试截止时间/`inFlight` 租约和 `expectedStage`，因此即便多个实例并发或重复唤醒，也只有持有有效租约的一步能真正发起外部请求。
     - `wait`（未暂停但未到重试时间、已暂停、未认证或有活跃租约）：执行 `step.waitForEvent("wake-i", { type: "wake", timeout })` 挂起等待。`timeout` 始终夹在 `1s` 与 **15 分钟**之间（**绝不传 `0`**，workerd 对 `0` 会当作 24 小时处理）；超时抛出的 `WorkflowTimeoutError` 或普通瞬时等待错误会被捕获并进入下一轮 `plan-<i+1>` 重新读取状态（15 分钟上限保证即使错过一次 `wake` 事件也能自愈）。
   - **确定性重放约束**：`runDailyWorkflowLoop` 不在 `step.do` 外调用 `Date.now()` / `new Date()` / `Math.random()`；所有 step 名称只由 `iteration` 和已 memoize 的 `plan` 输出决定；瞬时 RPC 失败在循环内 `step.sleep("30 seconds")` 后重试，不会直接把整个实例打成 `errored`。`pause` / `terminate` / `restart` / `delete` 以及 `NonRetryableError` 等引擎控制错误会被识别（`isEngineControlError`）并**立即重新抛出**交给引擎处理；`step.sleep` 的错误一律不吞掉，避免失去延迟的空转循环。
   - **本地行为说明**：本地 Miniflare/workerd 默认**不会自动触发 Cron Trigger**。本地开发或调试 Workflow 时可通过管理 API 或脚本手动触发 scheduled 事件（如 `cf` / Miniflare 的 scheduled 测试入口），或在本地 preview 中点击 `resume` 触发 `ensureTodayWorkflow` 创实例。
-- **回赞轮询（独立 DO Alarm）**：`Automation.alarm()`（DO 闹钟）**只调用 `tickReturnLikes()`**，绝不执行 `roll`/`poem`/`email` 阶段。`nextReturnLikeAlarmAt` 按 `RETURN_LIKES_POLL_MINUTES`（下限 10 分钟）和 `social.lastCheckedAt` 计算下次回赞时间；回赞刚关闭、从未轮询或已过期且处于活动状态时设为约 1 秒后触发；暂停、未认证、配置无效或回赞关闭时清除 Alarm。
+- **回赞轮询（独立 DO Alarm）**：`Automation.alarm()`（DO 闹钟）**只调用 `tickReturnLikes()`**，绝不执行 `roll`/`poem`/`email` 阶段。`nextReturnLikeAlarmAt` 按 `RETURN_LIKES_POLL_MINUTES`（下限 10 分钟）和 `social.lastCheckedAt` 计算下次回赞时间：仅当**回赞已开启（`RETURN_LIKES_ENABLED`）且未暂停、已认证**、但从未轮询或 `lastCheckedAt + interval` 已到期时设为约 1 秒后触发；若尚未到轮询间隔则设为 `lastCheckedAt + interval`。回赞关闭、暂停、未认证（含工作流或验证发现会话失效的时刻立即 `deleteAlarm()`）或配置无效时一律调用 `deleteAlarm()` 清除闹钟。
 - **UTC 日期**：每日任务固定在 UTC `01:00`（北京时间 `09:00`）执行（`src/config.js` 中 `schedule.time`），任务日期按 UTC 计算
 - RNGdle 失败 10 分钟重试，诗歌 10 分钟，邮件 1 分钟（默认重试间隔，可在 Control `Settings` 页面实时修改）
 - 邮件发件人名称固定为 `RNGdle Today`，标题前缀固定为 `[RNGdle]`

@@ -267,6 +267,78 @@ test("authentication-required automation stays asleep across dates and object re
   assert.equal(await service.storage.get("state"), undefined);
 });
 
+test("P3: session invalidation clears a pre-existing return-like DO alarm immediately (workflow stage, inbound email, verify rngdle)", async () => {
+  // 1. Workflow stage transitions to auth_required -> clears pre-armed alarm right away.
+  {
+    const { storage } = setup();
+    const config = structuredClone(fixtureConfig);
+    config.likes.enabled = true;
+    await storage.put("meta", { paused: false, authenticated: true });
+    await storage.setAlarm(Date.now() + 30 * 60_000);
+    assert.ok((await storage.getAlarm()) !== null);
+    const service = new AutomationService(storage, { ...fixtureBindings(config), CONTROL_PUBLIC_URL: "https://control.example.com" }, {
+      now: () => new Date("2026-10-18T02:00:00Z"),
+      getRoll: async () => { throw new AuthenticationRequiredError(); },
+      sendAuthentication: async () => {},
+    });
+    await service.runWorkflowStageStep("2026-10-18", "rngdle", "wf-prearmed-1");
+    assert.equal((await service.meta()).authenticated, false);
+    assert.equal(await storage.getAlarm(), null);
+  }
+
+  // 2. Inbound auth email path: meta.authenticated was true, checkHome finds session expired -> clears pre-armed alarm.
+  {
+    const { storage } = setup();
+    const config = structuredClone(fixtureConfig);
+    config.likes.enabled = true;
+    await storage.put("meta", { paused: false, authenticated: true });
+    await storage.setAlarm(Date.now() + 30 * 60_000);
+    const raw = new TextEncoder().encode([
+      "From: user@outlook.example.com",
+      "To: rngdle-auth@inbox.example.com",
+      "Subject: Fwd: Sign in to RNGdle",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "Click: https://www.rngdle.com/api/auth/magic-link/verify?token=abc123",
+      "",
+    ].join("\r\n"));
+    const service = new AutomationService(storage, {
+      ...fixtureBindings(config),
+      CONTROL_PUBLIC_URL: "https://control.example.com",
+      INBOUND_AUTH_TO: "rngdle-auth@inbox.example.com",
+      INBOUND_AUTH_FROM: "user@outlook.example.com",
+    }, {
+      fetchHome: async () => { throw new AuthenticationRequiredError(); },
+      followAuthenticationLink: async () => { throw new Error("link rejected in deterministic test"); },
+    });
+    const result = await service.processInboundEmail({
+      from: "user@outlook.example.com",
+      to: "rngdle-auth@inbox.example.com",
+      authResults: "spf=pass dkim=pass",
+      raw,
+    });
+    assert.equal(result.accepted, false);
+    assert.equal((await service.meta()).authenticated, false);
+    assert.equal(await storage.getAlarm(), null);
+  }
+
+  // 3. Admin POST /__admin/verify { type: "rngdle" } with expired session -> clears pre-armed alarm.
+  {
+    const { storage } = setup();
+    const config = structuredClone(fixtureConfig);
+    config.likes.enabled = true;
+    await storage.put("meta", { paused: false, authenticated: true });
+    await storage.setAlarm(Date.now() + 30 * 60_000);
+    const service = new AutomationService(storage, { ...fixtureBindings(config), CONTROL_PUBLIC_URL: "https://control.example.com" }, {
+      fetchHome: async () => { throw new AuthenticationRequiredError(); },
+    });
+    const res = await service.fetch(request("/__admin/verify", { type: "rngdle" }));
+    assert.ok(res.status >= 400);
+    assert.equal((await service.meta()).authenticated, false);
+    assert.equal(await storage.getAlarm(), null);
+  }
+});
+
 test("individual environment variables round-trip through the config and missing ones fail validation", async () => {
   const { storage } = setup();
   const env = { ...configToEnv(fixtureConfig), CONTROL_PUBLIC_URL: "https://control.example.com" };

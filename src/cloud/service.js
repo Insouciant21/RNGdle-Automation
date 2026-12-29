@@ -172,15 +172,24 @@ export class AutomationService {
     }
   }
 
-  // Best-effort ensure that today's DailyWorkflow instance exists (on resume or
-  // re-authentication past 01:00 UTC so work starts immediately rather than
-  // waiting up to 5 minutes for the next cron watchdog).
+  // Best-effort ensure that today's DailyWorkflow instance exists and is running
+  // when today's DO task is actionable (on resume, re-authentication past 01:00
+  // UTC, or a `delivery_unknown` manual resend explicitly rejected back to
+  // `email_pending`) so work starts immediately rather than waiting for the next
+  // hourly cron watchdog (`5 * * * *` runs at minute 5 of each hour, HH:05).
+  // Strictly refuses to restart a `complete` instance for days that are still
+  // terminal (`success`, unresolved `delivery_unknown`, `auth_required`) or
+  // paused / unauthenticated.
   async ensureTodayWorkflow(reason) {
     const ensure = this.dependencies.workflowEnsure;
     if (typeof ensure !== "function") return;
     const date = utcDate(this.now());
+    const meta = await this.meta();
+    if (meta.paused || meta.authenticated === false) return;
+    const day = await this.day(date);
+    if (isTerminalDay(day)) return;
     try {
-      await withDeadline(Promise.resolve().then(() => ensure(date, reason)), 5000);
+      await withDeadline(Promise.resolve().then(() => ensure(date, reason, { restartComplete: true })), 5000);
     } catch (error) {
       log("warn", "Daily workflow ensure failed", { reason, error: errorSummary(error) });
     }
@@ -264,6 +273,7 @@ export class AutomationService {
     const result = await runWorkflowStep(config, this.storage, date, deps);
     if (result.status === "auth_required") {
       await this.storage.updateMeta((current) => ({ ...current, authenticated: false }));
+      await this.storage.deleteAlarm();
       await notifyAuthenticationRequired(config, this.storage, date, deps);
     }
     return result;
@@ -470,6 +480,12 @@ export class AutomationService {
               options: { requireDue: false, forceEmail: true },
             });
             if (result.status !== "success") {
+              // An explicit pre-acceptance rejection moved `delivery_unknown`
+              // back to non-terminal `email_pending` with a retry deadline. The
+              // day's DailyWorkflow instance already completed when it saw
+              // `delivery_unknown`; restart it (ensureTodayWorkflow only allows
+              // non-terminal actionable days) so retries resume automatically.
+              if (!isTerminalDay(result.day)) await this.ensureTodayWorkflow("resend-recovery");
               fail(`Email send failed: ${result.day?.lastError ?? "delivery still uncertain"}`, 502);
             }
             log("info", "Control manually verified resend completed", { date: selected.date });
@@ -584,6 +600,7 @@ export class AutomationService {
             return { accepted: false, reason: message };
           }
           await this.storage.updateMeta((current) => ({ ...current, authenticated: false }));
+          await this.storage.deleteAlarm();
         }
       }
       let lastError = null;
@@ -651,11 +668,14 @@ export class AutomationService {
       }
       if (type === "rngdle") {
         try {
-          const home = await fetchHome(await createRngdleSession(config));
+          const home = await (this.dependencies.fetchHome ?? fetchHome)(await createRngdleSession(config));
           await this.storage.updateMeta((current) => ({ ...current, authenticated: true }));
           return json({ authenticated: true, hasRolledToday: home.hasRolledToday, number: home.lastRoll?.number, hasPoem: Boolean(home.lastRoll?.poem) });
         } catch (error) {
-          if (error.name === "AuthenticationRequiredError") await this.storage.updateMeta((current) => ({ ...current, authenticated: false }));
+          if (error.name === "AuthenticationRequiredError") {
+            await this.storage.updateMeta((current) => ({ ...current, authenticated: false }));
+            await this.storage.deleteAlarm();
+          }
           throw error;
         }
       }
