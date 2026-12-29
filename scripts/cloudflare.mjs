@@ -147,13 +147,21 @@ async function endpoint(action, method = "GET", payload) {
   try {
     text = await readBoundedBody(response, bodyLimit);
   } catch (error) {
-    // Size-limit violations are explicit non-polling errors. Socket/stream errors
-    // while reading a 5xx body (e.g. server aborts mid-response after writing
-    // partial 500 headers/body) are transport interruptions -> uncertain.
+    // Size-limit violations are explicit non-polling errors.
     if (error?.isSizeLimitError) throw error;
+    // Known 4xx responses are explicit client rejections EVEN IF the connection
+    // drops mid-body: never enter status polling on a 4xx.
+    if (response.status >= 400 && response.status < 500) {
+      throw Object.assign(new Error(`Admin endpoint returned HTTP ${response.status} (response body interrupted before completion; treating 4xx as an explicit rejection)`), {
+        httpStatus: response.status,
+        pitrUncertain: false,
+      });
+    }
+    // Socket/stream errors while reading a 5xx body (e.g. server aborts mid-response
+    // after writing partial 500 headers/body) are transport interruptions -> uncertain.
     throw Object.assign(new Error(`Admin endpoint response interrupted while reading body (HTTP ${response.status})`), {
-      isNetworkError: true,
-      pitrUncertain: !response.ok && response.status >= 500,
+      isNetworkError: response.status >= 500,
+      pitrUncertain: response.status >= 500,
       httpStatus: response.status,
     });
   }
@@ -257,11 +265,14 @@ async function runPitrMutation(command) {
   const pollAttempts = Number.isFinite(pollAttemptsRaw) && pollAttemptsRaw >= 1 ? Math.min(600, Math.floor(pollAttemptsRaw)) : 30;
   const pollIntervalMs = Number.isFinite(pollIntervalRaw) && pollIntervalRaw >= 0 ? Math.min(30_000, Math.floor(pollIntervalRaw)) : 2000;
 
+  const expectedMode = command === "pitr-undo" ? "undo" : "restore";
   const matchesExpected = (status) =>
     Boolean(status) &&
+    status.guardUnavailable !== true &&
     status.operationId === operationId &&
     status.phase === "restored_paused" &&
-    status.paused === true;
+    status.paused === true &&
+    (status.record == null || (status.record.mode ?? "restore") === expectedMode);
 
   let result;
   try {

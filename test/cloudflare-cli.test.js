@@ -713,3 +713,100 @@ test("CLI P2 #6: restore requires exactly one target and undo rejects target arg
     assert.equal(mock.requests.length, 0, `Expected ZERO HTTP requests for ${invocation.join(" ")} (sent ${JSON.stringify(mock.requests)})`);
   }
 });
+
+test("Round 2 CLI regressions: partial-body 4xx never polls, and mismatched mode / guardUnavailable:true never confirm", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-pitr-r2-cli-test-"));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const accessFile = path.join(directory, "access.json");
+  await writePrivate(accessFile, { clientId: "cid.access", clientSecret: "synthetic-r2-cli-secret" });
+
+  const VALID_BM = "00000001-00000002-a1b2c3d4e5f6a7b8c9d0e1f2";
+  const SHARED_OP_ID = "op_prior_restore_1";
+  let mode = "partial-409-then-old-restore-state";
+  let pollCount = 0;
+
+  const mock = await startMockAdmin(context, (req, res) => {
+    const lastReq = mock.requests[mock.requests.length - 1];
+    const url = new URL(lastReq.url, "http://localhost");
+    if (url.pathname === "/__admin/pitr/status" && req.method === "GET") {
+      pollCount++;
+      res.writeHead(200, { "content-type": "application/json" });
+      if (mode === "partial-409-then-old-restore-state" || mode === "mode-mismatch") {
+        // Guard holds the PREVIOUS completed restore under the SAME operationId!
+        res.end(JSON.stringify({
+          operationId: SHARED_OP_ID,
+          phase: "restored_paused",
+          paused: true,
+          guardActive: true,
+          guardUnavailable: false,
+          record: { operationId: SHARED_OP_ID, mode: "restore", phase: "restored_paused" },
+        }));
+      } else if (mode === "convergence-write-fails-then-succeeds") {
+        // First status poll reports not-yet-converged `armed` + guardUnavailable:true, second reports persisted `restored_paused`
+        res.end(JSON.stringify(pollCount < 2
+          ? { operationId: expectedOpId, phase: "armed", paused: true, guardActive: true, guardUnavailable: true, record: { operationId: expectedOpId, mode: "restore", phase: "armed" } }
+          : { operationId: expectedOpId, phase: "restored_paused", paused: true, guardActive: true, guardUnavailable: false, record: { operationId: expectedOpId, mode: "restore", phase: "restored_paused" } }));
+      }
+      return;
+    }
+    if (url.pathname === "/__admin/pitr/undo" && req.method === "POST") {
+      if (mode === "mode-mismatch") {
+        req.socket.destroy();
+        return;
+      }
+      if (mode === "partial-409-then-old-restore-state") {
+        // Server route returns real 409 pitr_operation_conflict, but socket drops after partial body
+        res.writeHead(409, { "content-type": "application/json" });
+        res.write('{"message":"operationId op_prior_restore_1 was already used for a rest');
+        res.flushHeaders?.();
+        setTimeout(() => req.socket.destroy(), 20);
+        return;
+      }
+    }
+    if (url.pathname === "/__admin/pitr/restore" && req.method === "POST") {
+      const parsed = JSON.parse(lastReq.body);
+      expectedOpId = parsed.operationId;
+      res.writeHead(500, { "content-type": "text/plain;charset=UTF-8" });
+      res.end("Error: PITR restore requested");
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  let expectedOpId = null;
+
+  const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
+  const env = {
+    PATH: process.env.PATH,
+    ACCESS_CLIENT_CREDENTIALS: accessFile,
+    ADMIN_ORIGIN: mock.origin,
+    PITR_POLL_INTERVAL_MS: "10",
+    PITR_POLL_ATTEMPTS: "6",
+  };
+  const run = (...args) => runCli(script, args, { cwd: directory, env });
+
+  // 1. Partial-body 409 -> explicit rejection: non-zero exit, ZERO status polls (never confused with prior restore)
+  const r1 = await run("pitr-undo", "--operation-id", SHARED_OP_ID);
+  assert.notEqual(r1.status, 0);
+  assert.match(r1.stderr, /HTTP 409/);
+  assert.equal(pollCount, 0, "4xx partial-body disconnect must NOT poll pitr/status");
+  assert.doesNotMatch(r1.stdout, /"confirmed": true/);
+
+  // 2. Force polling via socket reset on undo; status returns a restored_paused record with mode:"restore"
+  //    and the same operationId -> must NEVER confirm undo (polls all bounded attempts and exits non-zero).
+  mode = "mode-mismatch";
+  pollCount = 0;
+  const r2 = await run("pitr-undo", "--operation-id", SHARED_OP_ID, "--poll-attempts", "4");
+  assert.notEqual(r2.status, 0);
+  assert.match(r2.stderr, /Did not observe phase "restored_paused"/);
+  assert.equal(pollCount, 4, "polled all bounded attempts and never accepted mode:'restore' for undo");
+  assert.doesNotMatch(r2.stdout, /"confirmed": true/);
+
+  // 3. Verify restore (matching mode) in convergence-write-fails-then-succeeds scenario:
+  mode = "convergence-write-fails-then-succeeds";
+  pollCount = 0;
+  const r3 = await run("pitr-restore", VALID_BM, "--operation-id", "op_cli_conv_retry1");
+  assert.equal(r3.status, 0, r3.stderr);
+  assert.equal(JSON.parse(r3.stdout).confirmed, true);
+  assert.equal(pollCount, 2, "CLI did NOT confirm on first poll when guardUnavailable was true / phase armed; confirmed on second poll after convergence write succeeded");
+});

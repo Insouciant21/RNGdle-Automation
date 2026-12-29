@@ -960,13 +960,7 @@ test("P1 #2 regression: preparing (before registration) NEVER converges to resto
   // Test same-ID retry here from a still-running session that never restarted:
   const storageSim2 = createSimulatedPitStorage();
   const gb2 = createMemoryGuardBackend();
-  let blockRegistration = true;
-  storageSim2.override.onNextSessionRestoreBookmark = async (bm) => {
-    if (blockRegistration) throw new Error("simulated pre-registration hang/failure");
-    return storageSim2.onNextSessionRestoreBookmark(bm);
-  };
-  // Simulate registration failing BEFORE persist armed AND without session restart:
-  // (use override that throws synchronously without invoking real method)
+  // Simulate registration failing before persist armed without session restart:
   storageSim2.override.onNextSessionRestoreBookmark = async () => { throw new Error("simulated pre-registration error"); };
   const ctxLive = createServiceWithPit({ storageSim: storageSim2, guardBackend: gb2 });
   const r1 = await ctxLive.service.fetch(adminReq("/__admin/pitr/restore", { confirm: "RESTORE", bookmark: VALID_BM, operationId: "op_same_retry_01" }));
@@ -1160,4 +1154,173 @@ test("PITR same-operationId conflict vs alreadyApplied and undo remain strict", 
   // Different target conflict: same operationId, different mode
   const resConflict = await ctx.service.fetch(adminReq("/__admin/pitr/undo", { confirm: "RESTORE", operationId: "op_done_already_1" }));
   assert.equal(resConflict.status, 409);
+});
+
+test("Round 2 P2 #4a: failed convergence write NEVER reports unpersisted restored_paused (returns persisted armed + guardUnavailable:true)", async () => {
+  const storageSim = createSimulatedPitStorage();
+  const inner = createMemoryGuardBackend();
+  await inner.write({
+    operationId: "op_conv_persist_truth",
+    mode: "restore",
+    targetBookmark: VALID_BM,
+    preRestoreBookmark: VALID_PRE_BM,
+    undoBookmark: VALID_UNDO_BM,
+    phase: "armed",
+    paused: true,
+  });
+  let failWritesLeft = 2; // fail startup write AND first statusPayload write
+  let successfulConvergenceWrites = 0;
+  const gb = {
+    read: () => inner.read(),
+    clear: () => inner.clear(),
+    write: async (rec) => {
+      if (rec.phase === "restored_paused") {
+        if (failWritesLeft > 0) {
+          failWritesLeft--;
+          throw new Error("simulated transient guard write failure");
+        }
+        successfulConvergenceWrites++;
+      }
+      return inner.write(rec);
+    },
+  };
+  const ctx = createServiceWithPit({ storageSim, guardBackend: gb });
+  const startup = await ctx.pit.startup();
+  assert.equal(startup.guardUnavailable, true);
+  assert.equal(startup.record.phase, "armed", "startup must return persisted phase `armed`, not unpersisted `restored_paused`");
+  assert.equal(successfulConvergenceWrites, 0);
+
+  // First statusPayload: write fails 2nd time -> still reports persisted `armed` and guardUnavailable:true
+  const st1 = await ctx.pit.statusPayload();
+  assert.equal(st1.phase, "armed");
+  assert.equal(st1.record.phase, "armed");
+  assert.equal(st1.guardUnavailable, true);
+  assert.equal(st1.paused, true);
+  assert.equal(successfulConvergenceWrites, 0);
+  assert.equal(st1.phase === "restored_paused" && st1.paused === true && st1.guardUnavailable !== true, false, "CLI predicate must NOT match before durable write");
+
+  // Second statusPayload: write succeeds -> NOW returns restored_paused and guardUnavailable:false
+  const st2 = await ctx.pit.statusPayload();
+  assert.equal(st2.phase, "restored_paused");
+  assert.equal(st2.guardUnavailable, false);
+  assert.equal(st2.paused, true);
+  assert.equal(successfulConvergenceWrites, 1);
+  assert.equal((await inner.read()).phase, "restored_paused", "guard store actually persisted restored_paused");
+});
+
+test("Round 2 P2 #4b: rejected performPlan requests KEEP startup convergence retry for the observed operation", async () => {
+  for (const rejection of ["new-op-conflict", "same-op-mode-conflict"]) {
+    const storageSim = createSimulatedPitStorage();
+    const inner = createMemoryGuardBackend();
+    await inner.write({
+      operationId: "op_observed_armed1",
+      mode: "restore",
+      targetBookmark: VALID_BM,
+      preRestoreBookmark: VALID_PRE_BM,
+      undoBookmark: VALID_UNDO_BM,
+      phase: "armed",
+      paused: true,
+    });
+    let failOnce = true;
+    let convergenceAttempts = 0;
+    const gb = {
+      read: () => inner.read(),
+      clear: () => inner.clear(),
+      write: async (rec) => {
+        if (rec.phase === "restored_paused") {
+          convergenceAttempts++;
+          if (failOnce) { failOnce = false; throw new Error("transient startup write failure"); }
+        }
+        return inner.write(rec);
+      },
+    };
+    const ctx = createServiceWithPit({ storageSim, guardBackend: gb });
+    await ctx.pit.startup();
+    assert.equal(ctx.pit._startupNeedsConvergence, true);
+    assert.equal(convergenceAttempts, 1);
+
+    // Now submit a request that will be REJECTED (409) BEFORE any write to guard/primary:
+    const body = rejection === "new-op-conflict"
+      ? { confirm: "RESTORE", bookmark: VALID_BM, operationId: "op_unrelated_new9" } // different opId while `armed` -> 409 pitr_operation_in_progress
+      : { confirm: "RESTORE", operationId: "op_observed_armed1" }; // POST /pitr/undo with same opId (mode restore) -> 409 pitr_operation_conflict
+    const path = rejection === "new-op-conflict" ? "/__admin/pitr/restore" : "/__admin/pitr/undo";
+    const res = await ctx.service.fetch(adminReq(path, body));
+    assert.equal(res.status, 409);
+    assert.equal(ctx.pit._startupNeedsConvergence, true, `${rejection}: rejected request must NOT clear startup retry obligation`);
+    assert.equal(convergenceAttempts, 1, `${rejection}: rejected request must not trigger an implicit convergence write`);
+
+    // Subsequent status polling converges the original observed operation
+    const st = await ctx.pit.statusPayload();
+    assert.equal(st.phase, "restored_paused");
+    assert.equal(st.operationId, "op_observed_armed1");
+    assert.equal(st.guardUnavailable, false);
+    assert.equal(convergenceAttempts, 2, `${rejection}: status polling retried the convergence write and succeeded`);
+    assert.equal((await inner.read()).phase, "restored_paused");
+  }
+
+  // Also: a VALID replacement (undo over restored_paused... or new op after clear-guard) supersedes startup state only after persisting its own guard+pause
+  {
+    const storageSim = createSimulatedPitStorage();
+    const inner = createMemoryGuardBackend();
+    await inner.write({
+      operationId: "op_superseded_prep",
+      mode: "restore",
+      targetBookmark: VALID_BM,
+      preRestoreBookmark: VALID_PRE_BM,
+      undoBookmark: VALID_UNDO_BM,
+      phase: "preparing",
+      paused: true,
+    });
+    let failOnce = true;
+    const gb = {
+      read: () => inner.read(),
+      clear: () => inner.clear(),
+      write: async (rec) => {
+        if (failOnce && rec.uncertain === true) { failOnce = false; throw new Error("transient uncertain flag write failure"); }
+        return inner.write(rec);
+      },
+    };
+    const ctx = createServiceWithPit({ storageSim, guardBackend: gb });
+    await ctx.pit.startup();
+    assert.equal(ctx.pit._startupNeedsConvergence, true);
+    // Same-op retry completes the operation and persists a fresh guard record + paused -> clears startup retry flag
+    await assert.rejects(
+      () => ctx.pit.performPlan({ mode: "restore", bookmark: VALID_BM, operationId: "op_superseded_prep", nowMs: Date.now() }),
+      /__SIMULATED_DO_SESSION_ABORT__/,
+    );
+    assert.equal(ctx.pit._startupNeedsConvergence, false);
+    assert.equal((await inner.read()).phase, "armed");
+  }
+});
+
+test("Round 2 non-blocking P3: uncertain registration message directs operator to new session, and new-session same-ID retry succeeds", async () => {
+  const storageSim = createSimulatedPitStorage();
+  const gb = createMemoryGuardBackend();
+  let throwOnce = true;
+  storageSim.override.onNextSessionRestoreBookmark = async (bm) => {
+    if (throwOnce) { throwOnce = false; throw new Error("transient storage RPC failure"); }
+    storageSim.override = {}; // clear override before delegating so it doesn't recurse
+    return storageSim.onNextSessionRestoreBookmark(bm);
+  };
+  const ctx1 = createServiceWithPit({ storageSim, guardBackend: gb });
+  const res = await ctx1.service.fetch(adminReq("/__admin/pitr/restore", { confirm: "RESTORE", bookmark: VALID_BM, operationId: "op_uncertain_msg1" }));
+  assert.equal(res.status, 503);
+  const body = await res.json();
+  assert.equal(body.code, "pitr_preparation_failed");
+  assert.match(body.message, /new DO session|new session/i);
+
+  // Same-session same-ID retry is refused (409) so operator isn't misled; new session startup + same-ID retry works:
+  const resSameSession = await ctx1.service.fetch(adminReq("/__admin/pitr/restore", { confirm: "RESTORE", bookmark: VALID_BM, operationId: "op_uncertain_msg1" }));
+  assert.equal(resSameSession.status, 409);
+
+  const ctx2 = createServiceWithPit({ storageSim, guardBackend: gb });
+  await ctx2.pit.startup();
+  const st = await ctx2.pit.statusPayload();
+  assert.equal(st.phase, "preparing");
+  await assert.rejects(
+    () => ctx2.pit.performPlan({ mode: "restore", bookmark: VALID_BM, operationId: "op_uncertain_msg1", nowMs: Date.now() }),
+    /__SIMULATED_DO_SESSION_ABORT__/,
+  );
+  assert.equal(storageSim.calls.onNextSessionRestoreBookmark.length, 1, "registration completed in new session");
+  assert.equal((await gb.read()).phase, "armed");
 });

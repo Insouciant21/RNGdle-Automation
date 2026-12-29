@@ -286,12 +286,15 @@ export class PitCoordinator {
         await this.guardBackend.write(nextRecord);
       } catch {
         this.guardUnavailable = true;
-        this.cachedRecord = nextRecord;
+        // Return the ACTUALLY PERSISTED `record` (still `armed` / original phase),
+        // never the unpersisted `nextRecord` — callers and CLI must not see
+        // `restored_paused` before it is durably written to guard storage.
+        this.cachedRecord = record;
         // Preserve retry obligation for startup convergence so status polling
         // retries this exact write when guard storage becomes reachable again.
         this._startupNeedsConvergence = true;
         this._startupConvergeOperationId = record.operationId;
-        return { guardActive: true, guardUnavailable: true, record: nextRecord };
+        return { guardActive: true, guardUnavailable: true, record };
       }
     }
 
@@ -377,7 +380,7 @@ export class PitCoordinator {
     if (this.guardBackend) {
       try {
         record = await this.guardBackend.read();
-        this.guardUnavailable = false;
+        if (!this._startupNeedsConvergence) this.guardUnavailable = false;
         this.cachedRecord = record;
         // If this session's startup() failed to read or write convergence due to
         // transient guard DO unavailability, retry the startup protection pass
@@ -401,6 +404,7 @@ export class PitCoordinator {
         this.guardUnavailable = true;
       }
     }
+    this.guardUnavailable = guardUnavailable;
     const meta = await this.serviceStorage.get("meta");
     const paused = this.guardBackend && (record || guardUnavailable) ? true : Boolean(meta?.paused);
     return {
@@ -444,8 +448,6 @@ export class PitCoordinator {
    */
   async performPlan(plan) {
     this._operationInProgress = true;
-    this._startupNeedsConvergence = false;
-    this._startupConvergeOperationId = null;
     try {
       return await this.#performPlanInner(plan);
     } finally {
@@ -467,6 +469,12 @@ export class PitCoordinator {
       if (existing.phase === "restored_paused") {
         // Strictly idempotent: only reached when a prior session armed restore
         // AND a subsequent session confirmed protection via startup().
+        if (this._startupNeedsConvergence) {
+          const conv = await this.#convergePausedGuard(existing);
+          if (conv.guardUnavailable) {
+            throw new PitError("Automation remains paused by guard, but startup convergence is not yet persisted; retry after guard storage recovers", 503, "pitr_guard_unavailable");
+          }
+        }
         return { ok: true, alreadyApplied: true, paused: true, operationId: plan.operationId, phase: "restored_paused", guard: existing };
       }
       if (existing.phase === "armed") {
@@ -541,6 +549,11 @@ export class PitCoordinator {
     } catch {
       throw new PitError("PITR guard is active (automation held paused) but persisting primary pause failed; refusing to restore", 503, "pitr_pause_failed");
     }
+    // Original startup-observed operation has now been explicitly superseded by
+    // this operation's freshly persisted guard record AND durable primary pause.
+    // (Rejected/conflicting requests never reach here, so they keep startup retry.)
+    this._startupNeedsConvergence = false;
+    this._startupConvergeOperationId = null;
 
     // 3. Obtain undoBookmark & ensure restore registration:
     //    - If this session ALREADY got undoBookmark from onNextSessionRestoreBookmark
@@ -570,7 +583,7 @@ export class PitCoordinator {
           throw new PitError("PITR is not supported by this storage back-end; guard was cleared and automation remains paused", 501, "pitr_unsupported");
         }
         // Unknown failure: outcome uncertain -> KEEP guard active and block clear-guard.
-        throw new PitError("Failed to prepare PITR session restore (registration outcome uncertain); guard remains active and automation paused. Retry with the same operationId or restart the session before inspecting status.", 503, "pitr_preparation_failed");
+        throw new PitError("Failed to prepare PITR session restore (registration outcome uncertain); guard remains active and automation paused. Do NOT retry in this un-restarted session: wait for / restart into a new DO session, check `pnpm run cloudflare pitr-status`, then retry with the same --operation-id if needed.", 503, "pitr_preparation_failed");
       }
       if (isUsableBookmark(returned)) undoBookmark = returned;
       else undoBookmark = returned ?? null;
