@@ -329,7 +329,7 @@ test("deploy script runs cf build, verifies Build Output, and deploys with --pre
 import fs from "node:fs";
 import path from "node:path";
 const args = process.argv.slice(2);
-fs.appendFileSync("commands.jsonl", JSON.stringify(args) + "\\n");
+fs.appendFileSync(process.env.MOCK_RECORD_FILE || "commands.jsonl", JSON.stringify(args) + "\n");
 if (args[0] === "exec" && args[1] === "cf" && args[2] === "deploy" && process.env.FAIL_DEPLOY === "true") {
   process.exit(23);
 }
@@ -434,7 +434,7 @@ if (args[0] === "exec" && args[1] === "cf" && args[2] === "build") {
   // Failing `cf deploy` must STILL remove snapshot (even though deploy.mjs exits non-zero).
   const failDeploy = spawnSync(process.execPath, [
     "--input-type=module", "-e",
-    `import { runDeploy } from ${JSON.stringify(new URL("../scripts/deploy.mjs", import.meta.url).href)}; runDeploy(["--secrets-file", ${JSON.stringify(dotenvSecrets)}]);`,
+    `import { runDeploy } from ${JSON.stringify(new URL("../scripts/deploy.mjs", import.meta.url).href)}; try { runDeploy(["--secrets-file", ${JSON.stringify(dotenvSecrets)}]); } catch (error) { process.exit(error?.exitCode ?? 1); }`,
   ], {
     cwd: directory,
     env: { ...poisonedEnv, MOCK_RECORD_FILE: recordFile, PATH: `${bin}${path.delimiter}${process.env.PATH}`, FAIL_DEPLOY: "true" },
