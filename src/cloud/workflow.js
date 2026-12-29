@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
 import { getDailyRoll, AuthenticationRequiredError } from "../rngdle.js";
 import { composeDailyPoem } from "../poem-http.js";
-import { sendRollEmail, sendAuthenticationRequiredEmail } from "../mail.js";
+import { sendRollEmail, sendAuthenticationRequiredEmail, sendFailureAlertEmail } from "../mail.js";
 import { fetchAchievementsSummary } from "../achievements.js";
 import { nextRetryAt, workflowRetryAt } from "../schedule.js";
-import { errorSummary, log } from "../logger.js";
+import { alertErrorSummary, errorSummary, log } from "../logger.js";
 import { createCloudStore } from "./store.js";
 
 const wrappedStores = new WeakMap();
@@ -49,6 +49,29 @@ function clearRetryFields(day) {
 
 function clearInFlight(day) {
   delete day.inFlight;
+}
+
+const FAILURE_ALERT_MIN_AGE_MS = 30 * 60_000;
+const FAILURE_ALERT_MIN_COUNT = 2;
+const FAILURE_STREAK_FIELDS = ["failureStage", "firstFailureAt", "consecutiveFailures", "failureAlertAttemptedAt"];
+
+function clearFailureStreak(day) {
+  for (const field of FAILURE_STREAK_FIELDS) delete day[field];
+}
+
+function trackRetryableFailure(day, stage, nowIso) {
+  if (day.failureStage !== stage) {
+    day.failureStage = stage;
+    day.firstFailureAt = nowIso;
+    day.consecutiveFailures = 1;
+    delete day.failureAlertAttemptedAt;
+  } else {
+    day.consecutiveFailures = (Number(day.consecutiveFailures) || 0) + 1;
+  }
+}
+
+function attemptCountFor(day, stage) {
+  return day?.[stage === "rngdle" ? "attempts" : `${stage}Attempts`] ?? 0;
 }
 
 function newToken() {
@@ -132,6 +155,7 @@ export async function runWorkflowStep(config, store, date, dependencies = {}) {
         current.deliveryUnknownAt = new Date(nowMs).toISOString();
         clearRetryFields(current);
         clearInFlight(current);
+        clearFailureStreak(current);
         return { next: current, value: { ok: false, reason: "delivery-unknown-after-interrupt", day: current } };
       }
       delete current.deliveryState;
@@ -170,6 +194,12 @@ export async function runWorkflowStep(config, store, date, dependencies = {}) {
   });
 
   if (!claim.ok) {
+    if (claim.reason === "delivery-unknown-after-interrupt") {
+      log("error", "Result email delivery outcome unknown after interruption; automatic retries stopped", {
+        event: "workflow_delivery_unknown", date, stage: "email", status: "delivery_unknown", retryable: false,
+        error: "Previous email send interrupted without a confirmed outcome",
+      });
+    }
     return { executed: false, reason: claim.reason, status: claim.day?.status, day: claim.day };
   }
 
@@ -232,6 +262,7 @@ export async function runWorkflowStep(config, store, date, dependencies = {}) {
         next.result = result;
         next.rolledAt = now().toISOString();
         next.status = config.poem.enabled && !result.poem ? "poem_pending" : "email_pending";
+        clearFailureStreak(next);
       });
       if (!outcome.committed) return { executed: false, reason: "lease-lost", status: outcome.day?.status, day: outcome.day };
       completed = outcome.day;
@@ -258,6 +289,7 @@ export async function runWorkflowStep(config, store, date, dependencies = {}) {
         delete next.achievements;
         delete next.achievementsCheckedAt;
         next.status = "email_pending";
+        clearFailureStreak(next);
       });
       if (!outcome.committed) return { executed: false, reason: "lease-lost", status: outcome.day?.status, day: outcome.day };
       completed = outcome.day;
@@ -315,6 +347,8 @@ export async function runWorkflowStep(config, store, date, dependencies = {}) {
           info = await sendRoll(config, date, completed.result, { achievements: completed.achievements ?? null });
         } catch (sendError) {
           const rejected = !isAmbiguousSendFailure(sendError);
+          const failureSummary = alertErrorSummary(sendError);
+          const failedAtIso = now().toISOString();
           const failureOutcome = await commit((next) => {
             clearInFlight(next);
             delete next.deliveryAttemptToken;
@@ -323,6 +357,7 @@ export async function runWorkflowStep(config, store, date, dependencies = {}) {
               next.status = "email_pending";
               next.lastError = errorSummary(sendError);
               next[retryField] = nextRetryAt(now(), retryMinutes);
+              trackRetryableFailure(next, "email", failedAtIso);
             } else {
               // Timeout, reset, or unknown error after entering send(): we cannot
               // know whether Cloudflare accepted the message. Stop automatic retries.
@@ -330,12 +365,22 @@ export async function runWorkflowStep(config, store, date, dependencies = {}) {
               next.deliveryUnknownAt = now().toISOString();
               next.status = "delivery_unknown";
               next.lastError = errorSummary(sendError);
+              clearFailureStreak(next);
               for (const field of ["nextRetryAt", "nextRngdleRetryAt", "nextPoemRetryAt", "nextEmailRetryAt"]) next[field] = null;
             }
           });
+          const failedDay = failureOutcome.day ?? null;
           log("error", rejected ? "Result email send rejected" : "Result email delivery outcome unknown; automatic retries stopped", {
-            date, stage: "email", attempt: sendingOutcome.day?.emailAttempts ?? 0, status: failureOutcome.day?.status, error: errorSummary(sendError),
+            event: rejected ? "workflow_stage_failed" : "workflow_delivery_unknown",
+            retryable: rejected,
+            date, stage: "email", attempt: failedDay?.emailAttempts ?? sendingOutcome.day?.emailAttempts ?? 0,
+            consecutiveFailures: rejected ? Number(failedDay?.consecutiveFailures) || 1 : 0,
+            nextRetryAt: rejected ? workflowRetryAt(failedDay) ?? null : null,
+            status: failedDay?.status, error: failureSummary,
           });
+          if (rejected && failureOutcome.committed) {
+            await maybeSendFailureAlert(config, store, date, dependencies, failureSummary);
+          }
           return {
             executed: true,
             stage,
@@ -354,6 +399,7 @@ export async function runWorkflowStep(config, store, date, dependencies = {}) {
           if (typeof info?.messageId === "string" && info.messageId) next.emailMessageId = info.messageId;
           next.status = "success";
           clearRetryFields(next);
+          clearFailureStreak(next);
           next.lastError = null;
         });
         if (!sentOutcome.committed) {
@@ -368,6 +414,7 @@ export async function runWorkflowStep(config, store, date, dependencies = {}) {
     const finalized = await commit((next) => {
       clearInFlight(next);
       clearRetryFields(next);
+      clearFailureStreak(next);
       next.lastError = null;
     });
     const finalDay = finalized.day ?? completed;
@@ -393,23 +440,38 @@ export async function runWorkflowStep(config, store, date, dependencies = {}) {
       return { executed: false, reason: "superseded", status: latest?.status, day: latest ?? null, staleLease: !latest || !leaseStillValid(latest) };
     }
     const isAuth = error instanceof AuthenticationRequiredError;
+    const failureSummary = alertErrorSummary(error);
+    const failedAtIso = now().toISOString();
     const outcome = await commit((next) => {
       clearInFlight(next);
       clearRetryFields(next);
       next.lastError = errorSummary(error);
       if (isAuth) {
         next.status = "auth_required";
+        clearFailureStreak(next);
         // Caller handles notification once via notifyAuthentication below.
       } else {
         next.status = stage === "rngdle" ? "failed" : `${stage}_pending`;
         next[retryField] = nextRetryAt(now(), retryMinutes);
+        trackRetryableFailure(next, stage, failedAtIso);
       }
     });
     const day = outcome.day ?? null;
-    log("error", "RNGdle workflow stage failed", {
-      date, stage, attempt: day?.[stage === "rngdle" ? "attempts" : `${stage}Attempts`] ?? 0,
-      nextRetryAt: workflowRetryAt(day) ?? null, error: day?.lastError ?? errorSummary(error),
-    });
+    if (isAuth) {
+      log("error", "RNGdle workflow requires authentication", {
+        event: "workflow_auth_required", retryable: false, date, stage, attempt: attemptCountFor(day, stage),
+        status: day?.status ?? "auth_required", consecutiveFailures: 0, nextRetryAt: null, error: failureSummary,
+      });
+    } else {
+      log("error", "RNGdle workflow stage failed", {
+        event: "workflow_stage_failed", retryable: true, date, stage, attempt: attemptCountFor(day, stage),
+        status: day?.status, consecutiveFailures: Number(day?.consecutiveFailures) || 0,
+        firstFailureAt: day?.firstFailureAt ?? null, nextRetryAt: workflowRetryAt(day) ?? null, error: failureSummary,
+      });
+      if (outcome.committed) {
+        await maybeSendFailureAlert(config, store, date, dependencies, failureSummary);
+      }
+    }
     return {
       executed: true,
       stage,
@@ -423,6 +485,49 @@ export async function runWorkflowStep(config, store, date, dependencies = {}) {
 
 function utcDateString(now) {
   return now.toISOString().slice(0, 10);
+}
+
+// Deduplicated fallback alert alongside the platform Threshold Monitor: one
+// plain-text email per continuous failure streak on a stage, sent only once the
+// streak has lasted >=30 minutes and seen >=2 consecutive failures. Persist the
+// attempt timestamp atomically BEFORE calling the email binding so concurrent
+// runs and retries never re-send. Never affects the original retry schedule.
+export async function maybeSendFailureAlert(config, store, date, dependencies = {}, lastErrorSummary = "Unclassified error") {
+  const sendFailureAlert = dependencies.sendFailureAlert ?? sendFailureAlertEmail;
+  const now = dependencies.now ?? (() => new Date());
+  try {
+    const nowMs = now().getTime();
+    const attempt = await store.mutateDay(date, (existing) => {
+      if (!existing || !existing.failureStage || existing.failureAlertAttemptedAt) {
+        return { value: { shouldSend: false } };
+      }
+      const firstMs = Date.parse(existing.firstFailureAt);
+      const failures = Number(existing.consecutiveFailures) || 0;
+      if (!Number.isFinite(firstMs) || nowMs - firstMs < FAILURE_ALERT_MIN_AGE_MS || failures < FAILURE_ALERT_MIN_COUNT) {
+        return { value: { shouldSend: false } };
+      }
+      return {
+        next: { ...existing, failureAlertAttemptedAt: new Date(nowMs).toISOString() },
+        value: {
+          shouldSend: true,
+          details: {
+            date,
+            stage: existing.failureStage,
+            consecutiveFailures: failures,
+            firstFailureAt: existing.firstFailureAt,
+            lastError: lastErrorSummary,
+          },
+        },
+      };
+    });
+    if (!attempt.shouldSend) return false;
+    await sendFailureAlert(config, attempt.details);
+    log("info", "Failure alert email sent", { event: "workflow_failure_alert_sent", date, stage: attempt.details.stage, consecutiveFailures: attempt.details.consecutiveFailures });
+    return true;
+  } catch (alertError) {
+    log("error", "Failure alert email failed", { event: "workflow_failure_alert_error", date, error: alertErrorSummary(alertError) });
+    return false;
+  }
 }
 
 // Pure single-pass helper used by tests/legacy callers that operate on a store

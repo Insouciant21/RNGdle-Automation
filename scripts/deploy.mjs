@@ -36,6 +36,12 @@ export function verifyBuildOutput(root = projectRoot) {
     !isDeepStrictEqual(built.triggers, expected.triggers) ||
     !isDeepStrictEqual(built.limits, expected.limits) ||
     !isDeepStrictEqual(built.observability, expected.observability) ||
+    built.observability?.enabled !== true ||
+    built.observability?.issues?.enabled !== true ||
+    built.observability?.logs?.enabled !== true ||
+    built.observability?.logs?.headSamplingRate !== 1 ||
+    built.observability?.logs?.invocationLogs !== true ||
+    built.observability?.logs?.persist !== true ||
     !isDeepStrictEqual(env, expected.env) ||
     !textVarsMatch ||
     env.EMAIL?.type !== "send-email" ||

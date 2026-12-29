@@ -225,3 +225,29 @@ export async function sendRollEmail(config, date, result, options = {}) {
 export async function sendAuthenticationRequiredEmail(config) {
   return mailer(config).send(buildAuthenticationRequiredMessage(config));
 }
+
+export function buildFailureAlertMessage(config, { date, stage, consecutiveFailures, firstFailureAt, lastError }) {
+  const prefix = typeof config.mail.subjectPrefix === "string" && config.mail.subjectPrefix
+    ? config.mail.subjectPrefix : "[RNGdle]";
+  const firstFailureIso = Number.isFinite(Date.parse(firstFailureAt)) ? new Date(firstFailureAt).toISOString() : String(firstFailureAt);
+  return {
+    from: fromAddress(config),
+    to: config.mail.to,
+    subject: `${prefix} Alert: ${stage} failing`,
+    text: [
+      "RNGdle automation stage has been failing repeatedly.",
+      "",
+      `UTC date: ${date}`,
+      `Stage: ${stage}`,
+      `Consecutive failures: ${consecutiveFailures}`,
+      `First failure: ${firstFailureIso}`,
+      `Last error: ${lastError}`,
+      "",
+      "This alert is sent at most once per continuous failure streak. Check Workers Observability Monitors and the Control overview.",
+    ].join("\n"),
+  };
+}
+
+export async function sendFailureAlertEmail(config, details) {
+  return mailer(config).send(buildFailureAlertMessage(config, details));
+}
