@@ -1,41 +1,51 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { parseArgs } from "node:util";
-import { runtimeVars } from "../cloudflare.config.ts";
+import { isDeepStrictEqual, parseArgs } from "node:util";
+import configFn, { runtimeVars } from "../cloudflare.config.ts";
 
 export const projectRoot = resolve(import.meta.dirname, "..");
 
+// Keep synchronous: runDeploy() calls verifyBuildOutput() without awaiting it,
+// so an async validator would never abort a real deploy.
 export function verifyBuildOutput(root = projectRoot) {
   const builtConfigPath = resolve(root, ".cloudflare/output/v1/workers/default/worker.config.json");
   if (!existsSync(builtConfigPath)) {
     throw new Error(`Build did not produce ${builtConfigPath}`);
   }
   const built = JSON.parse(readFileSync(builtConfigPath, "utf8"));
+  const expectedConfig = configFn({ mode: "production", isPreview: false });
+  if (!expectedConfig || typeof expectedConfig.then === "function" || !expectedConfig.worker) {
+    throw new Error("cloudflare.config.ts must synchronously export a production worker configuration");
+  }
+  const expected = expectedConfig.worker;
   const env = built.env ?? {};
-  const expectedEnvKeys = new Set([
-    "EMAIL", "LOGIN_RATE_LIMITER", "AUTOMATION", "ASSETS", "AI",
-    ...Object.keys(runtimeVars),
-  ]);
-  const textVarsMatch =
-    Object.keys(env).every((name) => expectedEnvKeys.has(name)) &&
-    Object.keys(runtimeVars).every(
-      (name) => env[name]?.type === "text" && typeof env[name]?.value === "string",
-    );
+  const textVarsMatch = Object.entries(env).every(([name, binding]) =>
+    binding?.type !== "text" ||
+    (Object.hasOwn(runtimeVars, name) && binding.value === runtimeVars[name]),
+  );
   if (
-    built.name !== "rngdle-automation" ||
-    JSON.stringify(built.domains) !== JSON.stringify(["rngdle.moeblue.top"]) ||
+    built.name !== expected.name ||
     built.workersDev !== false ||
     built.previewUrls !== false ||
-    JSON.stringify(built.triggers) !== JSON.stringify([{ type: "scheduled", schedule: "5 * * * *" }]) ||
+    built.unsafe !== undefined ||
+    built.secrets !== undefined ||
+    built.compatibilityDate !== expected.compatibilityDate ||
+    !isDeepStrictEqual(built.compatibilityFlags, expected.compatibilityFlags) ||
+    !isDeepStrictEqual(built.domains, expected.domains) ||
+    !isDeepStrictEqual(built.triggers, expected.triggers) ||
+    !isDeepStrictEqual(built.limits, expected.limits) ||
+    !isDeepStrictEqual(built.observability, expected.observability) ||
+    !isDeepStrictEqual(env, expected.env) ||
+    !textVarsMatch ||
     env.EMAIL?.type !== "send-email" ||
     env.LOGIN_RATE_LIMITER?.type !== "rate-limit" ||
     env.AUTOMATION?.type !== "durable-object" ||
     env.AI?.type !== "ai" ||
     env.ASSETS?.type !== "assets" ||
-    !textVarsMatch ||
-    built.exports?.Automation?.storage !== "sqlite" ||
-    built.unsafe !== undefined
+    Object.values(env).some((binding) => binding?.type === "secret" || binding?.type === "secret_text") ||
+    !isDeepStrictEqual(built.exports, expected.exports) ||
+    built.exports?.Automation?.storage !== "sqlite"
   ) {
     throw new Error("Build output does not match the committed cloudflare.config.ts deployment settings");
   }

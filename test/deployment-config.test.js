@@ -7,30 +7,43 @@ import test from "node:test";
 import configFn, { runtimeVars } from "../cloudflare.config.ts";
 import { projectRoot, verifyBuildOutput } from "../scripts/deploy.mjs";
 
+// Independent literal expectations for committed infrastructure settings:
+// validWorkerConfig() must NOT be derived from cloudflare.config.ts, otherwise
+// comparing worker.env to it only compares configFn() with itself.
+function expectedResourceEnv() {
+  return {
+    EMAIL: {
+      type: "send-email",
+      allowedSenderAddresses: ["rngdle-automation@notify.moeblue.top"],
+    },
+    LOGIN_RATE_LIMITER: {
+      type: "rate-limit",
+      namespace: "1001",
+      simple: { limit: 10, period: 60 },
+    },
+    AUTOMATION: {
+      type: "durable-object",
+      worker: "rngdle-automation",
+      exportName: "Automation",
+    },
+    ASSETS: { type: "assets" },
+    AI: { type: "ai", dev: { remote: true } },
+  };
+}
+
 function validWorkerConfig() {
   return {
     name: "rngdle-automation",
+    compatibilityDate: "2026-10-18",
+    compatibilityFlags: ["nodejs_compat"],
     domains: ["rngdle.moeblue.top"],
     workersDev: false,
     previewUrls: false,
+    limits: { cpuMs: 30000 },
+    observability: { enabled: true },
     triggers: [{ type: "scheduled", schedule: "5 * * * *" }],
     env: {
-      EMAIL: {
-        type: "send-email",
-        allowedSenderAddresses: ["rngdle-automation@notify.moeblue.top"],
-      },
-      LOGIN_RATE_LIMITER: {
-        type: "rate-limit",
-        namespace: "1001",
-        simple: { limit: 10, period: 60 },
-      },
-      AUTOMATION: {
-        type: "durable-object",
-        worker: "rngdle-automation",
-        exportName: "Automation",
-      },
-      ASSETS: { type: "assets" },
-      AI: { type: "ai", dev: { remote: true } },
+      ...expectedResourceEnv(),
       ...Object.fromEntries(
         Object.entries(runtimeVars).map(([name, value]) => [name, { type: "text", value }]),
       ),
@@ -50,6 +63,15 @@ test("cloudflare.config.ts declares committed production vars, domains, and reso
   assert.deepEqual(worker.exports, { Automation: { type: "durable-object", storage: "sqlite" } });
   assert.equal(worker.unsafe, undefined);
   assert.deepEqual(worker.env, validWorkerConfig().env);
+  for (const [name, expected] of Object.entries(expectedResourceEnv())) {
+    assert.deepEqual(worker.env[name], expected, `resource binding ${name} must match its committed settings`);
+  }
+  assert.deepEqual(Object.keys(runtimeVars).sort(), [
+    "CONTROL_PUBLIC_URL",
+    "CONTROL_SESSION_DAYS",
+    "LLM_MAX_ATTEMPTS",
+    "LLM_MODEL",
+  ]);
 });
 
 test("astro.config.mjs keeps remote bindings off unless `astro dev` is running", async () => {
@@ -174,18 +196,46 @@ test("verifyBuildOutput accepts the committed configuration and rejects drift or
 
   for (const mutate of [
     (config) => { config.domains = ["wrong.example.com"]; },
+    (config) => { config.workersDev = true; },
+    (config) => { config.previewUrls = true; },
     (config) => { config.unsafe = { metadata: { keep_bindings: ["plain_text"] } }; },
+    (config) => { config.secrets = { required: ["CONTROL_PASSWORD"] }; },
+    (config) => { config.compatibilityDate = "2020-01-01"; },
+    (config) => { config.compatibilityFlags = []; },
+    (config) => { config.limits = { cpuMs: 1000 }; },
+    (config) => { config.observability = { enabled: false }; },
+    (config) => { config.exports.Automation.storage = "legacy"; },
+    (config) => { config.exports.Extra = { type: "durable-object", storage: "sqlite" }; },
+    // Local overrides must never pass even though they are strings.
+    (config) => { config.env.CONTROL_PUBLIC_URL.value = "http://localhost:4321"; },
+    (config) => { config.env.CONTROL_SESSION_DAYS.value = "30"; },
+    (config) => { config.env.LLM_MODEL.value = "@cf/other/model"; },
     (config) => { config.env.EXTRA_LOCAL_VAR = { type: "text", value: "leaked" }; },
     (config) => { config.env.RNGDLE_EMAIL = { type: "text", value: "baked@example.com" }; },
     (config) => { config.env.ADMIN_TOKEN = { type: "secret_text", text: "baked-token" }; },
+    // Secret placeholders are intentionally rejected until a dedicated PR handles them.
+    (config) => { config.env.CONTROL_PASSWORD = { type: "secret" }; },
+    (config) => { config.env.INBOUND_AUTH_TO = { type: "secret" }; },
     (config) => { delete config.env.LLM_MODEL; },
     (config) => { config.env.POEM_ENABLED = { type: "text", value: "true" }; },
     (config) => { config.env.RETRY_MINUTES = { type: "text", value: "10" }; },
     (config) => { config.env.LLM_MAX_TOKENS = { type: "text", value: "16384" }; },
+    (config) => { delete config.env.EMAIL; },
+    (config) => { delete config.env.LOGIN_RATE_LIMITER; },
+    (config) => { delete config.env.AUTOMATION; },
     (config) => { delete config.env.AI; },
     (config) => { delete config.env.ASSETS; },
     (config) => { config.env.ASSETS = { type: "text", value: "bad" }; },
+    // Resource binding attributes must not drift either.
+    (config) => { config.env.EMAIL.allowedSenderAddresses = ["evil@example.com"]; },
+    (config) => { config.env.LOGIN_RATE_LIMITER.simple.limit = 99999; },
+    (config) => { config.env.AUTOMATION.exportName = "Other"; },
+    (config) => { config.env.AI.dev = { remote: false }; },
+    // Trigger additions/duplicates must be rejected.
     (config) => { delete config.triggers; },
+    (config) => { config.triggers.push({ type: "scheduled", schedule: "0 1 * * *" }); },
+    (config) => { config.triggers.push({ ...config.triggers[0] }); },
+    (config) => { config.triggers.push({ type: "email", addresses: ["inbound@example.com"] }); },
   ]) {
     const drifted = validWorkerConfig();
     mutate(drifted);
@@ -197,7 +247,7 @@ test("verifyBuildOutput accepts the committed configuration and rejects drift or
   assert.equal(projectRoot, path.resolve(import.meta.dirname, ".."));
 });
 
-test("verifyBuildOutput accepts runtimeVars value edits without hardcoding production values", async (context) => {
+test("verifyBuildOutput rejects runtimeVars drift against the committed config even for an external build root", async (context) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-verify-values-test-"));
   context.after(() => fs.rm(directory, { recursive: true, force: true }));
   const workerDir = path.join(directory, ".cloudflare/output/v1/workers/default");
@@ -205,7 +255,7 @@ test("verifyBuildOutput accepts runtimeVars value edits without hardcoding produ
   const driftedValue = validWorkerConfig();
   driftedValue.env.CONTROL_PUBLIC_URL.value = "https://staging.example.com";
   await fs.writeFile(path.join(workerDir, "worker.config.json"), JSON.stringify(driftedValue));
-  assert.doesNotThrow(() => verifyBuildOutput(directory));
+  assert.throws(() => verifyBuildOutput(directory), /does not match/);
 });
 
 test("deploy script runs cf build, verifies Build Output, and deploys with --prebuilt", async (context) => {
@@ -215,10 +265,24 @@ test("deploy script runs cf build, verifies Build Output, and deploys with --pre
   await fs.mkdir(bin);
   await fs.mkdir(path.join(directory, "scripts"), { recursive: true });
   await fs.copyFile(new URL("../scripts/deploy.mjs", import.meta.url), path.join(directory, "scripts/deploy.mjs"));
-  await fs.writeFile(
-    path.join(directory, "cloudflare.config.ts"),
-    `export const runtimeVars = ${JSON.stringify(runtimeVars)};\n`,
-  );
+  const baseWorker = validWorkerConfig();
+  const writeMockConfig = async (overrides = {}) => {
+    const runtime = overrides.runtimeVars ?? runtimeVars;
+    const worker = {
+      ...baseWorker,
+      ...overrides.worker,
+      env: {
+        ...baseWorker.env,
+        ...Object.fromEntries(Object.entries(runtime).map(([name, value]) => [name, { type: "text", value }])),
+      },
+    };
+    await fs.writeFile(
+      path.join(directory, "cloudflare.config.ts"),
+      `export const runtimeVars = ${JSON.stringify(runtime)};\n` +
+        `export default function configFn() { return { worker: ${JSON.stringify(worker)} }; }\n`,
+    );
+  };
+  await writeMockConfig();
 
   await fs.writeFile(path.join(bin, "pnpm"), `#!/usr/bin/env node
 import fs from "node:fs";
@@ -229,6 +293,9 @@ if (args[0] === "exec" && args[1] === "cf" && args[2] === "build") {
   if (process.env.FAIL_BUILD === "true") process.exit(17);
   const config = ${JSON.stringify(validWorkerConfig())};
   if (process.env.MISMATCH_OUTPUT === "true") config.domains = ["wrong.example.com"];
+  if (process.env.EDITED_URL) {
+    config.env.CONTROL_PUBLIC_URL = { type: "text", value: process.env.EDITED_URL };
+  }
   const dir = ".cloudflare/output/v1/workers/default";
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "worker.config.json"), JSON.stringify(config));
@@ -266,4 +333,15 @@ if (args[0] === "exec" && args[1] === "cf" && args[2] === "build") {
   assert.notEqual(mismatch.status, 0);
   assert.match(mismatch.stderr, /does not match the committed cloudflare\.config\.ts/);
   assert.deepEqual(await recorded(), [["exec", "cf", "build"]]);
+
+  // Editing runtimeVars in cloudflare.config.ts and rebuilding must still pass.
+  await fs.rm(path.join(directory, "commands.jsonl"));
+  const stagingUrl = "https://staging.example.com";
+  await writeMockConfig({ runtimeVars: { ...runtimeVars, CONTROL_PUBLIC_URL: stagingUrl } });
+  const edited = run([], { EDITED_URL: stagingUrl });
+  assert.equal(edited.status, 0, edited.stderr);
+  assert.deepEqual(await recorded(), [
+    ["exec", "cf", "build"],
+    ["exec", "cf", "deploy", "--prebuilt"],
+  ]);
 });

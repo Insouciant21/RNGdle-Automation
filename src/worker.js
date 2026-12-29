@@ -58,6 +58,10 @@ export default {
   },
 
   async email(message, env, _ctx) {
+    if (typeof message.rawSize === "number" && message.rawSize > MAX_EMAIL_BYTES) {
+      message.setReject("Inbound email exceeds maximum allowed size");
+      return;
+    }
     const raw = await readBoundedStream(message.raw, MAX_EMAIL_BYTES);
     if (!raw) {
       message.setReject("Inbound email exceeds maximum allowed size");
