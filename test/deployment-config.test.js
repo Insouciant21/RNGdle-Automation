@@ -5,7 +5,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import configFn, { runtimeVars } from "../cloudflare.config.ts";
-import { projectRoot, verifyBuildOutput } from "../scripts/deploy.mjs";
+import { projectRoot, verifyBuildOutput, validateSecretsFile, REQUIRED_SECRET_BINDINGS } from "../scripts/deploy.mjs";
 
 // Independent literal expectations for committed infrastructure settings:
 // validWorkerConfig() must NOT be derived from cloudflare.config.ts, otherwise
@@ -56,6 +56,9 @@ function validWorkerConfig() {
       AI_GATEWAY_ID: { type: "text", value: "rngdle-automation" },
       LLM_MODEL: { type: "text", value: "@cf/deepseek-ai/deepseek-v4.1-flash-1214" },
       LLM_MAX_ATTEMPTS: { type: "text", value: "3" },
+      RNGDLE_EMAIL: { type: "secret" },
+      MAIL_FROM: { type: "secret" },
+      MAIL_TO: { type: "secret" },
     },
     exports: { Automation: { type: "durable-object", storage: "sqlite" } },
   };
@@ -86,6 +89,7 @@ test("cloudflare.config.ts declares committed production vars, domains, and reso
   ]);
   assert.equal(worker.env.LOGIN_RATE_LIMITER, undefined);
   assert.equal(worker.env.CONTROL_SESSION_DAYS, undefined);
+  assert.deepEqual(REQUIRED_SECRET_BINDINGS, ["MAIL_FROM", "MAIL_TO", "RNGDLE_EMAIL"]);
 });
 
 test("astro.config.mjs keeps remote bindings off unless `astro dev` is running", async () => {
@@ -235,10 +239,20 @@ test("verifyBuildOutput accepts the committed configuration and rejects drift or
     (config) => { config.env.LLM_MODEL.value = "@cf/other/model"; },
     (config) => { config.env.EXTRA_LOCAL_VAR = { type: "text", value: "leaked" }; },
     (config) => { config.env.RNGDLE_EMAIL = { type: "text", value: "baked@example.com" }; },
+    (config) => { config.env.MAIL_FROM = { type: "text", value: "baked-from@example.com" }; },
+    (config) => { config.env.MAIL_TO = { type: "text", value: "baked-to@example.com" }; },
+    (config) => { config.env.RNGDLE_EMAIL = { type: "secret_text", text: "baked@example.com" }; },
+    (config) => { config.env.MAIL_TO = { type: "secret_text", text: "a@example.com,b@example.com" }; },
     (config) => { config.env.ADMIN_TOKEN = { type: "secret_text", text: "baked-token" }; },
-    // Secret placeholders are intentionally rejected until a dedicated PR handles them.
+    // Only the 3 required business secrets may use { type: "secret" }; nothing else.
     (config) => { config.env.CONTROL_PASSWORD = { type: "secret" }; },
+    (config) => { config.env.ADMIN_TOKEN = { type: "secret" }; },
     (config) => { config.env.INBOUND_AUTH_TO = { type: "secret" }; },
+    (config) => { config.env.INBOUND_AUTH_FROM = { type: "secret" }; },
+    (config) => { config.env.MAIL_FROM = { type: "secret", value: "unexpected@example.com" }; },
+    (config) => { delete config.env.RNGDLE_EMAIL; },
+    (config) => { delete config.env.MAIL_FROM; },
+    (config) => { delete config.env.MAIL_TO; },
     (config) => { delete config.env.LLM_MODEL; },
     (config) => { config.env.POEM_ENABLED = { type: "text", value: "true" }; },
     (config) => { config.env.RETRY_MINUTES = { type: "text", value: "10" }; },
@@ -335,6 +349,38 @@ if (args[0] === "exec" && args[1] === "cf" && args[2] === "build") {
     spawnSync(process.execPath, [script, ...args], { cwd: directory, env: { ...env, ...extra }, encoding: "utf8" });
   const recorded = async () =>
     (await fs.readFile(path.join(directory, "commands.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+
+  // --secrets-file validation: invalid files fail before cf build runs.
+  for (const bad of [
+    JSON.stringify({ CONTROL_PUBLIC_URL: "https://evil.example.com" }),
+    JSON.stringify({ RNGDLE_EMAIL: "" }),
+    JSON.stringify({ RNGDLE_EMAIL: null }),
+    JSON.stringify({ RNGDLE_EMAIL: 123 }),
+    JSON.stringify({ ["ADMIN_" + "TOKEN"]: "legacy-token-value" }),
+    JSON.stringify(["not", "an", "object"]),
+    JSON.stringify({}),
+    "this is = not valid?\n=bad",
+  ]) {
+    const badFile = path.join(directory, `bad-secrets-${Math.random().toString(36).slice(2)}.json`);
+    await fs.writeFile(badFile, bad);
+    assert.throws(() => validateSecretsFile(badFile));
+    const res = run(["--secrets-file", badFile]);
+    assert.notEqual(res.status, 0);
+  }
+  assert.throws(() => validateSecretsFile(path.join(directory, "missing-secrets.json")), /not found/);
+  assert.equal((await fs.stat(path.join(directory, "commands.jsonl")).catch(() => null)), null, "cf must not run when --secrets-file is invalid");
+
+  // Valid dotenv file passes validation and forwards absolute --secrets-file path to cf deploy.
+  const dotenvSecrets = path.join(directory, "secrets.env");
+  await fs.writeFile(dotenvSecrets, "RNGDLE_EMAIL=first@example.invalid\nMAIL_FROM=sender@example.invalid\nMAIL_TO=to@example.invalid\n", { mode: 0o600 });
+  assert.equal(validateSecretsFile(dotenvSecrets), dotenvSecrets);
+  const withSecrets = run(["--", "--dry-run", "--secrets-file", dotenvSecrets]);
+  assert.equal(withSecrets.status, 0, withSecrets.stderr);
+  assert.deepEqual(await recorded(), [
+    ["exec", "cf", "build"],
+    ["exec", "cf", "deploy", "--prebuilt", "--dry-run", "--secrets-file", dotenvSecrets],
+  ]);
+  await fs.rm(path.join(directory, "commands.jsonl"));
 
   const success = run(["--", "--dry-run"]);
   assert.equal(success.status, 0, success.stderr);

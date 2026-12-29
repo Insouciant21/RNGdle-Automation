@@ -1,10 +1,57 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
-import { isDeepStrictEqual, parseArgs } from "node:util";
+import { isDeepStrictEqual, parseArgs, parseEnv } from "node:util";
 import configFn, { runtimeVars } from "../cloudflare.config.ts";
 
 export const projectRoot = resolve(import.meta.dirname, "..");
+
+export const REQUIRED_SECRET_BINDINGS = Object.freeze(["MAIL_FROM", "MAIL_TO", "RNGDLE_EMAIL"]);
+export const OPTIONAL_SECRET_BINDINGS = Object.freeze(["INBOUND_AUTH_FROM", "INBOUND_AUTH_TO"]);
+const ALLOWED_SECRET_FILE_KEYS = new Set([...REQUIRED_SECRET_BINDINGS, ...OPTIONAL_SECRET_BINDINGS]);
+
+/**
+ * Validates `--secrets-file` before invoking `cf deploy`:
+ * - file must exist, be a regular file, and not be group/world-readable (warn not required, but owner-only recommended);
+ * - accepts flat JSON `{ "NAME": "value" }` or dotenv `NAME=value` (same formats `cf` parses);
+ * - rejects empty/non-object JSON, arrays, non-string or empty values, unknown binding names
+ *   (especially plain vars like CONTROL_PUBLIC_URL or nonexistent credentials).
+ */
+export function validateSecretsFile(filePath) {
+  if (typeof filePath !== "string" || !filePath.trim()) {
+    throw new Error("--secrets-file requires a file path");
+  }
+  const absolute = resolve(filePath);
+  if (!existsSync(absolute) || !statSync(absolute).isFile()) {
+    throw new Error(`--secrets-file not found or not a regular file: ${absolute}`);
+  }
+  const raw = readFileSync(absolute, "utf8");
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    parsed = parseEnv(raw);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`--secrets-file must contain a flat JSON object or KEY=value lines: ${absolute}`);
+  }
+  const entries = Object.entries(parsed);
+  if (entries.length === 0) {
+    throw new Error(`--secrets-file contains no secrets: ${absolute}`);
+  }
+  for (const [name, value] of entries) {
+    if (!ALLOWED_SECRET_FILE_KEYS.has(name)) {
+      throw new Error(
+        `--secrets-file contains disallowed key "${name}"; allowed secret names: ${[...ALLOWED_SECRET_FILE_KEYS].sort().join(", ")}`,
+      );
+    }
+    if (typeof value !== "string" || value.trim() === "") {
+      throw new Error(`--secrets-file entry "${name}" must be a non-empty string`);
+    }
+  }
+  return absolute;
+}
+
 
 // Keep synchronous: runDeploy() calls verifyBuildOutput() without awaiting it,
 // so an async validator would never abort a real deploy.
@@ -53,7 +100,12 @@ export function verifyBuildOutput(root = projectRoot) {
     env.ACCESS_AUD?.value !== runtimeVars.ACCESS_AUD ||
     env.ACCESS_ADMIN_AUD?.type !== "text" ||
     env.ACCESS_ADMIN_AUD?.value !== runtimeVars.ACCESS_ADMIN_AUD ||
-    Object.values(env).some((binding) => binding?.type === "secret" || binding?.type === "secret_text") ||
+    !REQUIRED_SECRET_BINDINGS.every((name) => isDeepStrictEqual(env[name], { type: "secret" })) ||
+    Object.entries(env).some(([name, binding]) =>
+      binding?.type === "secret_text" ||
+      (binding?.type === "secret" && !REQUIRED_SECRET_BINDINGS.includes(name)) ||
+      (binding && "value" in binding && binding.type === "secret"),
+    ) ||
     !isDeepStrictEqual(built.exports, expected.exports) ||
     built.exports?.Automation?.storage !== "sqlite"
   ) {
@@ -67,8 +119,10 @@ function runDeploy(args = process.argv.slice(2), env = process.env) {
     args: argv,
     options: {
       "dry-run": { type: "boolean", default: false },
+      "secrets-file": { type: "string" },
     },
   });
+  const secretsFile = values["secrets-file"] ? validateSecretsFile(values["secrets-file"]) : undefined;
 
   const run = (commandArgs) => {
     const result = spawnSync("pnpm", commandArgs, {
@@ -84,7 +138,11 @@ function runDeploy(args = process.argv.slice(2), env = process.env) {
   // Build Output just produced; never deploy a stale local build.
   run(["exec", "cf", "build"]);
   verifyBuildOutput();
-  run(["exec", "cf", "deploy", "--prebuilt", ...(values["dry-run"] ? ["--dry-run"] : [])]);
+  run([
+    "exec", "cf", "deploy", "--prebuilt",
+    ...(values["dry-run"] ? ["--dry-run"] : []),
+    ...(secretsFile ? ["--secrets-file", secretsFile] : []),
+  ]);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
