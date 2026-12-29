@@ -24,6 +24,17 @@ export class Automation extends DurableObject {
   alarm() { return this.service.tick(); }
   tick() { return this.service.tick(); }
   inboundEmail(payload) { return this.service.processInboundEmail(payload); }
+
+  // Same-Worker RPC surface (typed via Cloudflare.Env in src/env.d.ts).
+  // Avoids HTTP loopback for SSR and gives Workflows narrow stage primitives.
+  rpcControlSession(cookieHeader) { return this.service.rpcControlSession(cookieHeader); }
+  rpcStatus() { return this.service.rpcStatus(); }
+  rpcOverview() { return this.service.rpcOverview(); }
+  rpcSettings() { return this.service.rpcSettings(); }
+  rpcLogs(options) { return this.service.rpcLogs(options); }
+  readWorkflowState(date) { return this.service.readWorkflowState(date); }
+  runWorkflowStageStep(date, stage, attemptKey) { return this.service.runWorkflowStageStep(date, stage, attemptKey); }
+  tickReturnLikes() { return this.service.tickReturnLikes(); }
 }
 
 export default {

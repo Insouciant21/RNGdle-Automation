@@ -3,6 +3,7 @@ const LEGACY_KEYS = [...KV_META_KEYS, "state", "logs"];
 const MAX_LOG_ROWS = 2000;
 const MAX_DAYS_ROWS = 45;
 const MAX_ASSET_CACHE_ROWS = 128;
+const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 function escapeLike(value) {
   return value.replace(/[\\%_]/g, "\\$&");
@@ -78,20 +79,28 @@ export function createCloudStore(storage) {
     sql.exec("DELETE FROM kv_meta WHERE key = ?", key);
   }
 
+  function upsertDayRow(date, day) {
+    sql.exec(
+      "INSERT INTO days (date, status, data, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(date) DO UPDATE SET status = excluded.status, data = excluded.data, updated_at = excluded.updated_at",
+      date,
+      String(day?.status ?? "pending"),
+      JSON.stringify(day),
+      new Date().toISOString(),
+    );
+    writeMeta("state_present", true);
+  }
+
+  function pruneDays() {
+    sql.exec(
+      "DELETE FROM days WHERE date NOT IN (SELECT date FROM days ORDER BY date DESC LIMIT ?)",
+      MAX_DAYS_ROWS,
+    );
+  }
+
   function writeDays(state) {
     const days = state?.days ?? {};
     const dates = Object.keys(days).sort().reverse().slice(0, MAX_DAYS_ROWS);
-    const nowIso = new Date().toISOString();
-    for (const date of dates) {
-      const day = days[date];
-      sql.exec(
-        "INSERT INTO days (date, status, data, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(date) DO UPDATE SET status = excluded.status, data = excluded.data, updated_at = excluded.updated_at",
-        date,
-        String(day?.status ?? "pending"),
-        JSON.stringify(day),
-        nowIso,
-      );
-    }
+    for (const date of dates) upsertDayRow(date, days[date]);
     if (dates.length === 0) {
       sql.exec("DELETE FROM days");
     } else {
@@ -101,12 +110,28 @@ export function createCloudStore(storage) {
     writeMeta("state_present", true);
   }
 
+  function readDay(date) {
+    const row = sqlOne(sql.exec("SELECT data FROM days WHERE date = ?", date));
+    return row ? JSON.parse(row.data) : undefined;
+  }
+
   function readDays() {
     const rows = sqlRows(sql.exec("SELECT date, data FROM days ORDER BY date DESC LIMIT ?", MAX_DAYS_ROWS));
     if (rows.length === 0 && !readMeta("state_present")) return undefined;
     const days = {};
     for (const row of rows) days[row.date] = JSON.parse(row.data);
     return { version: 1, days };
+  }
+
+  function syncTransaction(fn) {
+    if (typeof storage.transactionSync === "function") return storage.transactionSync(fn);
+    return fn();
+  }
+
+  function assertDate(date) {
+    if (typeof date !== "string" || !DATE_PATTERN.test(date)) {
+      throw Object.assign(new Error("Day date must use YYYY-MM-DD format"), { statusCode: 400 });
+    }
   }
 
   function insertLogs(entries) {
@@ -204,9 +229,140 @@ export function createCloudStore(storage) {
       }
       deleteMeta(key);
     },
+    async transactionSync(operation) {
+      await ensureReady();
+      if (typeof storage.transactionSync !== "function") throw new Error("transactionSync requires Durable Object storage");
+      return storage.transactionSync(() => {
+        const result = operation(syncContext);
+        if (result && typeof result.then === "function") {
+          throw new TypeError("transactionSync callback must not return a Promise");
+        }
+        return result;
+      });
+    },
     async transaction(operation) {
       await ensureReady();
       return storage.transaction(async () => operation(adapter));
+    },
+    async updateCookies(mutator) {
+      await ensureReady();
+      return syncTransaction(() => {
+        const current = readMeta("cookies") ?? { version: 1, cookies: {} };
+        const nextCookies = mutator(structuredClone(current.cookies ?? {}));
+        if (nextCookies === undefined) return current;
+        const next = { version: 1, cookies: nextCookies };
+        writeMeta("cookies", next);
+        return structuredClone(next);
+      });
+    },
+    async getDay(date) {
+      await ensureReady();
+      return readDay(date);
+    },
+    async ensureDay(date, defaults = {}) {
+      await ensureReady();
+      assertDate(date);
+      return syncTransaction(() => {
+        const existing = readDay(date);
+        if (existing !== undefined) return structuredClone(existing);
+        const created = { status: "pending", attempts: 0, emailAttempts: 0, ...structuredClone(defaults) };
+        upsertDayRow(date, created);
+        pruneDays();
+        return structuredClone(created);
+      });
+    },
+    // Synchronous atomic read-modify-write of ONE day row. `mutate` receives the
+    // latest committed row (never a caller-held snapshot), must not perform I/O,
+    // and may return undefined to leave the row untouched.
+    async updateDay(date, mutate) {
+      await ensureReady();
+      assertDate(date);
+      if (typeof mutate !== "function") throw new TypeError("updateDay mutator must be a function");
+      return syncTransaction(() => {
+        const current = readDay(date);
+        const next = mutate(current === undefined ? undefined : structuredClone(current));
+        if (next === undefined || next === current) {
+          return current === undefined ? undefined : structuredClone(current);
+        }
+        upsertDayRow(date, next);
+        pruneDays();
+        return structuredClone(next);
+      });
+    },
+    // Like updateDay, but lets the mutator return an arbitrary decision value
+    // alongside the next row: mutate(current) => ({ next, value }).
+    async mutateDay(date, mutate) {
+      await ensureReady();
+      assertDate(date);
+      if (typeof mutate !== "function") throw new TypeError("mutateDay mutator must be a function");
+      return syncTransaction(() => {
+        const current = readDay(date);
+        const outcome = mutate(current === undefined ? undefined : structuredClone(current)) ?? {};
+        if (outcome.next !== undefined && outcome.next !== current) {
+          upsertDayRow(date, outcome.next);
+          pruneDays();
+        }
+        return outcome.value;
+      });
+    },
+    async updateDays(mutate) {
+      await ensureReady();
+      if (typeof mutate !== "function") throw new TypeError("updateDays mutator must be a function");
+      return syncTransaction(() => {
+        const state = readDays() ?? { version: 1, days: {} };
+        const next = mutate(state);
+        if (next && next !== state) writeDays(next);
+        else pruneDays();
+        return readDays() ?? { version: 1, days: {} };
+      });
+    },
+    async listDays() {
+      await ensureReady();
+      return readDays() ?? { version: 1, days: {} };
+    },
+    async updateMeta(mutate) {
+      await ensureReady();
+      if (typeof mutate !== "function") throw new TypeError("updateMeta mutator must be a function");
+      return syncTransaction(() => {
+        const current = readMeta("meta") ?? { paused: true };
+        const next = mutate(structuredClone(current));
+        if (next !== undefined) writeMeta("meta", next);
+        return structuredClone(next ?? current);
+      });
+    },
+    async readExport() {
+      await ensureReady();
+      return syncTransaction(() => ({
+        state: readDays() ?? { version: 1, days: {} },
+        cookies: readMeta("cookies"),
+        social: readMeta("social") ?? null,
+        meta: readMeta("meta") ?? { paused: true },
+        runtimeOverridesRaw: readMeta("settings_overrides"),
+      }));
+    },
+    async importIntoEmptyTarget(data, runtimeOverrides) {
+      await ensureReady();
+      return syncTransaction(() => {
+        const existingMeta = readMeta("meta");
+        const existingOverrides = readMeta("settings_overrides");
+        if (
+          existingMeta?.importedAt ||
+          readDays() !== undefined ||
+          (existingOverrides && typeof existingOverrides === "object" && Object.keys(existingOverrides).length > 0)
+        ) {
+          throw Object.assign(new Error("Import requires an empty target"), { statusCode: 409 });
+        }
+        sql.exec("DELETE FROM days");
+        deleteMeta("state_present");
+        writeDays(data.state);
+        writeMeta("cookies", data.cookies);
+        if (data.social != null) writeMeta("social", data.social);
+        if (Object.keys(runtimeOverrides).length) writeMeta("settings_overrides", runtimeOverrides);
+        else deleteMeta("settings_overrides");
+        deleteMeta("auth");
+        writeMeta("meta", { paused: true, importedAt: new Date().toISOString(), authenticated: null });
+        return { imported: true, days: Object.keys(data.state.days).length };
+      });
     },
     async appendLogs(entries) {
       await ensureReady();
@@ -248,6 +404,34 @@ export function createCloudStore(storage) {
     setAlarm: (at) => storage.setAlarm(at),
     getAlarm: () => storage.getAlarm(),
     deleteAlarm: () => storage.deleteAlarm(),
+  };
+
+  const syncContext = {
+    get(key) {
+      if (key === "state") return readDays();
+      return readMeta(key);
+    },
+    put(key, value) {
+      if (key === "state") writeDays(value);
+      else writeMeta(key, value);
+    },
+    updateDay(date, mutate) {
+      assertDate(date);
+      const current = readDay(date);
+      const next = mutate(current === undefined ? undefined : structuredClone(current));
+      if (next === undefined || next === current) return current === undefined ? undefined : structuredClone(current);
+      upsertDayRow(date, next);
+      pruneDays();
+      return structuredClone(next);
+    },
+    delete(key) {
+      if (key === "state") {
+        sql.exec("DELETE FROM days");
+        deleteMeta("state_present");
+      } else {
+        deleteMeta(key);
+      }
+    },
   };
 
   return adapter;

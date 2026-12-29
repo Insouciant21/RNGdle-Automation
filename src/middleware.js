@@ -1,5 +1,6 @@
 import { defineMiddleware } from "astro:middleware";
 import { env } from "cloudflare:workers";
+import { controlSession } from "./control-api.js";
 
 function secureHeaders(response) {
   response.headers.set("Cache-Control", "private, no-store");
@@ -10,23 +11,24 @@ function secureHeaders(response) {
   return response;
 }
 
-export const onRequest = defineMiddleware(async ({ request, url, redirect, routePattern, locals }, next) => {
+export const onRequest = defineMiddleware(async (context, next) => {
+  const { request, redirect, routePattern, locals } = context;
   // Prerendered routes at build time have no runtime DO bindings; keep a safe
   // null session so any future prerendered page can read Astro.locals.session.
-  if (!env.AUTOMATION) {
+  if (context.isPrerendered) {
     locals.session = null;
     return next();
   }
-  const response = await env.AUTOMATION.getByName("primary").fetch(new Request(new URL("/api/auth/session", url), {
-    headers: { cookie: request.headers.get("cookie") ?? "" },
-  }));
-  const session = response.ok ? await response.json() : null;
+  if (!env.AUTOMATION) {
+    throw new Error("AUTOMATION Durable Object binding is missing on a non-prerendered request");
+  }
+  const session = await controlSession(request.headers.get("cookie") ?? "");
   locals.session = session
     ? session.authenticated
       ? {
           authenticated: true,
           configured: session.configured !== false,
-          csrfToken: session.csrfToken ?? null,
+          csrfToken: session.csrfToken,
           expiresAt: session.expiresAt ?? null,
         }
       : {

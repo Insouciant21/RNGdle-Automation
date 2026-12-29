@@ -3,6 +3,7 @@ import test from "node:test";
 import { AutomationService } from "../src/cloud/service.js";
 import { configToEnv } from "../src/cloud/config.js";
 import { advanceWorkflow } from "../src/cloud/workflow.js";
+import { createCloudStore } from "../src/cloud/store.js";
 import { nextWake } from "../src/cloud/schedule.js";
 import { AuthenticationRequiredError } from "../src/rngdle.js";
 import { utcDate } from "../src/schedule.js";
@@ -19,13 +20,15 @@ const request = (path, body, headers = {}) => new Request(`https://control.examp
 function setup() {
   const storage = new MemoryStorage();
   const config = structuredClone(fixtureConfig);
-  config.storage = { adapter: storage };
+  config.storage = { adapter: createCloudStore(storage) };
   return { storage, config };
 }
 
 test("cloud workflow persists each stage and restores a poem draft after a failure", async () => {
   const { config, storage } = setup();
+  const store = createCloudStore(storage);
   let state = empty();
+  await store.put("state", state);
   const calls = [];
   const dependencies = {
     getRoll: async () => { calls.push("roll"); return { ...roll }; },
@@ -39,33 +42,35 @@ test("cloud workflow persists each stage and restores a poem draft after a failu
   };
   await advanceWorkflow(config, state, "2026-10-18", dependencies);
   assert.deepEqual(calls, ["roll"]);
-  state = await storage.get("state");
+  state = await store.get("state");
   assert.equal(state.days["2026-10-18"].status, "poem_pending");
   await advanceWorkflow(config, state, "2026-10-18", dependencies);
-  state = await storage.get("state");
+  state = await store.get("state");
   assert.equal(state.days["2026-10-18"].poemDraft.text, "mountains rise");
   assert.ok(state.days["2026-10-18"].nextPoemRetryAt);
   await advanceWorkflow(config, state, "2026-10-18", dependencies);
-  await advanceWorkflow(config, await storage.get("state"), "2026-10-18", dependencies);
-  await advanceWorkflow(config, await storage.get("state"), "2026-10-18", dependencies);
+  await advanceWorkflow(config, await store.get("state"), "2026-10-18", dependencies);
+  await advanceWorkflow(config, await store.get("state"), "2026-10-18", dependencies);
   assert.deepEqual(calls, ["roll", "poem", "poem", "email"]);
-  assert.equal((await storage.get("state")).days["2026-10-18"].status, "success");
+  assert.equal((await store.get("state")).days["2026-10-18"].status, "success");
 });
 
 test("cloud mail failures retry only delivery, preserving completed roll and poem", async () => {
   const { config, storage } = setup();
+  const store = createCloudStore(storage);
   const state = { version: 1, days: { "2026-10-18": { result: { ...roll, poem: "saved" }, status: "email_pending" } } };
+  await store.put("state", state);
   const noAchievements = async () => { throw new Error("achievements disabled in unit test"); };
   await advanceWorkflow(config, state, "2026-10-18", { fetchAchievements: noAchievements, sendRoll: async () => { throw new Error("mail offline"); } });
-  const pending = (await storage.get("state")).days["2026-10-18"];
+  const pending = (await store.get("state")).days["2026-10-18"];
   assert.equal(pending.status, "email_pending");
   assert.ok(pending.nextEmailRetryAt);
   assert.equal("nextPoemRetryAt" in pending, false);
   assert.equal("nextRetryAt" in pending, false);
-  await advanceWorkflow(config, await storage.get("state"), "2026-10-18", {
+  await advanceWorkflow(config, await store.get("state"), "2026-10-18", {
     getRoll: () => assert.fail("must not roll"), composePoem: () => assert.fail("must not compose"), fetchAchievements: noAchievements, sendRoll: async () => ({ messageId: "retry" }),
   });
-  assert.equal((await storage.get("state")).days["2026-10-18"].emailAttempts, 2);
+  assert.equal((await store.get("state")).days["2026-10-18"].emailAttempts, 2);
 });
 
 test("authentication failure pauses the stage and sends one notification", async () => {
@@ -314,16 +319,18 @@ test("a Worker with an old stored password still requires the password secret", 
 test("the Worker keeps only the latest 45 daily records", async () => {
   const { config, storage } = setup();
   const state = empty();
+  const store = createCloudStore(storage);
   const today = "2026-10-18";
   for (let offset = 1; offset <= 50; offset++) {
     const date = new Date(Date.parse(today) - offset * 86_400_000).toISOString().slice(0, 10);
     state.days[date] = { status: "success" };
   }
+  await store.put("state", state);
   await advanceWorkflow(config, state, today, {
     getRoll: async () => ({ ...roll }),
     fetchAchievements: async () => { throw new Error("achievements disabled in unit test"); },
   });
-  const saved = await storage.get("state");
+  const saved = await store.get("state");
   assert.equal(Object.keys(saved.days).length, 45);
   assert.equal(saved.days[today].result.number, roll.number);
   assert.equal(saved.days["2026-09-03"], undefined);
@@ -363,7 +370,7 @@ test("legacy KV records migrate seamlessly to DO SQLite tables and support SQL l
 test("inbound forwarded auth emails verify magic links and resume paused days", async () => {
   const storage = new MemoryStorage();
   await storage.put("meta", { paused: false, authenticated: false });
-  await storage.put("state", { version: 1, days: { "2026-10-18": { status: "auth_required", nextRetryAt: null } } });
+  await createCloudStore(storage).put("state", { version: 1, days: { "2026-10-18": { status: "auth_required", nextRetryAt: null } } });
 
   const env = {
     ...fixtureBindings(),

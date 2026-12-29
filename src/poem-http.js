@@ -26,7 +26,7 @@ export async function inspectPoem(config) {
   return { ...bank, existingPoem: home.lastRoll.poem, submit: { method: "POST", path: "/", actionId } };
 }
 
-export async function composeDailyPoem(config, result, { draft = null, onDraft = async () => {}, generate = generatePoem } = {}) {
+export async function composeDailyPoem(config, result, { draft = null, onDraft = async () => {}, onBeforeSubmit = async () => {}, generate = generatePoem } = {}) {
   const session = await createRngdleSession(config);
   const gameDate = result.gameDate ?? utcDate();
   let home = await fetchHome(session);
@@ -43,6 +43,7 @@ export async function composeDailyPoem(config, result, { draft = null, onDraft =
   home = await fetchHome(session);
   ensureSameRoll(home, result, gameDate);
   if (home.lastRoll.poem) return { text: home.lastRoll.poem, reused: true, gameDate };
+  await onBeforeSubmit();
   // Official tile IDs are sent directly; no browser, DOM, or simulated clicks.
   await callServerAction(session, actionId, [tiles], (value) => value.success === true && typeof value.text === "string");
   const deadline = Date.now() + config.http.timeoutMs;

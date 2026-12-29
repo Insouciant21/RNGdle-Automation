@@ -235,6 +235,7 @@ function activeResultEntry(data) {
         date: matched.date,
         result: { ...matched.result, poemModel: matched.poemModel ?? null },
         emailSent: matched.emailSent,
+        status: matched.status,
         isLatest: matched.date === data.result?.date,
         achievements: matched.achievements ?? null,
       };
@@ -244,7 +245,8 @@ function activeResultEntry(data) {
   return {
     date: data?.result?.date ?? null,
     result: data?.result ?? null,
-    emailSent: data?.latest?.date === data?.result?.date ? Boolean(data?.latest?.emailSent) : null,
+    emailSent: data?.latest && data?.result && data.latest.date === data.result.date ? Boolean(data.latest.emailSent) : null,
+    status: data?.latest && data?.result && data.latest.date === data.result.date ? data.latest.status : null,
     isLatest: true,
     achievements: data?.achievements ?? null,
   };
@@ -401,7 +403,10 @@ function renderOverview(data) {
   setText("badge-count", result ? (Array.isArray(result.badges) ? result.badges.length : result.badges) : "-");
 
   const mailStatBox = byId("mail-stat-box");
-  if (selected.emailSent === true) {
+  if (selected.status === "delivery_unknown") {
+    setText("mail-state", "Check");
+    if (mailStatBox) mailStatBox.className = "stat stat-mail is-warning";
+  } else if (selected.emailSent === true) {
     setText("mail-state", "Sent");
     if (mailStatBox) mailStatBox.className = "stat stat-mail is-sent";
   } else if (selected.emailSent === false) {

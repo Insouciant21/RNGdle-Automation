@@ -9,6 +9,7 @@ const RUN_STATUS_META = {
   running: { label: "Rolling", tone: "active" },
   poem_pending: { label: "Poem pending", tone: "active" },
   email_pending: { label: "Email pending", tone: "active" },
+  delivery_unknown: { label: "Check email delivery", tone: "warning" },
   failed: { label: "Retrying", tone: "warning" },
   auth_required: { label: "Auth required", tone: "danger" },
 };
@@ -107,7 +108,8 @@ export function pipelineStages(latest, schedule) {
   }
 
   const isAuth = latest.status === "auth_required";
-  const rollDone = Boolean(latest.rolledAt) || ["poem_pending", "email_pending", "success"].includes(latest.status);
+  const deliveryUnknown = latest.status === "delivery_unknown";
+  const rollDone = Boolean(latest.rolledAt) || ["poem_pending", "email_pending", "success", "delivery_unknown"].includes(latest.status);
   const rollState = rollDone
     ? "done"
     : isAuth
@@ -128,7 +130,7 @@ export function pipelineStages(latest, schedule) {
   let poemState = "disabled";
   let poemNote = "Disabled";
   if (poemEnabled) {
-    const poemDone = Boolean(latest.poemSubmittedAt) || ["email_pending", "success"].includes(latest.status);
+    const poemDone = Boolean(latest.poemSubmittedAt) || ["email_pending", "success", "delivery_unknown"].includes(latest.status);
     poemState = poemDone
       ? "done"
       : !rollDone
@@ -154,16 +156,20 @@ export function pipelineStages(latest, schedule) {
   const emailDone = Boolean(latest.emailSent) || latest.status === "success";
   const emailState = emailDone
     ? "done"
-    : latest.status === "email_pending"
-      ? latest.nextEmailRetryAt ? "failed" : "active"
-      : isAuth && rollDone
-        ? "waiting"
-        : "pending";
+    : deliveryUnknown
+      ? "failed"
+      : latest.status === "email_pending"
+        ? latest.nextEmailRetryAt ? "failed" : "active"
+        : isAuth && rollDone
+          ? "waiting"
+          : "pending";
   const emailNote = emailDone
     ? latest.emailSentAt ? formatUtcTimestamp(latest.emailSentAt) : "Sent"
-    : latest.nextEmailRetryAt
-      ? `Retry ${formatUtcTimestamp(latest.nextEmailRetryAt)}`
-      : "After previous steps";
+    : deliveryUnknown
+      ? "Unconfirmed — verify before resending"
+      : latest.nextEmailRetryAt
+        ? `Retry ${formatUtcTimestamp(latest.nextEmailRetryAt)}`
+        : "After previous steps";
 
   return {
     roll: { state: rollState, note: rollNote },

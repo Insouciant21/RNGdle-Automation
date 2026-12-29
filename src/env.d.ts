@@ -22,6 +22,7 @@ declare namespace App {
 
 declare namespace Cloudflare {
   interface Env {
+    AUTOMATION: DurableObjectNamespace<import("./worker.js").Automation>;
     CONTROL_PASSWORD?: string;
     ADMIN_TOKEN?: string;
     CONTROL_PUBLIC_URL?: string;

@@ -13,7 +13,7 @@ Astro 控制台与 Cloudflare Workers 每日自动化服务。每天在 UTC `01:
 - 邮件通过 Workers 原生 `send_email` 绑定发送，无需 SMTP 主机或应用密码
 - SQLite Durable Object 关系表持久化 Cookie、45 天每日状态、Session、登录限流、静态脚本元数据缓存与最近 2,000 条日志（首次启动自动从旧版 KV 键平滑迁移）
 - Durable Object Alarm 调度 `roll → poem → email`，配合每小时 Cron Trigger 看门狗兜底；每个阶段独立持久化和重试
-- 写操作与 Alarm 串行执行，对象重启后从已完成阶段恢复
+- 产生外部副作用的操作（roll/诗歌/邮件阶段、magic link 登录、回赞、成就刷新、人工发信与导入）在 Durable Object 内串行执行；每次阶段执行在 `days` 行内持久化带唯一 token 与过期时间的执行权（`inFlight`），外部提交与草稿落库前校验 token，过期旧执行者不能覆盖新结果。Settings 保存与暂停/恢复使用短事务，不会被长时间模型调用阻塞；Astro SSR 页面与 `/api/auth/session` 检查通过同 Worker RPC 读取 DO，不走 HTTP 回环
 - 登录失效时暂停任务并提示重新认证，支持控制台手动提交 magic link 或通过 Cloudflare Email Routing（Outlook 规则转发）自动解析续期（仅在当前会话确实失效时才消费链接，避免抢占本人浏览器登录）
 - 结构化 JSON 日志输出至 Workers Observability，并在登录入口配置边缘 Rate Limiting 绑定（`LOGIN_RATE_LIMITER`）
 - 回赞：轮询新的 `heart_received` 通知，为对方最近 7 天内的 roll 回点一次心；首启建立基线（内置默认开启，可通过 `RETURN_LIKES_ENABLED` 关闭）
@@ -50,7 +50,7 @@ mise run build
 - 回赞生产默认开启，每 60 分钟检查一次，每天最多 10 次；同一用户的多个通知只回赞一次，已有自己的心或 roll 过旧时跳过
 - 4 个部署普通变量（`CONTROL_PUBLIC_URL`、`CONTROL_SESSION_DAYS`、`LLM_MODEL`、`LLM_MAX_ATTEMPTS`）在 `cloudflare.config.ts` 声明并随部署同步；其余 10 个运行参数存储在 Durable Object SQLite 中，直接在 Control `Settings` 页面修改并立即生效；敏感凭证由 Workers Secrets 提供
 - Control Session 使用 Secure、HttpOnly Cookie，写操作要求同源和 CSRF Token
-- 邮件服务接受请求后、状态保存前中断仍可能导致重复投递，系统不承诺严格一次发送
+- 邮件结果不确定时不盲目重发：调用邮件发送绑定前先持久化 `deliveryState: "sending"`。明确被邮件服务拒绝（非超时、非连接/服务中断）的错误按邮件重试间隔正常重试；超时、连接重置、DO 实例中断，或下次执行发现上次残留的 `sending` 状态且已无活跃执行权时，状态转为 `delivery_unknown`（Overview 显示 `Check email delivery` / `Unconfirmed — verify before resending`）并**停止自动重发**，由人工核对后手动发送；系统不承诺严格一次投递
 
 ## 管理与备份
 
@@ -85,7 +85,7 @@ pnpm exec cf durable-objects export \
 项目仅支持 Cloudflare Workers。仓库已迁移到 Cloudflare 官方 `cf` CLI 与声明式配置 `cloudflare.config.ts`（配合 `@cloudflare/vite-plugin` 生成标准 Build Output），不再依赖 `wrangler`，并遵循 Cloudflare 官方配置最佳实践：
 
 - **普通变量与域名单一事实来源（入库）**：只有 4 个部署参数留在 `cloudflare.config.ts` 的 `runtimeVars`（`CONTROL_PUBLIC_URL`、`CONTROL_SESSION_DAYS`、`LLM_MODEL`、`LLM_MAX_ATTEMPTS`），连同 `domains`（`rngdle.moeblue.top`）、`workersDev: false`、`previewUrls: false` 以及 `send_email`（含 `allowedSenderAddresses`）、`ratelimits`、Cron `triggers`、Durable Object 绑定与声明式 `exports`、`observability`、`limits` 全部声明在代码中并随部署同步。不使用 `keep_vars` 或 `unsafe` 元数据，下次 `cf deploy` 会把已从 `runtimeVars` 移除的旧 `plain_text` 变量从线上 Worker 删除。
-- **10 个运行参数存 DO 并支持 Control 实时修改**：`POEM_ENABLED`、`POEM_RETRY_MINUTES`、`LLM_THINKING`、`LLM_MAX_TOKENS`、`RETRY_MINUTES`、`EMAIL_RETRY_MINUTES`、`RETURN_LIKES_ENABLED`、`RETURN_LIKES_POLL_MINUTES`、`RETURN_LIKES_MAX_PER_DAY`、`RETURN_LIKES_LOOKBACK_DAYS` 不再作为 Worker `plain_text` 绑定存在，其值通过 Control 的 `Settings` 页面读写，保存在 Durable Object SQLite 的 `settings_overrides` 键中（接口为 `GET /api/settings` 与 `PATCH /api/settings`，受登录会话与 CSRF 保护）。优先级为 **DO `settings_overrides` 覆盖值 > `env` 变量（如本地 `.dev.vars`）> `src/config.js` 内置默认值**；DO 覆盖在每次正常部署后保持不变。保存时服务端会先完整校验（未知字段含传 `null` 的未知键一律 400、越界值、错误类型整批拒绝）再落库，并在同一事务中协调当前 UTC 日期的未完成任务阶段/重试时间后重算 Alarm：当天关闭诗歌会把尚未进入邮件阶段的 `poem_pending` 推进到 `email_pending` 并保证截止时间不跨 UTC 午夜；已进入 `email_pending` 的当天任务不会因重新开启诗歌而退回模型生成阶段（避免模型失败阻塞邮件投递，开关对后续阶段/次日生效）。在 Settings 页将某字段重置（传 `null`）即可删除该项覆盖。
+- **10 个运行参数存 DO 并支持 Control 实时修改**：`POEM_ENABLED`、`POEM_RETRY_MINUTES`、`LLM_THINKING`、`LLM_MAX_TOKENS`、`RETRY_MINUTES`、`EMAIL_RETRY_MINUTES`、`RETURN_LIKES_ENABLED`、`RETURN_LIKES_POLL_MINUTES`、`RETURN_LIKES_MAX_PER_DAY`、`RETURN_LIKES_LOOKBACK_DAYS` 不再作为 Worker `plain_text` 绑定存在，其值通过 Control 的 `Settings` 页面读写，保存在 Durable Object SQLite 的 `settings_overrides` 键中（接口为 `GET /api/settings` 与 `PATCH /api/settings`，受登录会话与 CSRF 保护）。优先级为 **DO `settings_overrides` 覆盖值 > `env` 变量（如本地 `.dev.vars`）> `src/config.js` 内置默认值**；DO 覆盖在每次正常部署后保持不变。保存时服务端会先完整校验（未知字段含传 `null` 的未知键一律 400、越界值、错误类型整批拒绝）再落库，并在同一事务中协调当前 UTC 日期的未完成任务阶段/重试时间后重算 Alarm：当天关闭诗歌会把尚未进入邮件阶段的 `poem_pending` 推进到 `email_pending` 并保证截止时间不跨 UTC 午夜；已进入 `email_pending` 的当天任务不会因重新开启诗歌而退回模型生成阶段（避免模型失败阻塞邮件投递，开关对后续阶段/次日生效）。在 Settings 页将某字段重置（传 `null`）即可删除该项覆盖。Settings 落库与当天状态协调在同一个 `transactionSync` 中完成，保存操作不进入外部副作用串行队列；已进入 `delivery_unknown` 的日期不会被 Settings 协调改回自动重发。
 - **Secrets 不入库、默认保留**：`RNGDLE_EMAIL`、`MAIL_FROM`、`MAIL_TO`、`CONTROL_PASSWORD`、`ADMIN_TOKEN` 以及可选的 `INBOUND_AUTH_TO` / `INBOUND_AUTH_FROM` 均不写入 `cloudflare.config.ts` 的 `env`，而是使用 Cloudflare Secrets。`cf deploy` 原生默认保留已有 Secrets，因此正常部署不会覆盖或删除线上任何 Secret。管理 Secret 使用 `pnpm exec cf workers secrets update <NAME> --worker rngdle-automation` 或 `mise run cloudflare secrets`（后者通过 `cf workers secrets bulk-edit` 从权限 `0600` 的临时文件上传）。
 - **本地开发隔离**：本地开发将 `.dev.vars.example` 复制为 `.dev.vars`（不提交）。`cloudflare.config.ts` 只在 `!isPreview && mode === "development" && NODE_ENV !== "production"`（即 `astro dev`）时把 `.dev.vars` 合并为本地绑定，方便用本地 URL 或开关调试；`astro build`、`cf build`、`cf deploy` 和预览都使用 `runtimeVars` 的入库值，不会把本地 `.dev.vars` 烧进部署产物。`astro.config.mjs` 的 `remoteBindings` 也只在 `astro dev` 开启：构建预渲染、preview 测试与 `cf build` 完全不连接远端 Workers AI、不要求 Cloudflare 凭证。仓库根目录遗留的 `.env` 不参与 Worker 绑定加载。
 - **声明式 Durable Object `exports` 单向说明**：按 Cloudflare 官方规则，从 `migrations` 迁到 `exports` 不迁移也不删除已有数据（现有 SQLite namespace 原样保留），但首次用 `exports` 部署后，后续部署就不能再退回旧式 `migrations` 配置。

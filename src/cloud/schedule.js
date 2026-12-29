@@ -4,14 +4,23 @@ function nextWorkflowWake(config, state, now) {
   const date = utcDate(now);
   const scheduleTime = config?.schedule?.time ?? DAILY_RUN_TIME;
   const day = state.days[date];
-  if (isWorkflowDue({ now, dayState: day, scheduleTime })) return now.getTime() + 1000;
+  const nowMs = now.getTime();
+  const dayEnd = Date.parse(date) + 24 * 60 * 60 * 1000;
+  const finished = day?.status === "success" || day?.status === "auth_required" || day?.status === "delivery_unknown";
+  const leaseUntil = Number(day?.inFlight?.leaseUntil);
+  const hasLiveLease = Number.isFinite(leaseUntil) && leaseUntil > nowMs;
+
+  // A live lease is being worked on (or abandoned until expiry); never spin on
+  // a past retry deadline while the lease is still active.
+  if (!finished && hasLiveLease && nowMs < dayEnd) {
+    return leaseUntil;
+  }
+  if (!finished && nowMs < dayEnd && isWorkflowDue({ now, dayState: day, scheduleTime })) return nowMs + 1000;
   const todayRun = scheduledRunAt(date, scheduleTime);
   const tomorrowRun = todayRun + 24 * 60 * 60 * 1000;
-  const dayEnd = Date.parse(date) + 24 * 60 * 60 * 1000;
-  const finished = day?.status === "success" || day?.status === "auth_required";
-  const nextScheduled = !finished && now.getTime() < todayRun ? todayRun : tomorrowRun;
+  const nextScheduled = !finished && nowMs < todayRun ? todayRun : tomorrowRun;
   const retry = Date.parse(workflowRetryAt(day));
-  return !finished && Number.isFinite(retry) && retry < dayEnd
+  return !finished && Number.isFinite(retry) && retry < dayEnd && retry > nowMs
     ? Math.min(retry, nextScheduled)
     : nextScheduled;
 }

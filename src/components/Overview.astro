@@ -109,8 +109,8 @@ const likesPct = likes?.maxPerDay ? Math.min(100, Math.round(((likes.todayCount 
               <span id="badge-count" class="stat-value">{result ? (badges ? badges.length : result.badges) : '-'}</span>
               <span class="stat-label">Badges</span>
             </div>
-            <div id="mail-stat-box" class={`stat stat-mail ${latest ? (latest.emailSent ? 'is-sent' : 'is-pending') : ''}`}>
-              <span id="mail-state" class="stat-value">{latest ? (latest.emailSent ? 'Sent' : 'Pending') : '-'}</span>
+            <div id="mail-stat-box" class={`stat stat-mail ${latest ? (latest.emailSent ? 'is-sent' : latest.status === 'delivery_unknown' ? 'is-warning' : 'is-pending') : ''}`}>
+              <span id="mail-state" class="stat-value">{latest ? (latest.emailSent ? 'Sent' : latest.status === 'delivery_unknown' ? 'Check' : 'Pending') : '-'}</span>
               <span class="stat-label">Email</span>
             </div>
           </div>
