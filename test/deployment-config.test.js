@@ -329,7 +329,7 @@ test("deploy script runs cf build, verifies Build Output, and deploys with --pre
 import fs from "node:fs";
 import path from "node:path";
 const args = process.argv.slice(2);
-fs.appendFileSync(process.env.MOCK_RECORD_FILE || "commands.jsonl", JSON.stringify(args) + "\n");
+fs.appendFileSync(process.env.MOCK_RECORD_FILE || "commands.jsonl", JSON.stringify(args) + "\\n");
 if (args[0] === "exec" && args[1] === "cf" && args[2] === "deploy" && process.env.FAIL_DEPLOY === "true") {
   process.exit(23);
 }
