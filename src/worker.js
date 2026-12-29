@@ -19,7 +19,10 @@ async function readBoundedStream(stream, maximum) {
 function authErrorResponse(error) {
   const status = error instanceof AccessAuthError ? error.status : 503;
   return Response.json(
-    { message: error instanceof AccessAuthError ? error.message : "Authentication service unavailable" },
+    {
+      message: error instanceof AccessAuthError ? error.message : "Authentication service unavailable",
+      ...(error instanceof AccessAuthError ? { code: error.code } : { code: "auth_unavailable" }),
+    },
     { status, headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } },
   );
 }

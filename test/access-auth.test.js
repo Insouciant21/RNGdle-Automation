@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
-import { jwtVerify, createRemoteJWKSet } from "jose";
 import {
   ACCESS_ISSUER,
   AccessAuthError,
@@ -125,45 +124,97 @@ test("CSRF and Origin/Sec-Fetch-Site enforcement on browser mutations; admin and
   }
 });
 
-test("JWKS fetch failure (HTTP 503 / network error) fails closed with 503, not 401", async () => {
-  const f = await createJwtFixture();
-  const token = await f.browserJwt();
-  // Point local JWKS at a local unreachable/mock server via production remoteJwks shape:
-  // use createRemoteJWKSet against a temporary local HTTP server returning 503 to
-  // prove jose + classifyJoseFailure map 503/network failures to 503.
-  let mode = "503";
-  const server = http.createServer((_req, res) => {
-    if (mode === "503") { res.writeHead(503); res.end("unavailable"); return; }
-    if (mode === "200-bad") { res.writeHead(200, { "content-type": "application/json" }); res.end("not json"); return; }
-    res.destroy();
-  });
-  await new Promise((resolve) => server.listen(0, "::1", resolve));
-  try {
-    const port = server.address().port;
-    const { classify } = await (async () => {
-      // Reuse verifyAccessRequest by temporarily pointing env at a local JWKS with bad keys (no matching kid)
-      return { classify: null };
-    })();
-    void classify;
-    for (const m of ["503", "200-bad", "reset"]) {
-      mode = m;
-      try {
-        await jwtVerify(token, createRemoteJWKSet(new URL(`http://[::1]:${port}/certs-${m}`), { timeoutDuration: 1000 }), { issuer: ACCESS_ISSUER });
-        assert.fail("should have thrown");
-      } catch (err) {
-        assert.ok(
-          err instanceof TypeError || err?.code === "ERR_JOSE_GENERIC" || err?.code === "ERR_JWKS_TIMEOUT" || err?.code === "ERR_JWKS_INVALID",
-          `unexpected error class: ${err?.constructor?.name} ${err?.code}`,
-        );
-      }
+test("JWKS transport failures (non-200, cross-realm TypeError, ECONNRESET cause chain) map to 503 jwks_unavailable, while bad tokens stay 401/403", async () => {
+  const { generateKeyPair, exportJWK, SignJWT } = await import("jose");
+  const vm = await import("node:vm");
+  const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
+  const { privateKey: attackerKey } = await generateKeyPair("RS256", { extractable: true });
+  const jwk = { ...await exportJWK(publicKey), kid: "transport-test-kid", alg: "RS256", use: "sig" };
+  const now = Math.floor(Date.now() / 1000);
+  const mint = (key = privateKey, aud = TEST_BROWSER_AUD) => new SignJWT({ type: "app" })
+    .setProtectedHeader({ alg: "RS256", kid: "transport-test-kid" })
+    .setIssuer(ACCESS_ISSUER)
+    .setAudience(aud)
+    .setSubject("user-123")
+    .setIssuedAt(now - 10)
+    .setExpirationTime(now + 3600)
+    .sign(key);
+
+  const token = await mint();
+  const prodEnv = { ACCESS_AUD: TEST_BROWSER_AUD, ACCESS_ADMIN_AUD: TEST_ADMIN_AUD, CONTROL_PUBLIC_URL: "https://control.example.com" };
+  const prodReq = new Request("https://control.example.com/api/overview", { headers: { "cf-access-jwt-assertion": token } });
+
+  let counter = 0;
+  async function withFetch(impl, fn) {
+    const original = globalThis.fetch;
+    globalThis.fetch = impl;
+    try {
+      // Unique query gives each scenario a cold module-level remoteJwks cache.
+      const mod = await import(`../src/access-auth.js?jwks-scenario=${++counter}-${Date.now()}`);
+      return await fn(mod);
+    } finally {
+      globalThis.fetch = original;
     }
-  } finally {
-    server.closeAllConnections?.();
-    await new Promise((resolve) => server.close(resolve));
   }
 
+  const jwksOk = () => new Response(JSON.stringify({ keys: [jwk] }), { status: 200, headers: { "content-type": "application/json" } });
+
+  // Cross-realm TypeError (like workerd fetch realm mismatch) thrown by fetch.
+  await withFetch(async () => { throw vm.runInNewContext('new TypeError("network socket closed")'); }, async (mod) => {
+    await assert.rejects(mod.verifyAccessRequest(prodReq, prodEnv, "browser"),
+      (err) => err.status === 503 && err.code === "jwks_unavailable");
+  });
+
+  // Error with nested ECONNRESET cause (cross-realm plain object cause).
+  await withFetch(async () => { throw vm.runInNewContext('Object.assign(new Error("request failed"), { cause: { code: "ECONNRESET" } })'); }, async (mod) => {
+    await assert.rejects(mod.verifyAccessRequest(prodReq, prodEnv, "browser"),
+      (err) => err.status === 503 && err.code === "jwks_unavailable");
+  });
+
+  // JWKS endpoint HTTP 503 / 500 / bad JSON / malformed JWKS document all map to 503, never 401.
+  for (const makeResponse of [
+    () => new Response("Service Unavailable", { status: 503 }),
+    () => new Response("Internal Server Error", { status: 500 }),
+    () => new Response("not json at all", { status: 200, headers: { "content-type": "application/json" } }),
+    () => new Response(JSON.stringify({ foo: 1 }), { status: 200, headers: { "content-type": "application/json" } }),
+  ]) {
+    await withFetch(async () => makeResponse(), async (mod) => {
+      await assert.rejects(mod.verifyAccessRequest(prodReq, prodEnv, "browser"),
+        (err) => err.status === 503 && err.code === "jwks_unavailable");
+    });
+  }
+
+  // Once JWKS is reachable, genuine token problems remain 401/403 (never misclassified as 503).
+  await withFetch(async () => jwksOk(), async (mod) => {
+    const okSession = await mod.verifyAccessRequest(prodReq, prodEnv, "browser");
+    assert.equal(okSession.subject, "user-123");
+
+    const badSig = await mint(attackerKey);
+    await assert.rejects(
+      mod.verifyAccessRequest(new Request("https://control.example.com/api/overview", { headers: { "cf-access-jwt-assertion": badSig } }), prodEnv, "browser"),
+      (err) => err.status === 401 && err.code === "invalid_token",
+    );
+    await assert.rejects(
+      mod.verifyAccessRequest(new Request("https://control.example.com/api/overview", { headers: { "cf-access-jwt-assertion": "eyJhbGciOiJSUzI1NiJ9.invalidpayload.signaturepart" } }), prodEnv, "browser"),
+      (err) => err.status === 401 && err.code === "invalid_token",
+    );
+    // Unknown kid triggers a refresh; when JWKS fetch fails during refresh it is still 503, not 401.
+  });
+
+  await withFetch(async () => { throw new TypeError("fetch failed"); }, async (mod) => {
+    // Warm cache then evict key by kid miss is covered by cooldown; also directly exercise classify via fetch failure on unknown kid.
+    const unknownKid = await new SignJWT({ type: "app" })
+      .setProtectedHeader({ alg: "RS256", kid: "unknown-kid-9999" })
+      .setIssuer(ACCESS_ISSUER).setAudience(TEST_BROWSER_AUD).setSubject("user-123")
+      .setIssuedAt(now - 10).setExpirationTime(now + 3600).sign(privateKey);
+    await assert.rejects(
+      mod.verifyAccessRequest(new Request("https://control.example.com/api/overview", { headers: { "cf-access-jwt-assertion": unknownKid } }), prodEnv, "browser"),
+      (err) => err.status === 503 && err.code === "jwks_unavailable",
+    );
+  });
+
   // Also verify env without ACCESS_AUD fails closed with 503 config_error.
-  await assert.rejects(verifyAccessRequest(req(token), { ...f.env, ACCESS_AUD: "" }, "browser"),
+  await assert.rejects(verifyAccessRequest(req(token), { ...prodEnv, ACCESS_LOCAL_DEV_MODE: "1", ACCESS_LOCAL_JWKS_JSON: JSON.stringify({ keys: [jwk] }), ACCESS_AUD: "" }, "browser"),
     (err) => err.status === 503 && err.code === "config_error");
 });
 

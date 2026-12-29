@@ -1,4 +1,4 @@
-import { createLocalJWKSet, createRemoteJWKSet, errors as joseErrors, jwtVerify } from "jose";
+import { createLocalJWKSet, createRemoteJWKSet, customFetch, jwtVerify } from "jose";
 
 export const ACCESS_ISSUER = "https://insouciant21.cloudflareaccess.com";
 export const ACCESS_JWKS_URL = `${ACCESS_ISSUER}/cdn-cgi/access/certs`;
@@ -16,7 +16,24 @@ const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 // Module-level singleton so JWKS cache (10 min default) and 30s reload cooldown
 // are shared across requests in the isolate.
-const remoteJwks = createRemoteJWKSet(new URL(ACCESS_JWKS_URL), { timeoutDuration: 5_000 });
+// customFetch wraps JWKS retrieval so cross-realm network errors (workerd fetch
+// TypeErrors from another realm or wrapped causes) are normalized into a single
+// 503 AccessAuthError BEFORE jose can classify them as invalid-token errors.
+const remoteJwks = createRemoteJWKSet(new URL(ACCESS_JWKS_URL), {
+  timeoutDuration: 5_000,
+  [customFetch]: async (url, init) => {
+    try {
+      const response = await fetch(url, init);
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new AccessAuthError("Access signing keys are temporarily unavailable", 503, "jwks_unavailable");
+      }
+      return response;
+    } catch {
+      throw new AccessAuthError("Access signing keys are temporarily unavailable", 503, "jwks_unavailable");
+    }
+  },
+});
 const localKeySetCache = new WeakMap();
 
 export class AccessAuthError extends Error {
@@ -98,22 +115,37 @@ export function extractAccessAssertion(request, { allowCookie = true } = {}) {
   return null;
 }
 
+function isJwksTransportError(error, seen = new Set()) {
+  if (!error || typeof error !== "object" || seen.has(error)) return false;
+  seen.add(error);
+  if (error.name === "AccessAuthError" && error.code === "jwks_unavailable") return true;
+  const code = String(error.code ?? "");
+  if (
+    code === "ERR_JWKS_TIMEOUT" ||
+    code === "ERR_JWKS_INVALID" ||
+    code === "ERR_JOSE_GENERIC" ||
+    /^(ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|UND_ERR_\w+)$/.test(code)
+  ) {
+    return true;
+  }
+  // Cross-realm TypeError from fetch (workerd) or undici "fetch failed" TypeError.
+  const name = String(error.name ?? "");
+  const message = typeof error.message === "string" ? error.message : "";
+  if (name === "TypeError" && /fetch failed|network|socket|connection|ECONN|aborted/i.test(message)) return true;
+  return isJwksTransportError(error.cause, seen);
+}
+
 function classifyJoseFailure(error) {
   if (error instanceof AccessAuthError) return error;
+  if (error?.name === "AccessAuthError") {
+    return new AccessAuthError(error.message || "Authentication failed", Number(error.status) || 401, error.code || "invalid_token");
+  }
   const code = error?.code;
   if (code === "ERR_JWT_EXPIRED") return new AccessAuthError("Access token has expired", 401, "token_expired");
   // JWKS retrieval failures (network error, timeout, non-200 from certs endpoint,
   // malformed JWKS document) must fail closed with 503, never treat as a bad login.
-  if (
-    error instanceof TypeError ||
-    code === "ERR_JWKS_TIMEOUT" ||
-    code === "ERR_JWKS_INVALID" ||
-    code === "ERR_JOSE_GENERIC"
-  ) {
+  if (isJwksTransportError(error)) {
     return new AccessAuthError("Access signing keys are temporarily unavailable", 503, "jwks_unavailable");
-  }
-  if (error instanceof joseErrors.JOSEError || error instanceof Error) {
-    return new AccessAuthError("Access token is invalid", 401, "invalid_token");
   }
   return new AccessAuthError("Access token is invalid", 401, "invalid_token");
 }
@@ -226,7 +258,7 @@ export function assertBrowserCsrf(request, session) {
   }
   const supplied = request.headers.get("x-csrf-token");
   if (!session.csrfToken || !supplied || !timingSafeEqualString(supplied, session.csrfToken)) {
-    throw new AccessAuthError("Invalid CSRF token", 403, "invalid_csrf");
+    throw new AccessAuthError("Session token is stale; reload the page and retry without losing your changes", 403, "invalid_csrf");
   }
 }
 

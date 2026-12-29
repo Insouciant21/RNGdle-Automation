@@ -169,12 +169,22 @@ if (command === "init") {
   await privateFile("data/cloudflare-secrets.json", secrets);
   console.log(JSON.stringify({ config: "data/cloudflare-config.json", secrets: "data/cloudflare-secrets.json", origin: config.control.publicUrl }, null, 2));
 } else if (command === "secrets") {
-  const source = await read(args.find((arg) => !arg.startsWith("--")) ?? "data/cloudflare-config.json");
+  const explicitArg = args.find((arg) => !arg.startsWith("--"));
+  const configPath = explicitArg ?? "data/cloudflare-config.json";
+  const source = await read(configPath);
   const config = source.config ?? source;
-  const local = await localVariables();
+  // By default, the explicitly supplied config/backup file is authoritative for
+  // business addresses (so restoring a backup never overwrites recipient/sender
+  // emails with local developer .dev.vars values). Only merge local .dev.vars /
+  // process.env overrides when no file argument was given OR --merge-local-vars
+  // is explicitly requested.
+  const mergeLocal = (!explicitArg || args.includes("--merge-local-vars")) && !args.includes("--no-merge-local-vars");
   const bindings = configToEnv(config);
-  for (const name of ["RNGDLE_EMAIL", "MAIL_FROM", "MAIL_TO", "INBOUND_AUTH_TO", "INBOUND_AUTH_FROM"]) {
-    if (typeof local[name] === "string" && local[name].trim()) bindings[name] = local[name].trim();
+  if (mergeLocal) {
+    const local = await localVariables();
+    for (const name of ["RNGDLE_EMAIL", "MAIL_FROM", "MAIL_TO", "INBOUND_AUTH_TO", "INBOUND_AUTH_FROM"]) {
+      if (typeof local[name] === "string" && local[name].trim()) bindings[name] = local[name].trim();
+    }
   }
   await privateFile("data/cloudflare-secrets.json", bindings);
   if (args.includes("--local")) {
@@ -189,18 +199,21 @@ if (command === "init") {
     console.log(`Secrets uploaded to ${workerName}; plain-text variables and other secrets are unchanged.`);
   }
 } else if (command === "origin") {
-  const credentials = await read(credentialsPath);
+  if (!args[0]) throw new Error("Usage: pnpm cloudflare origin <url>");
+  let credentials = {};
+  try { credentials = await read(credentialsPath); }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
   credentials.origin = args[0];
   await privateFile(credentialsPath, credentials);
   console.log(`Admin origin: ${credentials.origin}`);
 } else if (command === "import") {
-  const positionals = args.filter((arg) => arg !== "--no-bearer");
+  const positionals = args.filter((arg) => arg !== "--no-bearer" && arg !== "--bearer");
   if (!positionals[0]) throw new Error("Usage: pnpm cloudflare import <backup.json>");
   console.log(JSON.stringify(await endpoint("import", "POST", await read(positionals[0]))));
 } else if (["status", "pause", "resume"].includes(command)) {
   console.log(JSON.stringify(await endpoint(command, command === "status" ? "GET" : "POST"), null, 2));
 } else if (command === "verify") {
-  const positionals = args.filter((arg) => arg !== "--no-bearer");
+  const positionals = args.filter((arg) => arg !== "--no-bearer" && arg !== "--bearer");
   if (!positionals[0]) throw new Error("Usage: pnpm cloudflare verify <email-binding|rngdle|poem|email>");
   console.log(JSON.stringify(await endpoint("verify", "POST", { type: positionals[0] }), null, 2));
 } else if (command === "backup") {
@@ -210,6 +223,6 @@ if (command === "init") {
   await privateFile(destination, data);
   console.log(JSON.stringify({ file: destination, days: Object.keys(data.state.days).length }));
 } else {
-  console.log("Commands: init <url>, secrets [config-or-backup.json] [--local], origin <url>, import <backup.json>, status, pause, resume, verify <email-binding|rngdle|poem|email>, backup [file] [--no-bearer]");
+  console.log("Commands: init <url>, secrets [config-or-backup.json] [--local] [--merge-local-vars], origin <url>, import <backup.json> [--bearer], status, pause, resume, verify <email-binding|rngdle|poem|email> [--bearer], backup [file] [--bearer]");
   process.exitCode = command ? 1 : 0;
 }

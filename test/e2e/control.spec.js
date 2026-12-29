@@ -26,6 +26,7 @@ async function mintToken({ aud = BROWSER_AUD, sub = "e2e-user-1", commonName, ex
   const now = Math.floor(Date.now() / 1000);
   return new SignJWT(claims)
     .setProtectedHeader({ alg: "RS256", kid: "e2e-key", typ: "JWT" })
+    .setJti(crypto.randomUUID())
     .setIssuer(ISSUER)
     .setAudience(aud)
     .setSubject(sub)
@@ -355,6 +356,41 @@ test("Workers rejects missing JWT/CSRF/Origin and retired password routes, enfor
   });
   expect(oversized.status()).toBe(413);
   expect(oversized.headers()["x-content-type-options"]).toBe("nosniff");
+});
+
+test("Stale CSRF after Access renewal in another tab preserves Settings edits and shows non-destructive recovery", async ({ page }) => {
+  const firstToken = await loginBrowser(page);
+  await page.goto("/settings");
+  await expect(page.locator("#view-settings")).toHaveAttribute("data-settings-loaded", "true");
+
+  const checkbox = page.locator('input[name="POEM_ENABLED"]');
+  const initialChecked = await checkbox.isChecked();
+  await checkbox.setChecked(!initialChecked);
+
+  // Simulate another tab renewing Access: cookie now holds a different valid JWT,
+  // while the open page still holds CSRF derived from firstToken.
+  const renewedToken = await browserJwt();
+  expect(renewedToken).not.toBe(firstToken);
+  await page.context().addCookies([{ name: "CF_Authorization", value: renewedToken, url: ORIGIN }]);
+
+  await page.getByRole("button", { name: "Save settings", exact: true }).click();
+  await expect(page.locator("#settings-feedback")).toHaveClass(/error/);
+  await expect(page.locator("#settings-feedback")).toContainText("security token is stale");
+  // Unsaved edit is preserved on screen and we were not redirected to Access login.
+  await expect(page).toHaveURL(/\/settings$/);
+  await expect(checkbox).toBeChecked({ checked: !initialChecked });
+
+  // Reload refreshes SSR CSRF for the renewed cookie; retry then succeeds.
+  await page.reload();
+  await expect(page.locator("#view-settings")).toHaveAttribute("data-settings-loaded", "true");
+  await page.locator('input[name="POEM_ENABLED"]').setChecked(!initialChecked);
+  await page.getByRole("button", { name: "Save settings", exact: true }).click();
+  await expect(page.locator("#settings-feedback")).toContainText("Settings saved");
+
+  // Restore original state.
+  await page.locator('input[name="POEM_ENABLED"]').setChecked(initialChecked);
+  await page.getByRole("button", { name: "Save settings", exact: true }).click();
+  await expect(page.locator("#settings-feedback")).toContainText("Settings saved");
 });
 
 test("Achievement card transitions from empty SSR to refreshed snapshot and reloads inline preview", async ({ page }) => {

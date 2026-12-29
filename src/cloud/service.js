@@ -26,7 +26,7 @@ import {
 const EMPTY_STATE = () => ({ version: 1, days: {} });
 const DAY_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const json = (data, status = 200, headers = {}) => Response.json(data, { status, headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", ...headers } });
-function fail(message, statusCode = 400) { throw Object.assign(new Error(message), { statusCode }); }
+function fail(message, statusCode = 400, code = undefined) { throw Object.assign(new Error(message), { statusCode, ...(code ? { code } : {}) }); }
 
 function assertDayDate(date) {
   if (typeof date !== "string" || !DAY_DATE.test(date)) fail("Date must use YYYY-MM-DD format", 400);
@@ -340,7 +340,7 @@ export class AutomationService {
       const run = () => this.api(request, url);
       return await (request.method === "GET" || request.method === "HEAD" ? run() : this.exclusive(run));
     } catch (error) {
-      return json({ message: errorSummary(error) }, error.statusCode ?? 400);
+      return json({ message: errorSummary(error), ...(error.code ? { code: error.code } : {}) }, error.statusCode ?? 400);
     } finally {
       if (request.body && !request.bodyUsed) await request.body.cancel();
     }
@@ -365,7 +365,7 @@ export class AutomationService {
       const expectedCsrf = request.headers.get(INTERNAL_HEADERS.csrf);
       const suppliedCsrf = request.headers.get("x-csrf-token");
       if (!expectedCsrf || !suppliedCsrf || expectedCsrf !== suppliedCsrf) {
-        fail("Invalid Control request token.", 403);
+        fail("Invalid Control request token; reload the page to refresh your session and retry.", 403, "invalid_csrf");
       }
     }
   }

@@ -85,7 +85,15 @@ async function request(url, options) {
     }
   }
   const data = await response.json();
-  if (!response.ok) throw new Error(data.message || `HTTP ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(data.message || `HTTP ${response.status}`);
+    error.code = data.code || null;
+    error.status = response.status;
+    if (response.status === 403 && data.code === "invalid_csrf") {
+      error.message = "Your Access session was renewed in another tab, so this page’s security token is stale. Your form edits are still in place: copy anything you need, then reload this page and submit again.";
+    }
+    throw error;
+  }
   return data;
 }
 

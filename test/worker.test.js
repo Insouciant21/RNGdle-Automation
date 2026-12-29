@@ -293,3 +293,73 @@ test("fetch() covers both bare /__admin and /__admin/* with Service Token JWT on
   }
   assert.deepEqual(seen.map((s) => [s.url, s.kind]), [["/__admin", "admin"], ["/__admin/status", "admin"]]);
 });
+
+test("P2 regression: remote JWKS fetch failures return 503 fail-closed through Worker entry (browser + admin), never 401", async () => {
+  const { generateKeyPair, exportJWK, SignJWT } = await import("jose");
+  const vm = await import("node:vm");
+  const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
+  const jwk = { ...await exportJWK(publicKey), kid: "worker-remote-jwks-key", alg: "RS256", use: "sig" };
+  const now = Math.floor(Date.now() / 1000);
+  const makeToken = (aud, extra = {}) => new SignJWT({ type: "app", ...extra })
+    .setProtectedHeader({ alg: "RS256", kid: "worker-remote-jwks-key" })
+    .setIssuer("https://insouciant21.cloudflareaccess.com")
+    .setAudience(aud)
+    .setSubject(extra.common_name ? "" : "user-123")
+    .setIssuedAt(now - 10)
+    .setExpirationTime(now + 3600)
+    .sign(privateKey);
+  const browserToken = await makeToken("prod-aud-test");
+  const adminToken = await makeToken("prod-admin-aud-test", { common_name: "cid.access" });
+
+  let doCalls = 0;
+  const env = {
+    ACCESS_AUD: "prod-aud-test",
+    ACCESS_ADMIN_AUD: "prod-admin-aud-test",
+    CONTROL_PUBLIC_URL: "https://rngdle.moeblue.top",
+    AUTOMATION: { getByName() { return { fetch: async () => { doCalls++; return new Response("{}"); } }; } },
+  };
+
+  const originalFetch = globalThis.fetch;
+  const scenarios = {
+    "cross-realm TypeError": async () => { throw vm.runInNewContext('new TypeError("fetch failed")'); },
+    "network cause ECONNRESET": async () => { const e = new Error("socket hang up"); e.cause = { code: "ECONNRESET" }; throw e; },
+    "JWKS HTTP 500": async () => new Response("Internal Server Error", { status: 500 }),
+    "JWKS HTTP 503": async () => new Response("Service Unavailable", { status: 503 }),
+    "JWKS bad JSON": async () => new Response("{broken", { status: 200, headers: { "content-type": "application/json" } }),
+  };
+  try {
+    for (const [label, impl] of Object.entries(scenarios)) {
+      globalThis.fetch = async (url, init) => {
+        if (String(url).includes("cloudflareaccess.com/cdn-cgi/access/certs")) return impl(url, init);
+        return originalFetch(url, init);
+      };
+      for (const [path, token, method] of [
+        ["/api/overview", browserToken, "GET"],
+        ["/__admin/status", adminToken, "GET"],
+      ]) {
+        // Unique kid suffix per scenario forces cache miss & refresh even if cache were warm.
+        const freshToken = await new SignJWT({ type: "app", ...(token === adminToken ? { common_name: "cid.access" } : {}) })
+          .setProtectedHeader({ alg: "RS256", kid: `kid-${label.replace(/\W+/g, "-")}` })
+          .setIssuer("https://insouciant21.cloudflareaccess.com")
+          .setAudience(token === adminToken ? "prod-admin-aud-test" : "prod-aud-test")
+          .setSubject(token === adminToken ? "" : "user-123")
+          .setIssuedAt(now - 10)
+          .setExpirationTime(now + 3600)
+          .sign(privateKey);
+        void token;
+        const res = await worker.fetch(new Request(`https://rngdle.moeblue.top${path}`, {
+          method,
+          headers: { "cf-access-jwt-assertion": freshToken },
+        }), env, {});
+        const body = await res.json();
+        assert.equal(res.status, 503, `${label} on ${path} must return 503, got ${res.status}: ${JSON.stringify(body)}`);
+        assert.equal(body.code, "jwks_unavailable", `${label} on ${path} code`);
+        assert.equal(res.headers.get("cache-control"), "no-store");
+      }
+      void browserToken;
+    }
+    assert.equal(doCalls, 0, "fail-closed requests must never reach the Durable Object");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

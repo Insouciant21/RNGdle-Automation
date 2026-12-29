@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { AutomationService } from "../src/cloud/service.js";
+import { INTERNAL_HEADERS } from "../src/access-auth.js";
 import { configToEnv } from "../src/cloud/config.js";
 import { AuthenticationRequiredError } from "../src/rngdle.js";
 import { MemoryStorage, fixtureConfig, bundle } from "./helpers/cloud-fixture.js";
@@ -153,4 +154,35 @@ test("Worker authentication links and email requests reject invalid input", asyn
   }
   assert.equal((await authorized("/api/email/send", { method: "POST", body: JSON.stringify({ date: "2000-01-01" }) })).status, 404);
   assert.deepEqual(sent, []);
+});
+
+test("CSRF mismatch returns 403 with code invalid_csrf (so client can show non-destructive stale-session recovery)", async () => {
+  const { request, authorized } = await setup();
+  // Wrong x-csrf-token relative to session's internal expected CSRF header.
+  const mismatch = await authorized("/api/settings", {
+    method: "PATCH",
+    headers: {
+      ...serviceBrowserHeaders({ method: "PATCH", origin: "https://control.example.com" }),
+      "x-csrf-token": "stale-csrf-token",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ POEM_ENABLED: false }),
+  });
+  assert.equal(mismatch.status, 403);
+  const body = await mismatch.json();
+  assert.equal(body.code, "invalid_csrf");
+
+  // Missing internal CSRF header is also rejected with code invalid_csrf.
+  const missingInternal = await request("/api/settings", {
+    method: "PATCH",
+    headers: {
+      [INTERNAL_HEADERS.kind]: "browser",
+      "x-csrf-token": "some-token",
+      Origin: "https://control.example.com",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ POEM_ENABLED: false }),
+  });
+  assert.equal(missingInternal.status, 403);
+  assert.equal((await missingInternal.json()).code, "invalid_csrf");
 });
