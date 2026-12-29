@@ -8,6 +8,7 @@ export const runtimeVars = {
   CONTROL_SESSION_DAYS: "7",
   LLM_MODEL: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
   LLM_MAX_ATTEMPTS: "3",
+  AI_GATEWAY_ID: "rngdle-automation",
 };
 
 function readLocalDevVars() {
@@ -58,7 +59,16 @@ export default defineConfig(({ mode, isPreview }) => {
       domains: ["rngdle.moeblue.top"],
       workersDev: false,
       previewUrls: false,
-      observability: { enabled: true },
+      observability: {
+        enabled: true,
+        issues: { enabled: true },
+        logs: {
+          enabled: true,
+          headSamplingRate: 1,
+          invocationLogs: true,
+          persist: true,
+        },
+      },
       limits: { cpuMs: 30000 },
       triggers: [triggers.scheduled({ schedule: "5 * * * *" })],
       env,

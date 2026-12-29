@@ -167,6 +167,10 @@ export function reconcileDayStateForSettings(state, previousConfig, nextConfig, 
   if (!nextConfig.poem.enabled && day.status === "poem_pending") {
     day.status = "email_pending";
     clearRetries();
+    delete day.failureStage;
+    delete day.firstFailureAt;
+    delete day.consecutiveFailures;
+    delete day.failureAlertAttemptedAt;
     // Proceed to result delivery shortly after (still a separate I/O stage,
     // never inside this storage transaction) and never past UTC midnight.
     day.nextEmailRetryAt = new Date(clampToday(now.getTime() + nextConfig.schedule.emailRetryMinutes * 60_000)).toISOString();

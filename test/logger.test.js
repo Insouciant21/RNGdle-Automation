@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { errorSummary, withLogSink, log } from "../src/logger.js";
+import { alertErrorSummary, errorSummary, withLogSink, log } from "../src/logger.js";
 
 test("errorSummary excludes multiline request details", () => {
   const error = new Error("request failed\nCall log:\n  - cookie: secret-session-token");
@@ -97,4 +97,29 @@ test("log routes levels to the matching console method and protects top-level me
   assert.deepEqual(seen.error[0].fields, { token: "[redacted]" });
   assert.equal(seen.error[0] instanceof Error, false);
   assert.equal(seen.error[0].stack, undefined);
+});
+
+test("alertErrorSummary strips tokens, URLs, cookies, and free-text bodies from upstream errors", () => {
+  const leaky = new Error("HTTP 401 unauthorized token=secret-token-value https://www.rngdle.com/auth?magic=abc123 cookie=cf_clearance%3Dxyz\nbody: private user data");
+  const summary = alertErrorSummary(leaky);
+  assert.equal(summary, "Upstream error (HTTP 401)");
+  assert.doesNotMatch(summary, /secret-token|magic=|cookie|private|https?:/);
+
+  const leakyCode = Object.assign(new Error("E_RECIPIENT_SUPPRESSED: user player@example.com with key SENTINEL-SECRET-VALUE-1234"), { code: "E_RECIPIENT_SUPPRESSED" });
+  assert.equal(alertErrorSummary(leakyCode), "Upstream error (E_RECIPIENT_SUPPRESSED)");
+
+  const arbitrary = new Error("ECONNRESET socket closed by https://internal-host.example/callback?session=tok123");
+  assert.equal(alertErrorSummary(arbitrary), "Error: unclassified error");
+
+  const customNamed = Object.assign(new Error("Bearer abcdefghijklmnop leaked"), { name: "InferenceUpstreamError" });
+  assert.equal(alertErrorSummary(customNamed), "InferenceUpstreamError: unclassified error");
+});
+
+test("alertErrorSummary preserves known application-owned error messages and statuses", () => {
+  assert.equal(alertErrorSummary(new Error("LLM request failed (HTTP 503); check model ID and Workers AI availability")),
+    "LLM request failed (HTTP 503); check model ID and Workers AI availability");
+  assert.equal(alertErrorSummary(new Error("RNGdle /api/home returned HTTP 502")), "RNGdle /api/home returned HTTP 502");
+  assert.equal(alertErrorSummary(new Error("Poem must contain between 1 and 10 tiles (including punctuation)")),
+    "Poem must contain between 1 and 10 tiles (including punctuation)");
+  assert.equal(alertErrorSummary("plain string with secret"), "Unclassified error");
 });

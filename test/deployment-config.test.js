@@ -31,6 +31,17 @@ function expectedResourceEnv() {
   };
 }
 
+const expectedObservability = {
+  enabled: true,
+  issues: { enabled: true },
+  logs: {
+    enabled: true,
+    headSamplingRate: 1,
+    invocationLogs: true,
+    persist: true,
+  },
+};
+
 function validWorkerConfig() {
   return {
     name: "rngdle-automation",
@@ -40,7 +51,7 @@ function validWorkerConfig() {
     workersDev: false,
     previewUrls: false,
     limits: { cpuMs: 30000 },
-    observability: { enabled: true },
+    observability: structuredClone(expectedObservability),
     triggers: [{ type: "scheduled", schedule: "5 * * * *" }],
     env: {
       ...expectedResourceEnv(),
@@ -62,11 +73,13 @@ test("cloudflare.config.ts declares committed production vars, domains, and reso
   assert.deepEqual(worker.triggers, [{ type: "scheduled", schedule: "5 * * * *" }]);
   assert.deepEqual(worker.exports, { Automation: { type: "durable-object", storage: "sqlite" } });
   assert.equal(worker.unsafe, undefined);
+  assert.deepEqual(worker.observability, expectedObservability);
   assert.deepEqual(worker.env, validWorkerConfig().env);
   for (const [name, expected] of Object.entries(expectedResourceEnv())) {
     assert.deepEqual(worker.env[name], expected, `resource binding ${name} must match its committed settings`);
   }
   assert.deepEqual(Object.keys(runtimeVars).sort(), [
+    "AI_GATEWAY_ID",
     "CONTROL_PUBLIC_URL",
     "CONTROL_SESSION_DAYS",
     "LLM_MAX_ATTEMPTS",
@@ -204,6 +217,13 @@ test("verifyBuildOutput accepts the committed configuration and rejects drift or
     (config) => { config.compatibilityFlags = []; },
     (config) => { config.limits = { cpuMs: 1000 }; },
     (config) => { config.observability = { enabled: false }; },
+    (config) => { config.observability.logs.headSamplingRate = 0.05; },
+    (config) => { config.observability.logs.invocationLogs = false; },
+    (config) => { config.observability.logs.persist = false; },
+    (config) => { config.observability.issues.enabled = false; },
+    (config) => { delete config.observability.logs; },
+    (config) => { config.env.AI_GATEWAY_ID.value = "other-gateway"; },
+    (config) => { delete config.env.AI_GATEWAY_ID; },
     (config) => { config.exports.Automation.storage = "legacy"; },
     (config) => { config.exports.Extra = { type: "durable-object", storage: "sqlite" }; },
     // Local overrides must never pass even though they are strings.

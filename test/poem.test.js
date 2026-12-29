@@ -39,7 +39,7 @@ test("Workers AI binding receives strict JSON schemas, reasoning_effort and Abor
       return completion(reviewing ? approvedReview : { words: ["mountains", "rise"] });
     },
   };
-  const result = await generatePoem({ llm: { ...config.llm, ai } }, bank);
+  const result = await generatePoem({ llm: { ...config.llm, gatewayId: "rngdle-automation", ai } }, bank);
   assert.equal(result.text, "mountains rise");
   assert.equal(result.model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
   assert.equal(calls.length, 2);
@@ -51,6 +51,8 @@ test("Workers AI binding receives strict JSON schemas, reasoning_effort and Abor
     assert.equal(call.inputs.max_completion_tokens, 16384);
     assert.equal(call.inputs.reasoning_effort, "max");
     assert.equal(call.options.signal instanceof AbortSignal, true);
+    assert.deepEqual(call.options.tags, ["rngdle-poem"]);
+    assert.deepEqual(call.options.gateway, { id: "rngdle-automation", skipCache: true });
   }
   assert.deepEqual(calls[0].inputs.response_format.json_schema.schema.required, ["words"]);
   assert.deepEqual(calls[1].inputs.response_format.json_schema.schema.required.sort(), ["coherentImage", "meaning", "naturalEnglish", "problems", "understandable"]);
@@ -62,6 +64,9 @@ test("Workers AI binding receives strict JSON schemas, reasoning_effort and Abor
 
   await generatePoem({ llm: { ...config.llm, model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", ai } }, bank);
   assert.equal(calls.at(-2).inputs.reasoning_effort, undefined);
+
+  // Without gatewayId (e.g. local unit fixtures) no gateway option is passed.
+  assert.equal(calls.at(-2).options.gateway, undefined);
 });
 
 test("non-choice responses only fall back when choices array is absent, never masking truncation", async () => {

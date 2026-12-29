@@ -80,6 +80,7 @@ export function normalizeConfig(raw) {
     },
     llm: {
       model: requiredString(raw.llm?.model ?? "@cf/deepseek-ai/deepseek-v4.1-flash-1214", "llm.model"),
+      gatewayId: optionalString(raw.llm?.gatewayId),
       timeoutMs: 120_000,
       maxTokens: positiveInteger(raw.llm?.maxTokens ?? 16_384, "llm.maxTokens"),
       maxAttempts: positiveInteger(raw.llm?.maxAttempts ?? 3, "llm.maxAttempts"),

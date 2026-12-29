@@ -17,7 +17,7 @@ Astro 控制台与 Cloudflare Workers 每日自动化服务。每天在 UTC `01:
 - 登录失效时暂停任务并提示重新认证，支持控制台手动提交 magic link 或通过 Cloudflare Email Routing（Outlook 规则转发）自动解析续期（仅在当前会话确实失效时才消费链接，避免抢占本人浏览器登录）
 - 结构化 JSON 日志输出至 Workers Observability，并在登录入口配置边缘 Rate Limiting 绑定（`LOGIN_RATE_LIMITER`）
 - 回赞：轮询新的 `heart_received` 通知，为对方最近 7 天内的 roll 回点一次心；首启建立基线（内置默认开启，可通过 `RETURN_LIKES_ENABLED` 关闭）
-- 使用 Cloudflare Workers AI 原生 `AI` 绑定作诗（无需任何模型 API Key）：生成后先经词块/变体严格校验，再由独立上下文的模型审稿把关
+- 使用 Cloudflare Workers AI 原生 `AI` 绑定经 AI Gateway（`rngdle-automation`）作诗（无需任何模型 API Key）：关闭响应缓存、开启 Gateway 可观测性，生成后先经词块/变体严格校验，再由独立上下文的模型审稿把关
 - 成就与称号：只读拉取 `GET /api/users/<displayName>/achievements`，在日报邮件与 Control `Overview` 卡片展示当前佩戴称号、今日新解锁成就（排除 `backfill` 历史补发）、诗歌累计与连续天数进度（零 Workers AI 消耗）
 
 ## 本地开发
@@ -48,9 +48,10 @@ mise run build
 - 已完成日期直接跳过；已有 roll 或诗歌会复用，不重复生成或提交
 - 成就快照在工作流发邮件前只读拉取一次并写入当日 `state.days[date].achievements`，邮件重试复用同一份快照；拉取失败或超时（最多 10 秒）只记录日志、不阻塞日报发送。Control `Overview` 的成就区块可点击 `Refresh`（`POST /api/achievements/refresh`）手动刷新当天或所选日期的快照，该操作只更新本地快照、不重发邮件也不触发 roll/作诗
 - 回赞生产默认开启，每 60 分钟检查一次，每天最多 10 次；同一用户的多个通知只回赞一次，已有自己的心或 roll 过旧时跳过
-- 4 个部署普通变量（`CONTROL_PUBLIC_URL`、`CONTROL_SESSION_DAYS`、`LLM_MODEL`、`LLM_MAX_ATTEMPTS`）在 `cloudflare.config.ts` 声明并随部署同步；其余 10 个运行参数存储在 Durable Object SQLite 中，直接在 Control `Settings` 页面修改并立即生效；敏感凭证由 Workers Secrets 提供
+- 5 个部署普通变量（`CONTROL_PUBLIC_URL`、`CONTROL_SESSION_DAYS`、`LLM_MODEL`、`LLM_MAX_ATTEMPTS`、`AI_GATEWAY_ID`）在 `cloudflare.config.ts` 声明并随部署同步；其余 10 个运行参数存储在 Durable Object SQLite 中，直接在 Control `Settings` 页面修改并立即生效；敏感凭证由 Workers Secrets 提供
 - Control Session 使用 Secure、HttpOnly Cookie，写操作要求同源和 CSRF Token
 - 邮件结果不确定时不盲目重发：调用邮件发送绑定前先持久化 `deliveryState: "sending"`。明确被邮件服务拒绝（非超时、非连接/服务中断）的错误按邮件重试间隔正常重试；超时、连接重置、DO 实例中断，或下次执行发现上次残留的 `sending` 状态且已无活跃执行权时，状态转为 `delivery_unknown`（Overview 显示 `Check email delivery` / `Unconfirmed — verify before resending`）并**停止自动重发**，由人工核对后手动发送；系统不承诺严格一次投递
+- 失败告警双通道：平台侧 Cloudflare Observability Threshold Monitor 监听结构化日志 `event = "workflow_stage_failed"`；代码侧对同一阶段连续失败达到 **≥2 次且首次失败距今 ≥30 分钟** 时发送一次去重纯文本告警邮件到 `MAIL_TO`（`failureAlertAttemptedAt` 在调用邮件绑定前原子落库，同一连续失败段最多一封）。阶段成功/进入下一阶段、`auth_required`、`delivery_unknown`、跨 UTC 日或在 Settings 中由 `poem_pending` 切到 `email_pending` 时重置连续失败计数与去重标记；`workflow_auth_required`（走既有登录失效通知）与 `workflow_delivery_unknown`（停止自动重发）分别以 `retryable: false` 记录独立事件，不计入 `workflow_stage_failed`
 
 
 ### Cloudflare Access Service Token（管理 CLI 过渡支持）
@@ -98,14 +99,14 @@ pnpm exec cf durable-objects export \
 
 项目仅支持 Cloudflare Workers。仓库已迁移到 Cloudflare 官方 `cf` CLI 与声明式配置 `cloudflare.config.ts`（配合 `@cloudflare/vite-plugin` 生成标准 Build Output），不再依赖 `wrangler`，并遵循 Cloudflare 官方配置最佳实践：
 
-- **普通变量与域名单一事实来源（入库）**：只有 4 个部署参数留在 `cloudflare.config.ts` 的 `runtimeVars`（`CONTROL_PUBLIC_URL`、`CONTROL_SESSION_DAYS`、`LLM_MODEL`、`LLM_MAX_ATTEMPTS`），连同 `domains`（`rngdle.moeblue.top`）、`workersDev: false`、`previewUrls: false` 以及 `send_email`（含 `allowedSenderAddresses`）、`ratelimits`、Cron `triggers`、Durable Object 绑定与声明式 `exports`、`observability`、`limits` 全部声明在代码中并随部署同步。不使用 `keep_vars` 或 `unsafe` 元数据，下次 `cf deploy` 会把已从 `runtimeVars` 移除的旧 `plain_text` 变量从线上 Worker 删除。
+- **普通变量与域名单一事实来源（入库）**：只有 5 个部署参数留在 `cloudflare.config.ts` 的 `runtimeVars`（`CONTROL_PUBLIC_URL`、`CONTROL_SESSION_DAYS`、`LLM_MODEL`、`LLM_MAX_ATTEMPTS`、`AI_GATEWAY_ID`），连同 `domains`（`rngdle.moeblue.top`）、`workersDev: false`、`previewUrls: false` 以及 `send_email`（含 `allowedSenderAddresses`）、`ratelimits`、Cron `triggers`、Durable Object 绑定与声明式 `exports`、`observability`、`limits` 全部声明在代码中并随部署同步。不使用 `keep_vars` 或 `unsafe` 元数据，下次 `cf deploy` 会把已从 `runtimeVars` 移除的旧 `plain_text` 变量从线上 Worker 删除。
 - **10 个运行参数存 DO 并支持 Control 实时修改**：`POEM_ENABLED`、`POEM_RETRY_MINUTES`、`LLM_THINKING`、`LLM_MAX_TOKENS`、`RETRY_MINUTES`、`EMAIL_RETRY_MINUTES`、`RETURN_LIKES_ENABLED`、`RETURN_LIKES_POLL_MINUTES`、`RETURN_LIKES_MAX_PER_DAY`、`RETURN_LIKES_LOOKBACK_DAYS` 不再作为 Worker `plain_text` 绑定存在，其值通过 Control 的 `Settings` 页面读写，保存在 Durable Object SQLite 的 `settings_overrides` 键中（接口为 `GET /api/settings` 与 `PATCH /api/settings`，受登录会话与 CSRF 保护）。优先级为 **DO `settings_overrides` 覆盖值 > `env` 变量（如本地 `.dev.vars`）> `src/config.js` 内置默认值**；DO 覆盖在每次正常部署后保持不变。保存时服务端会先完整校验（未知字段含传 `null` 的未知键一律 400、越界值、错误类型整批拒绝）再落库，并在同一事务中协调当前 UTC 日期的未完成任务阶段/重试时间后重算 Alarm：当天关闭诗歌会把尚未进入邮件阶段的 `poem_pending` 推进到 `email_pending` 并保证截止时间不跨 UTC 午夜；已进入 `email_pending` 的当天任务不会因重新开启诗歌而退回模型生成阶段（避免模型失败阻塞邮件投递，开关对后续阶段/次日生效）。在 Settings 页将某字段重置（传 `null`）即可删除该项覆盖。Settings 落库与当天状态协调在同一个 `transactionSync` 中完成，保存操作不进入外部副作用串行队列；已进入 `delivery_unknown` 的日期不会被 Settings 协调改回自动重发。
 - **Secrets 不入库、默认保留**：`RNGDLE_EMAIL`、`MAIL_FROM`、`MAIL_TO`、`CONTROL_PASSWORD`、`ADMIN_TOKEN` 以及可选的 `INBOUND_AUTH_TO` / `INBOUND_AUTH_FROM` 均不写入 `cloudflare.config.ts` 的 `env`，而是使用 Cloudflare Secrets。`cf deploy` 原生默认保留已有 Secrets，因此正常部署不会覆盖或删除线上任何 Secret。管理 Secret 使用 `pnpm exec cf workers secrets update <NAME> --worker rngdle-automation` 或 `mise run cloudflare secrets`（后者通过 `cf workers secrets bulk-edit` 从权限 `0600` 的临时文件上传）。
 - **本地开发隔离**：本地开发将 `.dev.vars.example` 复制为 `.dev.vars`（不提交）。`cloudflare.config.ts` 只在 `!isPreview && mode === "development" && NODE_ENV !== "production"`（即 `astro dev`）时把 `.dev.vars` 合并为本地绑定，方便用本地 URL 或开关调试；`astro build`、`cf build`、`cf deploy` 和预览都使用 `runtimeVars` 的入库值，不会把本地 `.dev.vars` 烧进部署产物。`astro.config.mjs` 的 `remoteBindings` 也只在 `astro dev` 开启：构建预渲染、preview 测试与 `cf build` 完全不连接远端 Workers AI、不要求 Cloudflare 凭证。仓库根目录遗留的 `.env` 不参与 Worker 绑定加载。
 - **声明式 Durable Object `exports` 单向说明**：按 Cloudflare 官方规则，从 `migrations` 迁到 `exports` 不迁移也不删除已有数据（现有 SQLite namespace 原样保留），但首次用 `exports` 部署后，后续部署就不能再退回旧式 `migrations` 配置。
 - **入站 Email Routing 规则留在控制台管理**：`INBOUND_AUTH_TO` 按可选 Secret 管理，不写入公开的 `cloudflare.config.ts`（不使用 `triggers.email` 声明地址），既避免把私人收信地址提交进公开仓库，也避免声明式规则协调（reconcile）在删除/接管冲突时中断部署。对应收件地址到本 Worker 的 `Send to a Worker` 规则请在 Cloudflare `Email Service > Email Routing` 中维护。
 - **结构化对象日志**：`src/logger.js` 对脱敏后的 `{ timestamp, level, message, fields }` 对象直接调用对应的 `console.log` / `console.warn` / `console.error`（不拼接原始 Error 堆栈，避免未脱敏细节外泄），便于 Workers Logs 索引字段；DO SQLite 的 `logs` 表和 Control `Logs` 页结构完全不变。因此本地开发/预览的终端 stdout 会显示 Node 风格的对象格式而非逐行 JSON。
-- **显式重构建部署**：`pnpm run deploy` / `mise run deploy` 先执行 `pnpm exec cf build`，以生产模式（`mode: "production", isPreview: false`）评估 `cloudflare.config.ts` 并与 `.cloudflare/output/v1/workers/default/worker.config.json` 深比较（`env` 全量键与值、`text` 变量必须严格等于 `runtimeVars`、`EMAIL`/`LOGIN_RATE_LIMITER`/`AUTOMATION`/`AI`/`ASSETS` 资源绑定属性、`domains`、`triggers`、`compatibilityDate`/`compatibilityFlags`、`limits`、`observability`、DO `exports`），并拒绝 `unsafe`、顶层 `secrets` 以及任何 `secret`/`secret_text` 绑定，确认无本地变量或 Secret 混入后再用 `cf deploy --prebuilt` 部署刚生成的 Build Output。修改 `runtimeVars` 的值后无需改动部署脚本；新增或删除变量键时同步更新 `runtimeVars` 即可。传 `--dry-run`（`pnpm run deploy -- --dry-run`）可完整跑完构建与校验、只干跑上传而不发布。
+- **显式重构建部署**：`pnpm run deploy` / `mise run deploy` 先执行 `pnpm exec cf build`，以生产模式（`mode: "production", isPreview: false`）评估 `cloudflare.config.ts` 并与 `.cloudflare/output/v1/workers/default/worker.config.json` 深比较（`env` 全量键与值、`text` 变量必须严格等于 `runtimeVars`、`EMAIL`/`LOGIN_RATE_LIMITER`/`AUTOMATION`/`AI`/`ASSETS` 资源绑定属性、`domains`、`triggers`、`compatibilityDate`/`compatibilityFlags`、`limits`、`observability`（含 `logs.headSamplingRate=1`、`invocationLogs=true`、`persist=true`、`issues.enabled=true`）、DO `exports`），并拒绝 `unsafe`、顶层 `secrets` 以及任何 `secret`/`secret_text` 绑定，确认无本地变量或 Secret 混入后再用 `cf deploy --prebuilt` 部署刚生成的 Build Output。修改 `runtimeVars` 的值后无需改动部署脚本；新增或删除变量键时同步更新 `runtimeVars` 即可。传 `--dry-run`（`pnpm run deploy -- --dry-run`）可完整跑完构建与校验、只干跑上传而不发布。
 
 | 变量 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
@@ -113,6 +114,7 @@ pnpm exec cf durable-objects export \
 | `CONTROL_SESSION_DAYS` | var | `7` | 登录会话天数（留在 `runtimeVars`） |
 | `LLM_MODEL` | var | `@cf/deepseek-ai/deepseek-v4.1-flash-1214` | Workers AI 模型 ID（留在 `runtimeVars`，必须以 `@cf/` 开头） |
 | `LLM_MAX_ATTEMPTS` | var | `3` | 每次阶段内生成+审稿轮数上限（1–5，留在 `runtimeVars`） |
+| `AI_GATEWAY_ID` | var | `rngdle-automation` | Workers AI 经由此 AI Gateway 路由（`gateway: { id, skipCache: true }`），留在 `runtimeVars` |
 | `RNGDLE_EMAIL` | Secret | 必填 | RNGdle 账号邮箱 |
 | `MAIL_FROM` | Secret | 必填 | Cloudflare Email Sending 已 onboard 域名下的发件地址 |
 | `MAIL_TO` | Secret | 必填 | 结果邮件收件人，可用逗号分隔多个地址 |
@@ -128,7 +130,48 @@ pnpm exec cf durable-objects export \
 
 作诗使用 `cloudflare.config.ts` 中名为 `AI` 的 Workers AI 绑定（`bindings.ai()`），直接以 Worker 身份调用 Cloudflare 托管模型，不走外部 OpenAI 兼容 HTTP 接口，因此不需要 `LLM_API_KEY` 或 `LLM_ENDPOINT`（这两类旧环境变量即使存在也会被忽略，不会进入运行配置）。模型通过流式调用（只拼接 `delta.content` 正文、忽略推理 token）并设置 **120 秒请求超时**，避免高推理档位（`max`）长思考撞 60 秒网关无响应超时。本地开发默认 `.dev.vars` 中 `POEM_ENABLED=false`；若本地开启 `POEM_ENABLED=true`，`astro dev` 会通过 `dev: { remote: true }` 调用远端 Workers AI 进行推理（受本机 `cf auth login` 凭证与账号配额约束），而构建产物和预览测试不会携带本地变量。模型输出强制使用 `json_schema`（`strict: true`），并继续使用本地词块/变体匹配与独立上下文审稿双重校验。
 
-本地使用 `mise run cloudflare init <url>` 从 `.dev.vars` 和本地默认值生成 `data/cloudflare-config.json` 与 `data/cloudflare-secrets.json`；`mise run cloudflare secrets` **默认读取 `data/cloudflare-config.json`**，结合本地 `.dev.vars` 中的 `CONTROL_PASSWORD`（缺省回退到已有 `data/cloudflare-secrets.json`）和管理凭证中的 `ADMIN_TOKEN` 重新生成并覆盖 `data/cloudflare-secrets.json`，再通过 `cf workers secrets bulk-edit` 只上传其中的 Secret（普通变量和未包含的其他 Secret 保持不变；直接手改 `data/cloudflare-secrets.json` 里的邮箱等配置不会生效，因为它们会被输入配置覆盖）。日常修改单个 Secret 推荐直接用 `cf workers secrets update <NAME> --worker rngdle-automation`；修改 4 个部署变量请编辑 `cloudflare.config.ts` 后重新部署，其余 10 个运行参数直接在 Control `Settings` 页面修改。
+本地使用 `mise run cloudflare init <url>` 从 `.dev.vars` 和本地默认值生成 `data/cloudflare-config.json` 与 `data/cloudflare-secrets.json`；`mise run cloudflare secrets` **默认读取 `data/cloudflare-config.json`**，结合本地 `.dev.vars` 中的 `CONTROL_PASSWORD`（缺省回退到已有 `data/cloudflare-secrets.json`）和管理凭证中的 `ADMIN_TOKEN` 重新生成并覆盖 `data/cloudflare-secrets.json`，再通过 `cf workers secrets bulk-edit` 只上传其中的 Secret（普通变量和未包含的其他 Secret 保持不变；直接手改 `data/cloudflare-secrets.json` 里的邮箱等配置不会生效，因为它们会被输入配置覆盖）。日常修改单个 Secret 推荐直接用 `cf workers secrets update <NAME> --worker rngdle-automation`；修改 5 个部署变量请编辑 `cloudflare.config.ts` 后重新部署，其余 10 个运行参数直接在 Control `Settings` 页面修改。
+
+### Observability、AI Gateway 与失败告警 Monitor
+
+- **Workers Observability**：`cloudflare.config.ts` 声明 `observability: { enabled: true, issues: { enabled: true }, logs: { enabled: true, headSamplingRate: 1, invocationLogs: true, persist: true } }`（不开 traces，避免额外采样成本）。部署脚本会拒绝采样率、`invocationLogs` 或 `issues` 被改动的构建产物。工作流失败会输出带 `fields.event`、`fields.retryable`、`fields.stage`、`fields.consecutiveFailures` 的结构化 JSON 日志：
+  - `workflow_stage_failed`（`retryable: true`）：可自动重试的阶段失败（roll / poem / 明确被拒的 email 发送）。
+  - `workflow_auth_required`（`retryable: false`）：会话失效，走既有登录失效通知邮件。
+  - `workflow_delivery_unknown`（`retryable: false`）：投递结果不确定，停止自动重发，需人工核对。
+- **AI Gateway**：网关在 Cloudflare 账户中预先创建一次（名称 `rngdle-automation`）。建议在 Dashboard `AI > AI Gateway` 创建并开启 `Authenticated Gateway`（开启后不可关闭）、关闭缓存（或将缓存 TTL 设为 0）、关闭请求内容日志（`Collect Logs` 关闭以避免记录完整提示词/模型输出），Workers AI 计费保持默认后付费（`workers_ai_billing_mode: "postpaid"`）。也可通过 `cf` 创建/核对：
+
+  ```sh
+  pnpm exec cf ai-gateway gateways create --body '{"id":"rngdle-automation","cache_ttl":0,"collect_logs":false,"rate_limiting":{"enabled":false},"authentication":true,"workers_ai_billing_mode":"postpaid"}'
+  ```
+
+  Worker 通过 `env.AI.run(model, input, { signal, tags, gateway: { id: config.llm.gatewayId, skipCache: true } })` 调用：绑定调用在同一 Cloudflare 账户内已预认证，**不需要**额外配置 `cf-aig-authorization` 或 Gateway Token。`skipCache: true` 与 `cache_ttl: 0` 双保险关闭缓存。
+
+- **Threshold Monitor（首次部署本 PR 后配置一次）**：`workflow_stage_failed` 告警使用账户级自定义分析阈值 Monitor（`alert_type: "custom_analytics"`，数据源 `sql_api`，15 分钟窗口内计数 > 0 触发，10 分钟检查一次），通知渠道为账户已验证的目的地邮箱。邮箱地址属于私人信息，**不要写入仓库**；从账户通知目的地读取或用占位符 `<ALERT_EMAIL>` 代入：
+
+  ```sh
+  # 1. 查询账户已启用且可用的邮件通知目的地（取 mechanisms.email[].id，即邮箱地址字符串，勿提交到仓库）
+  pnpm exec cf alerting destinations eligible get
+
+  # 2. 创建 Monitor（将 <ACCOUNT_ID> 与 <ALERT_EMAIL> 替换为实际值；后者切勿提交到仓库）
+  pnpm exec cf alerting policies create --body '{
+    "name": "RNGdle workflow stage failing",
+    "description": "Triggers when rngdle-automation logs a retryable workflow_stage_failed event in a 15-minute window.",
+    "enabled": true,
+    "alert_type": "custom_analytics",
+    "filters": {
+      "source": ["sql_api"],
+      "selectors": ["SELECT COUNT(*) AS value FROM logs.workersLogs WHERE accountTag = '\''<ACCOUNT_ID>'\'' AND scriptName = '\''rngdle-automation'\'' AND timestamp >= NOW() - INTERVAL '\''15'\'' MINUTE AND attributes['\''fields.event'\''] = '\''workflow_stage_failed'\''"],
+      "alert_trigger_preferences": ["threshold"],
+      "alert_trigger_preferences_operator": [">"],
+      "alert_trigger_preferences_value": ["0"],
+      "alert_trigger_preferences_short_window": ["15m"],
+      "execution_interval": ["10m"]
+    },
+    "mechanisms": { "email": [{ "id": "<ALERT_EMAIL>" }] }
+  }'
+  ```
+
+  创建后用 `pnpm exec cf alerting policies list` 核对 `filters.selectors` 是否被服务端原样保存；若平台不支持该 SQL 编码，可在 Dashboard `Observability > Alerts > Monitors` 以相同 SQL 条件一次性创建 Threshold Monitor。代码侧去重邮件兜底不依赖 Monitor 是否已配置，始终生效。
 
 Cloudflare Workers Builds 的构建命令可设为 `pnpm run ci:build`（或 `pnpm run build`），部署命令设为 `pnpm run deploy`。云端使用 Cloudflare 原生工具链与自动依赖安装，Node.js 和 pnpm 版本分别读取 `.node-version` 与 `package.json` 的 `packageManager`。若云端构建环境存在 `.dev.vars`（正常不会存在），`scripts/deploy.mjs` 的 `verifyBuildOutput` 会拦截 `runtimeVars` 之外的任何普通变量（包括这 10 个 DO 托管参数）混入构建产物。
 
