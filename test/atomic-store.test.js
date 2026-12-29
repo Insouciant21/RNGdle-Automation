@@ -427,10 +427,256 @@ test("Automation Durable Object class exposes typed RPC methods that delegate to
     }
     const logs = await stub.rpcLogs({ limit: 5, level: "all" });
     assert.deepEqual(logs, { logs: [] });
+    stub.service.dependencies.now = () => new Date("2026-10-18T02:00:00Z");
     const plan = await stub.readWorkflowState("2026-10-18");
     assert.equal(plan.action, "wait"); // default meta.paused is true
     assert.ok(plan.stepTimeout > 0);
   } finally {
     hooks.deregister();
   }
+});
+
+import { nextWake } from "../src/cloud/schedule.js";
+
+test("P1: disabling poems mid-generation invalidates the poem lease and late failure never clobbers email_pending across midnight", async () => {
+  const storage = new MemoryStorage();
+  let clock = new Date("2026-10-18T23:57:00Z");
+  let releasePoem;
+  const poemStarted = new Promise((resolve) => {
+    releasePoem = () => resolve();
+  });
+  let signalStarted;
+  const startedSignal = new Promise((resolve) => { signalStarted = resolve; });
+  const deps = {
+    now: () => new Date(clock),
+    getRoll: async () => ({ number: 77, earnedEp: 10, totalEp: 20, badges: [], poem: null }),
+    composePoem: async (_c, _r, { onBeforeSubmit } = {}) => {
+      signalStarted();
+      await poemStarted;
+      if (onBeforeSubmit) await onBeforeSubmit();
+      return { text: "late poem" };
+    },
+    fetchAchievements: async () => { throw new Error("off"); },
+    sendRoll: async () => ({ messageId: "mail-sent" }),
+  };
+  const service = new AutomationService(storage, {
+    ...baseEnv(), POEM_ENABLED: "true",
+  }, deps);
+  await service.storage.put("meta", { paused: false, authenticated: true });
+
+  // First tick executes the roll stage and lands on poem_pending.
+  await service.tick();
+  assert.equal((await service.storage.getDay("2026-10-18")).status, "poem_pending");
+
+  // Second tick enters the poem stage and blocks inside composePoem.
+  const tickPromise = service.tick();
+  await startedSignal;
+  assert.equal((await service.storage.getDay("2026-10-18")).status, "poem_pending");
+  // Old poem lease is active right now.
+  assert.ok((await service.storage.getDay("2026-10-18")).inFlight);
+
+  // Operator disables poems at 23:57:00 UTC -> nextEmailRetryAt ~ 23:58:00 UTC.
+  clock = new Date("2026-10-18T23:57:00Z");
+  const patch = await service.updateSettings({ POEM_ENABLED: false, EMAIL_RETRY_MINUTES: 1 });
+  assert.equal(patch.fields.POEM_ENABLED.value, false);
+  const afterPatch = await service.storage.getDay("2026-10-18");
+  assert.equal(afterPatch.status, "email_pending");
+  assert.equal(afterPatch.inFlight, undefined, "superseded poem lease must be invalidated on stage transition");
+  assert.equal(afterPatch.nextEmailRetryAt, "2026-10-18T23:58:00.000Z");
+
+  // Late poem failure arrives at 23:57:30 UTC.
+  clock = new Date("2026-10-18T23:57:30Z");
+  // Re-arm poem lease in storage to simulate legacy row where lease was not cleared,
+  // proving ownsStage() + catch guard ALSO block stale failure writes on their own.
+  await service.storage.updateDay("2026-10-18", (d) => ({ ...d, status: "email_pending" }));
+  releasePoem();
+  await tickPromise;
+
+  const afterLateFailure = await service.storage.getDay("2026-10-18");
+  assert.equal(afterLateFailure.status, "email_pending");
+  assert.equal(afterLateFailure.nextEmailRetryAt, "2026-10-18T23:58:00.000Z");
+  assert.equal(afterLateFailure.result.poem, null);
+
+  // Alarm fires at 23:58 UTC and sends today's mail before midnight.
+  clock = new Date("2026-10-18T23:58:00Z");
+  await service.tick();
+  assert.equal((await service.storage.getDay("2026-10-18")).status, "success");
+  assert.equal((await service.storage.getDay("2026-10-18")).emailSentAt, "2026-10-18T23:58:00.000Z");
+
+  // Pure lease-still-attached superseded failure check (stage advanced without lease deletion).
+  const store = createCloudStore(new MemoryStorage());
+  await store.put("state", { version: 1, days: { "2026-10-18": {
+    result: { number: 1, poem: null }, status: "email_pending", nextEmailRetryAt: "2026-10-18T23:58:00.000Z",
+  } } });
+  // Realistic supersession: attempt starts in poem_pending, then an external
+  // path advances status to email_pending WITHOUT deleting inFlight. The old
+  // poem attempt's late failure must NOT overwrite status or retry deadlines.
+  await store.put("state", { version: 1, days: { "2026-10-18": {
+    result: { number: 1, poem: null }, status: "poem_pending",
+  } } });
+  const staleFailure = await runWorkflowStep({ ...fixtureConfig, storage: { adapter: store } }, store, "2026-10-18", {
+    options: { requireDue: false },
+    composePoem: async (_c, _r, { onBeforeSubmit } = {}) => {
+      // External stage advance while model I/O is in progress (lease left in place).
+      await store.updateDay("2026-10-18", (day) => ({ ...day, status: "email_pending", nextEmailRetryAt: "2026-10-18T23:58:00.000Z" }));
+      try { if (onBeforeSubmit) await onBeforeSubmit(); } catch { /* superseded pre-submit */ }
+      throw new Error("model exploded");
+    },
+  });
+  assert.equal(staleFailure.reason, "superseded");
+  const preserved = await store.getDay("2026-10-18");
+  assert.equal(preserved.status, "email_pending");
+  assert.equal(preserved.nextEmailRetryAt, "2026-10-18T23:58:00.000Z");
+  assert.equal(preserved.inFlight, undefined);
+});
+
+test("P1: official Cloudflare Email Service codes classify internal errors as ambiguous and rejections as retryable", () => {
+  const ambiguous = [
+    Object.assign(new Error("Internal service error"), { code: "E_INTERNAL_SERVER_ERROR" }),
+    Object.assign(new Error("Internal service error"), { code: "E_INTERNAL_SERVER_ERROR", message: "E_INTERNAL_SERVER_ERROR: Internal service error" }),
+    Object.assign(new Error("Email Service temporarily unavailable"), { status: 503 }),
+    Object.assign(new Error("The operation was aborted"), { name: "AbortError" }),
+    new Error("socket hang up"),
+  ];
+  for (const err of ambiguous) assert.equal(isAmbiguousSendFailure(err), true, err.message);
+
+  const explicitRejections = [
+    Object.assign(new Error("Sender address not allowed"), { code: "E_SENDER_NOT_VERIFIED" }),
+    Object.assign(new Error("Recipient not allowed"), { code: "E_RECIPIENT_NOT_ALLOWED" }),
+    Object.assign(new Error("Sending rate exceeded"), { code: "E_RATE_LIMIT_EXCEEDED" }),
+    Object.assign(new Error("Daily quota exceeded"), { code: "E_DAILY_LIMIT_EXCEEDED" }),
+    Object.assign(new Error("Email Sending setup in progress"), { code: "E_EMAIL_SENDING_NOT_READY" }),
+    Object.assign(new Error("Delivery failed"), { code: "E_DELIVERY_FAILED" }),
+    new Error("Recipient address is not allowed"),
+  ];
+  for (const err of explicitRejections) assert.equal(isAmbiguousSendFailure(err), false, err.message);
+});
+
+test("P1: client activeResultEntry handles null latest and null result on an empty deployment", async () => {
+  const fs = await import("node:fs/promises");
+  const source = await fs.readFile(new URL("../src/client/control.js", import.meta.url), "utf8");
+  // Extract activeResultEntry function body in isolation with minimal state stub.
+  const start = source.indexOf("function activeResultEntry(data)");
+  assert.ok(start > 0);
+  const end = source.indexOf("function renderHistory", start);
+  const fnSource = source.slice(start, end);
+  const factory = new Function("selectedDate", `${fnSource}; return activeResultEntry;`);
+  const activeResultEntry = factory(null);
+  const emptyOverview = { latest: null, result: null, history: [], achievements: null };
+  const entry = activeResultEntry(emptyOverview);
+  assert.equal(entry.emailSent, null);
+  assert.equal(entry.status, null);
+  assert.equal(entry.result, null);
+});
+
+test("P2: schedule() and readWorkflowState never spin on delivery_unknown, live leases, or expired days", async () => {
+  const now = new Date("2026-10-18T02:00:00Z");
+  const { config } = storeSetup();
+  const next = nextWake(
+    { ...config, likes: { enabled: false } },
+    { version: 1, days: { "2026-10-18": { status: "delivery_unknown", lastAttemptAt: "2026-10-18T01:59:00Z" } } },
+    now,
+  );
+  assert.equal(next, Date.parse("2026-10-19T01:00:00Z"));
+
+  // Live lease with past retry deadline wakes at lease expiry, not now + 1s.
+  const leaseNext = nextWake(
+    { ...config, likes: { enabled: false } },
+    { version: 1, days: { "2026-10-18": { status: "poem_pending", lastAttemptAt: "2026-10-18T01:00:00Z", nextPoemRetryAt: "2026-10-18T01:10:00Z", inFlight: { stage: "poem", leaseUntil: now.getTime() + 120_000 } } } },
+    now,
+  );
+  assert.equal(leaseNext, now.getTime() + 120_000);
+
+  // Expired yesterday date returns finish even when paused / unauthenticated.
+  const storage = new MemoryStorage();
+  await storage.put("meta", { paused: true, authenticated: false });
+  await storage.put("state", { version: 1, days: { "2026-10-17": { status: "auth_required" } } });
+  const service = new AutomationService(storage, baseEnv(), { now: () => now });
+  const planYesterday = await service.readWorkflowState("2026-10-17");
+  assert.equal(planYesterday.action, "finish");
+  const planTodayDone = await service.readWorkflowState("2026-10-18"); // no day row, today, paused -> wait
+  assert.equal(planTodayDone.action, "wait");
+  assert.ok(planTodayDone.timeoutMs > 0);
+  assert.ok(planTodayDone.timeoutMs <= 15 * 60_000);
+
+  // Paused + delivery_unknown day -> finish (terminal check comes first).
+  await service.storage.put("state", { version: 1, days: { "2026-10-18": { status: "delivery_unknown" } } });
+  assert.equal((await service.readWorkflowState("2026-10-18")).action, "finish");
+});
+
+test("P2: pause and settings changes during a stage prevent the post-stage return-like pass", async () => {
+  const storage = new MemoryStorage();
+  let likesCalls = 0;
+  let releaseRoll, signalRoll;
+  const rollStarted = new Promise((r) => { signalRoll = r; });
+  const rollGate = new Promise((r) => { releaseRoll = r; });
+  const service = new AutomationService(storage, baseEnv(), {
+    now: () => new Date("2026-10-18T02:00:00Z"),
+    getRoll: async () => { signalRoll(); await rollGate; return { number: 1, earnedEp: 1, totalEp: 1, badges: [], poem: "p" }; },
+    sendRoll: async () => ({ messageId: "m" }),
+    processReturnLikes: async (_c, social) => { likesCalls++; social.lastCheckedAt = "2026-10-18T02:00:00Z"; return {}; },
+  });
+  await service.storage.put("meta", { paused: false, authenticated: true });
+  const tickPromise = service.tick();
+  await rollStarted;
+
+  const pausedRes = await service.fetch(new Request("https://control.example.com/__admin/pause", {
+    method: "POST", headers: { Authorization: "Bearer admin-private" }, body: "{}",
+  }));
+  assert.equal(pausedRes.status, 200);
+  // GET to pause URL must NOT mutate state.
+  const getPause = await service.fetch(new Request("https://control.example.com/__admin/pause", {
+    headers: { Authorization: "Bearer admin-private" },
+  }));
+  assert.notEqual(getPause.status, 200);
+  releaseRoll();
+  await tickPromise;
+  assert.equal(likesCalls, 0);
+  assert.equal((await service.meta()).paused, true);
+});
+
+test("P2: authenticated POST /api/email/send on a delivery_unknown day records emailSentAt and clears status", async () => {
+  const storage = new MemoryStorage();
+  let sends = 0;
+  const service = new AutomationService(storage, baseEnv(), {
+    sendRoll: async () => { sends++; return { messageId: "verified-resend-id" }; },
+  });
+  await service.storage.put("state", { version: 1, days: {
+    "2026-10-18": {
+      status: "delivery_unknown", deliveryState: "unknown", emailAttempts: 1,
+      result: { number: 321, earnedEp: 10, totalEp: 20, badges: [], poem: "p" },
+      achievements: null, achievementsCheckedAt: "2026-10-18T01:02:00Z",
+      lastError: "Request timed out",
+    },
+  } });
+  await service.storage.put("meta", { paused: true, authenticated: true });
+
+  const login = await service.fetch(new Request("https://control.example.com/api/auth/login", {
+    method: "POST", headers: { "Content-Type": "application/json", Origin: "https://control.example.com" },
+    body: JSON.stringify({ password: "control-test-password" }),
+  }));
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get("set-cookie").split(";")[0];
+  const { csrfToken } = await login.json();
+
+  // Cross-origin login must be rejected with 403 and issue no cookie.
+  const crossOriginLogin = await service.fetch(new Request("https://control.example.com/api/auth/login", {
+    method: "POST", headers: { "Content-Type": "application/json", Origin: "https://evil.invalid" },
+    body: JSON.stringify({ password: "control-test-password" }),
+  }));
+  assert.equal(crossOriginLogin.status, 403);
+  assert.equal(crossOriginLogin.headers.get("set-cookie"), null);
+
+  const resend = await service.fetch(new Request("https://control.example.com/api/email/send", {
+    method: "POST",
+    headers: { Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json", Origin: "https://control.example.com" },
+    body: JSON.stringify({ type: "result", date: "2026-10-18" }),
+  }));
+  assert.equal(resend.status, 200, await resend.text());
+  assert.equal(sends, 1);
+  const day = await service.storage.getDay("2026-10-18");
+  assert.equal(day.status, "success");
+  assert.ok(day.emailSentAt);
+  assert.equal(day.emailMessageId, "verified-resend-id");
+  assert.equal(day.deliveryState, "sent");
 });

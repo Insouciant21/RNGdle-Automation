@@ -245,8 +245,8 @@ function activeResultEntry(data) {
   return {
     date: data?.result?.date ?? null,
     result: data?.result ?? null,
-    emailSent: data?.latest?.date === data?.result?.date ? Boolean(data?.latest?.emailSent) : null,
-    status: data?.latest?.date === data?.result?.date ? data.latest.status : null,
+    emailSent: data?.latest && data?.result && data.latest.date === data.result.date ? Boolean(data.latest.emailSent) : null,
+    status: data?.latest && data?.result && data.latest.date === data.result.date ? data.latest.status : null,
     isLatest: true,
     achievements: data?.achievements ?? null,
   };

@@ -60,14 +60,32 @@ function newToken() {
 // failures become `delivery_unknown` and stop automatic retries.
 // All other synchronous exceptions from send() are treated as explicit
 // rejections before acceptance and follow normal delivery retry rules.
+const AMBIGUOUS_EMAIL_CODES = new Set([
+  "E_INTERNAL_SERVER_ERROR",
+  "E_INTERNAL_ERROR",
+  "E_SERVICE_UNAVAILABLE",
+  "E_TIMEOUT",
+  "E_UPSTREAM_ERROR",
+]);
+
 export function isAmbiguousSendFailure(error) {
-  const code = String(error?.code ?? "");
+  const code = String(error?.code ?? "").toUpperCase();
   const name = String(error?.name ?? "");
   const message = String(error?.message ?? "");
+  const embeddedCode = /^E_[A-Z0-9_]+/.exec(message)?.[0] ?? "";
+  if (AMBIGUOUS_EMAIL_CODES.has(code) || AMBIGUOUS_EMAIL_CODES.has(embeddedCode)) return true;
+  if (/^E_/.test(code) || embeddedCode.startsWith("E_")) {
+    // Any other structured Email Service error code (validation, sender/recipient
+    // not allowed, quota/rate limit, domain not ready, header rules) is an
+    // explicit pre-acceptance rejection and follows normal retry rules.
+    if (!/^(?:E_TIMEOUT|E_SERVICE_UNAVAILABLE)/.test(code || embeddedCode)) return false;
+  }
+  const status = Number(error?.status ?? error?.statusCode ?? 0);
+  if (status >= 500 && status < 600) return true;
   if (/TimeoutError|AbortError/i.test(name)) return true;
   if (/\b(ECONNRESET|ETIMEDOUT|EPIPE|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)\b/i.test(`${code} ${message}`)) return true;
-  if (/timed out|timeout|aborted|socket hang up|connection (?:reset|closed|lost)|network connection lost|fetch failed|disconnected|internal error|service unavailable|durable object.*(?:reset|restarted|overloaded|broken)/i.test(message)) return true;
-  if (/\b5\d{2}\b/.test(message) && /http|status|server|send/i.test(message)) return true;
+  if (/timed out|timeout|aborted|socket hang up|connection (?:reset|closed|lost)|network connection lost|fetch failed|disconnected|internal (?:service )?error|service unavailable|durable object.*(?:reset|restarted|overloaded|broken)/i.test(message)) return true;
+  if (/\bHTTP(?:\s+status)?\s*5\d{2}\b/i.test(message)) return true;
   return false;
 }
 
@@ -156,10 +174,21 @@ export async function runWorkflowStep(config, store, date, dependencies = {}) {
   }
 
   const { stage, token, retryField, retryMinutes } = claim;
-  // Deadline for UI/alarm compatibility: same as the configured retry interval.
   const leaseStillValid = (day) => day?.inFlight?.token === token;
 
+  // Stage ownership for WRITING RESULTS / HANDLING FAILURES: an attempt must
+  // not write its failure or submit externally once the day has advanced past
+  // this stage (e.g. Settings disabled poems during generation).
+  const stageNotSuperseded = (day) => {
+    if (day.status === "delivery_unknown" || day.status === "auth_required" || day.status === "success") return false;
+    if (stage === "poem" && (day.status === "email_pending" || Boolean(day.result?.poem))) return false;
+    if (stage === "rngdle" && day.result && !options.forceEmail) return false;
+    return true;
+  };
+
   // Applies `patch` to the latest row ONLY if our lease token is still current.
+  // (Our own successful stage transition clears `inFlight` here — lease token
+  // ownership is sufficient because superseding stage changes drop the lease.)
   const commit = (patch) => store.mutateDay(date, (existing) => {
     const next = existing ? structuredClone(existing) : defaultDayRecord();
     if (!leaseStillValid(next)) {
@@ -179,6 +208,7 @@ export async function runWorkflowStep(config, store, date, dependencies = {}) {
       return { next, value: { allowed: false, reason, day: next } };
     };
     if (!leaseStillValid(next)) return { value: { allowed: false, reason: "lease-lost", day: next } };
+    if (!stageNotSuperseded(next)) return release("stage-superseded");
     if (enforceDateGuard && utcDateString(now()) !== date) return release("utc-date-changed");
     if (stageCheck && !stageCheck(next)) return release("precondition-changed");
     return { value: { allowed: true, day: next } };
@@ -213,6 +243,12 @@ export async function runWorkflowStep(config, store, date, dependencies = {}) {
       const poem = await composePoem(config, allowed.day.result, {
         draft: allowed.day.poemDraft,
         onDraft: persistDraft,
+        onBeforeSubmit: async () => {
+          const stillAllowed = await guardExternalWrite((day) => Boolean(day.result) && !day.result.poem && day.status !== "email_pending" && day.status !== "delivery_unknown");
+          if (!stillAllowed.allowed) {
+            throw Object.assign(new Error(`Poem submission superseded (${stillAllowed.reason})`), { staleLease: stillAllowed.reason === "lease-lost", superseded: true });
+          }
+        },
       });
       const outcome = await commit((next) => {
         next.result = { ...next.result, poem: poem.text };
@@ -340,6 +376,22 @@ export async function runWorkflowStep(config, store, date, dependencies = {}) {
     });
     return { executed: true, stage, status: finalDay?.status, day: finalDay ?? null };
   } catch (error) {
+    // If the attempt was superseded (lease lost or stage advanced past this
+    // stage) and the error is not a fresh authentication failure from our own
+    // attempt, never overwrite the newer stage's status or retry deadlines.
+    const isAuthError = error instanceof AuthenticationRequiredError;
+    const latest = await store.getDay(date);
+    const stillOurs = Boolean(latest) && leaseStillValid(latest) && (isAuthError || stageNotSuperseded(latest));
+    if (!stillOurs) {
+      await store.mutateDay(date, (existing) => {
+        if (!leaseStillValid(existing)) return {};
+        const next = { ...existing };
+        clearInFlight(next);
+        return { next };
+      });
+      log("info", "Discarded superseded workflow stage result", { date, stage });
+      return { executed: false, reason: "superseded", status: latest?.status, day: latest ?? null, staleLease: !latest || !leaseStillValid(latest) };
+    }
     const isAuth = error instanceof AuthenticationRequiredError;
     const outcome = await commit((next) => {
       clearInFlight(next);

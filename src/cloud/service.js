@@ -37,7 +37,11 @@ function reconcileRowForSettings(day, previousConfig, nextConfig, date, now) {
   if (!day) return day;
   const wrapper = { version: 1, days: { [date]: structuredClone(day) } };
   if (!reconcileDayStateForSettings(wrapper, previousConfig, nextConfig, date, now)) return day;
-  return wrapper.days[date];
+  const next = wrapper.days[date];
+  // A stage transition (e.g. poem_pending -> email_pending when poems are
+  // disabled) supersedes any in-flight lease for the old stage.
+  if (next.status !== day.status && next.inFlight) delete next.inFlight;
+  return next;
 }
 
 async function readJson(request, maximum = 32768) {
@@ -223,7 +227,13 @@ export class AutomationService {
           await this.storage.setAlarm(Date.now() + 10 * 60000);
           await this.executeDueWorkflowUnlocked(date, { requireDue: true });
         }
-        if ((await this.meta()).authenticated !== false) await this.returnLikes(config, this.now());
+        // Re-read pause and likes settings AFTER any stage I/O so a mid-run pause
+        // or likes-disable setting takes effect before starting return likes.
+        const postMeta = await this.meta();
+        if (!postMeta.paused && postMeta.authenticated !== false) {
+          const freshConfig = await this.config();
+          if (freshConfig.likes?.enabled) await this.returnLikes(freshConfig, this.now());
+        }
       } finally { await this.schedule(); }
     });
   }
@@ -271,10 +281,11 @@ export class AutomationService {
     let action = "execute";
     const stage = determineWorkflowStage(day, config.poem.enabled);
     let timeoutMs = 15 * 60_000;
-    if (meta.paused) { action = "wait"; }
+    // Terminal or expired UTC dates must finish immediately regardless of
+    // pause/auth state so a workflow instance for a past day never waits forever.
+    if ((day && isTerminalDay(day)) || now.getTime() >= dayEnd || utcDate(now) !== date) { action = "finish"; }
+    else if (meta.paused) { action = "wait"; }
     else if (meta.authenticated === false || day?.status === "auth_required") { action = "wait"; }
-    else if (day && isTerminalDay(day)) { action = "finish"; }
-    else if (now.getTime() >= dayEnd) { action = "finish"; }
     else if (day?.inFlight && Number(day.inFlight.leaseUntil) > now.getTime()) { action = "wait"; timeoutMs = Math.max(1000, Math.min(15 * 60_000, Number(day.inFlight.leaseUntil) - now.getTime())); }
     else {
       const fromSchedule = Date.parse(`${date}T${config.schedule.time}:00Z`) - now.getTime();
@@ -328,7 +339,9 @@ export class AutomationService {
         // a long stage is running; status/export are read-only; other admin
         // operations (import, verify, manual mail) share the side-effect queue.
         const action = url.pathname.slice("/__admin/".length);
-        if (action === "pause" || action === "resume") return await this.handlePauseResume(action);
+        if (request.method === "POST" && (action === "pause" || action === "resume")) {
+          return await this.handlePauseResume(action);
+        }
         if (request.method === "GET") return await this.admin(request, url);
         return await this.exclusive(() => this.admin(request, url));
       }
@@ -388,6 +401,10 @@ export class AutomationService {
         fail("Set CONTROL_PASSWORD as a Worker secret (8–512 characters)", 503);
       }
       config = await this.config();
+      if (!["GET", "HEAD"].includes(request.method)) {
+        const origin = request.headers.get("origin");
+        if (origin && origin !== url.origin) fail("Cross-origin Control requests are not allowed.", 403);
+      }
       auth = await createControlAuth({ password: this.env.CONTROL_PASSWORD, storage: this.storage, sessionDays: config.control.sessionDays });
       token = parseCookies(request).rngdle_control_session;
       session = await auth.session(token);
@@ -438,8 +455,25 @@ export class AutomationService {
         const selected = await this.selectedResult(date);
         if (type === "result" && !selected) fail("No roll result is available to send.", 404);
         try {
-          if (type === "authentication") await (this.dependencies.sendAuthentication ?? sendAuthenticationRequiredEmail)(config);
-          else await (this.dependencies.sendRoll ?? sendRollEmail)(config, selected.date, selected.day.result, { achievements: selected.day.achievements ?? null });
+          if (type === "authentication") {
+            await (this.dependencies.sendAuthentication ?? sendAuthenticationRequiredEmail)(config);
+          } else if (selected.day.status === "delivery_unknown") {
+            // Operator explicitly requested a resend after reviewing an
+            // uncertain delivery: route through the tracked forceEmail path so
+            // emailSentAt / messageId / status reflect the outcome atomically.
+            const result = await runWorkflowStep(config, this.storage, selected.date, {
+              ...this.dependencies,
+              now: () => this.now(),
+              options: { requireDue: false, forceEmail: true },
+            });
+            if (result.status !== "success") {
+              fail(`Email send failed: ${result.day?.lastError ?? "delivery still uncertain"}`, 502);
+            }
+            log("info", "Control manually verified resend completed", { date: selected.date });
+            return json({ message: "Result email sent.", type, date: selected.date });
+          } else {
+            await (this.dependencies.sendRoll ?? sendRollEmail)(config, selected.date, selected.day.result, { achievements: selected.day.achievements ?? null });
+          }
           log("info", "Control email sent", { type, date: selected?.date ?? null });
           return json({ message: `${type === "result" ? "Result" : "Login required"} email sent.`, type, date: selected?.date ?? null });
         } catch (error) { log("error", "Control email send failed", { error: errorSummary(error) }); fail(`Email send failed: ${errorSummary(error)}`, 502); }
