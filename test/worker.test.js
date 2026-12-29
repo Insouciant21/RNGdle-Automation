@@ -444,6 +444,7 @@ test("scheduled() dispatches 0 1 * * * to workflow creation and 5 * * * * to wat
         assert.equal(name, "primary");
         return {
           async workflowWatchdogSnapshot(date) { watchdogCalls.push(date); return { ensureWorkflow: false, paused: false }; },
+          async pitrGuardActive() { return env._guardActive ?? false; },
           async ensureLikesAlarm() { watchdogCalls.push("alarm"); },
         };
       },
@@ -464,4 +465,24 @@ test("scheduled() dispatches 0 1 * * * to workflow creation and 5 * * * * to wat
   await runScheduled("5 * * * *");
   assert.equal(watchdogCalls.length, 2);
   assert.equal(batchCalls.length, batchBefore + 1, "watchdog must not create workflow when ensureWorkflow is false");
+});
+
+test("scheduled() never creates daily workflow instances when PITR guard is active (or guard check fails)", async () => {
+  const batchCalls = [];
+  const runWith = async (cron, guardImpl) => {
+    const env = {
+      DAILY_WORKFLOW: { async createBatch(o) { batchCalls.push(o); return { created: o.instances, errors: [] }; } },
+      AUTOMATION: { getByName: () => ({
+        pitrGuardActive: guardImpl,
+        workflowWatchdogSnapshot: async () => ({ ensureWorkflow: false }),
+        ensureLikesAlarm: async () => {},
+      }) },
+    };
+    const pending = [];
+    worker.scheduled({ cron }, env, { waitUntil(p) { pending.push(p); } });
+    await Promise.all(pending);
+  };
+  await runWith("0 1 * * *", async () => true);
+  await runWith("0 1 * * *", async () => { throw new Error("guard unavailable"); });
+  assert.equal(batchCalls.length, 0, "no workflow instances may be created while PITR guard is active or unknown");
 });

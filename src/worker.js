@@ -4,6 +4,7 @@ import { AutomationService } from "./cloud/service.js";
 import { AccessAuthError, assertBrowserCsrf, buildInternalRequest, verifyAccessRequest } from "./access-auth.js";
 import { runDailyWorkflowLoop } from "./cloud/workflow-loop.js";
 import { ensureDailyWorkflowForDate, handleScheduledCron, wakeDailyWorkflow } from "./cloud/workflow-scheduler.js";
+import { PITR_GUARD_DO_KEY, PITR_GUARD_NAME, PitCoordinator, createGuardDoBackend } from "./cloud/pitr.js";
 
 const MAX_EMAIL_BYTES = 2 * 1024 * 1024;
 
@@ -38,30 +39,108 @@ export class DailyWorkflow extends WorkflowEntrypoint {
 export class Automation extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    const namespace = env?.AUTOMATION;
+    const canIdentify = typeof ctx?.id?.equals === "function" && typeof namespace?.idFromName === "function";
+    const isGuard = canIdentify && ctx.id.equals(namespace.idFromName(PITR_GUARD_NAME));
+    this.isPitGuard = isGuard;
+
+    if (isGuard) {
+      // Guard DO instance (`idFromName("pitr-guard")`): NEVER instantiate
+      // AutomationService (no business tables, no settings, no alarms, no cron
+      // work). It exposes ONLY narrow key-value guard record RPCs below, and
+      // lives in its own SQLite database untouched by restoring "primary".
+      this.service = null;
+      this.pit = null;
+      this.guardReady = Promise.resolve();
+      return;
+    }
+
     const workflowBinding = env?.DAILY_WORKFLOW;
+    const hasFullDoContext = canIdentify && typeof namespace.getByName === "function" && typeof ctx?.blockConcurrencyWhile === "function";
+
+    let pit = null;
+    if (hasFullDoContext) {
+      const guardBackend = createGuardDoBackend(() => namespace.getByName(PITR_GUARD_NAME));
+      pit = new PitCoordinator({
+        rawStorage: ctx.storage,
+        serviceStorage: null, // wired after service construction below
+        guardBackend,
+        objectId: ctx.id.toString(),
+        abortFn: (reason, options) => ctx.abort(reason, options),
+      });
+    }
+
+    this.pit = pit;
     this.service = new AutomationService(ctx.storage, env, {
+      ...(pit ? { pit } : {}),
       workflowWake: (date, reason) => wakeDailyWorkflow(workflowBinding, date, reason),
       workflowEnsure: (date, _reason, opts) => ensureDailyWorkflowForDate(workflowBinding, date, { restartFailed: true, restartComplete: opts?.restartComplete === true }),
     });
+    if (pit) pit.serviceStorage = this.service.storage;
+
+    this.guardReady = hasFullDoContext
+      ? Promise.resolve(ctx.blockConcurrencyWhile(() => this.pit.startup())).catch(() => { if (this.pit) this.pit.guardUnavailable = true; })
+      : Promise.resolve();
   }
-  fetch(request) { return this.service.fetch(request); }
-  // DO alarms are dedicated exclusively to return-likes. Daily workflow stages
-  // are driven by DailyWorkflow instances via readWorkflowState /
-  // runWorkflowStageStep RPCs below.
-  alarm() { return this.service.tickReturnLikes(); }
-  inboundEmail(payload) { return this.service.processInboundEmail(payload); }
+
+  // --- Guard DO narrow internal RPC surface (only called by primary DO on same Worker) ---
+  async pitrGuardRead() {
+    if (!this.isPitGuard) throw new Error("pitrGuardRead is only served by the pitr-guard DO instance");
+    return (await this.ctx.storage.get(PITR_GUARD_DO_KEY)) ?? null;
+  }
+  async pitrGuardWrite(record) {
+    if (!this.isPitGuard) throw new Error("pitrGuardWrite is only served by the pitr-guard DO instance");
+    if (!record || typeof record !== "object" || typeof record.operationId !== "string") {
+      throw new Error("Invalid PITR guard record");
+    }
+    await this.ctx.storage.put(PITR_GUARD_DO_KEY, structuredClone(record));
+    return record;
+  }
+  async pitrGuardClear() {
+    if (!this.isPitGuard) throw new Error("pitrGuardClear is only served by the pitr-guard DO instance");
+    await this.ctx.storage.delete(PITR_GUARD_DO_KEY);
+    return { cleared: true };
+  }
+
+  assertPrimary() {
+    if (this.isPitGuard) {
+      const error = new Error("pitr-guard instance only serves internal guard record RPCs");
+      error.statusCode = 403;
+      throw error;
+    }
+  }
+
+  async fetch(request) {
+    this.assertPrimary();
+    await this.guardReady;
+    return this.service.fetch(request);
+  }
+
+  async alarm() {
+    this.assertPrimary();
+    await this.guardReady;
+    return this.service.tickReturnLikes();
+  }
+
+  async inboundEmail(payload) {
+    this.assertPrimary();
+    await this.guardReady;
+    return this.service.processInboundEmail(payload);
+  }
 
   // Same-Worker RPC surface (typed via Cloudflare.Env in src/env.d.ts).
   // Called only by this Worker's middleware/handlers after Access verification.
-  rpcStatus() { return this.service.rpcStatus(); }
-  rpcOverview() { return this.service.rpcOverview(); }
-  rpcSettings() { return this.service.rpcSettings(); }
-  rpcLogs(options) { return this.service.rpcLogs(options); }
-  readWorkflowState(date) { return this.service.readWorkflowState(date); }
-  runWorkflowStageStep(date, stage, attemptKey) { return this.service.runWorkflowStageStep(date, stage, attemptKey); }
-  tickReturnLikes() { return this.service.tickReturnLikes(); }
-  workflowWatchdogSnapshot(date) { return this.service.workflowWatchdogSnapshot(date); }
-  ensureLikesAlarm() { return this.service.ensureLikesAlarm(); }
+  async #forPrimary(fn) { this.assertPrimary(); await this.guardReady; return fn(this.service); }
+  rpcStatus() { return this.#forPrimary((s) => s.rpcStatus()); }
+  rpcOverview() { return this.#forPrimary((s) => s.rpcOverview()); }
+  rpcSettings() { return this.#forPrimary((s) => s.rpcSettings()); }
+  rpcLogs(options) { return this.#forPrimary((s) => s.rpcLogs(options)); }
+  readWorkflowState(date) { return this.#forPrimary((s) => s.readWorkflowState(date)); }
+  runWorkflowStageStep(date, stage, attemptKey) { return this.#forPrimary((s) => s.runWorkflowStageStep(date, stage, attemptKey)); }
+  tickReturnLikes() { return this.#forPrimary((s) => s.tickReturnLikes()); }
+  workflowWatchdogSnapshot(date) { return this.#forPrimary((s) => s.workflowWatchdogSnapshot(date)); }
+  ensureLikesAlarm() { return this.#forPrimary((s) => s.ensureLikesAlarm()); }
+  pitrGuardActive() { return this.#forPrimary((s) => s.pitrGuardActive()); }
 }
 
 export default {

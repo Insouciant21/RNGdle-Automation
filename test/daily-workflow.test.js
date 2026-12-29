@@ -979,3 +979,76 @@ test("P1 Watchdog recovery: runWatchdogCron restarts a complete instance when wo
   await runWatchdogCron(envFalse, new Date("2026-10-18T03:05:00Z"));
   assert.equal(restarts, 0, "watchdog must never restart a complete instance when ensureWorkflow is false");
 });
+
+test("prepareIsolatedWorkerConfig rewrites both AUTOMATION and DAILY_WORKFLOW to the isolated worker name and strips secret placeholders", async () => {
+  const fs = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { prepareIsolatedWorkerConfig } = await import("../scripts/lib/preview-runtime.mjs");
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-wf-cfg-test-"));
+  try {
+    const fakeSource = path.join(tmp, "source");
+    const dest = path.join(tmp, "dest");
+    await fs.mkdir(path.join(fakeSource, ".cloudflare/output/v1/workers/default"), { recursive: true });
+    const originalCfg = {
+      name: "rngdle-automation",
+      domains: ["rngdle.moeblue.top"],
+      manifest: { type: "partial", mainModule: "entry.mjs", modules: {} },
+      env: {
+        AUTOMATION: { type: "durable-object", name: "Automation", worker: "rngdle-automation" },
+        DAILY_WORKFLOW: { type: "workflow", name: "rngdle-daily", worker: "rngdle-automation", exportName: "DailyWorkflow" },
+        MAIL_TO: { type: "secret" },
+        RNGDLE_EMAIL: { type: "secret" },
+        MAIL_FROM: { type: "secret" },
+        ACCESS_AUD: { type: "text", value: "prod-aud" },
+        AI: { type: "ai" },
+      },
+      exports: {
+        Automation: { type: "durable-object", storage: "sqlite" },
+        DailyWorkflow: { type: "workflow", name: "rngdle-daily" },
+      },
+    };
+    await fs.writeFile(path.join(fakeSource, ".cloudflare/output/v1/workers/default/worker.config.json"), JSON.stringify(originalCfg));
+
+    const { config } = await prepareIsolatedWorkerConfig({
+      directory: dest,
+      workerName: "rngdle-isolated-preview",
+      sourceRoot: fakeSource,
+      extraTextEnv: { MAIL_TO: "preview@example.invalid" },
+    });
+    assert.equal(config.name, "rngdle-isolated-preview");
+    assert.equal(config.domains, undefined);
+    assert.deepEqual(config.env.AUTOMATION, { type: "durable-object", name: "Automation", worker: "rngdle-isolated-preview" });
+    assert.deepEqual(config.env.DAILY_WORKFLOW, { type: "workflow", name: "rngdle-daily", worker: "rngdle-isolated-preview", exportName: "DailyWorkflow" });
+    assert.equal(config.env.RNGDLE_EMAIL, undefined);
+    assert.equal(config.env.MAIL_FROM, undefined);
+    assert.deepEqual(config.env.MAIL_TO, { type: "text", value: "preview@example.invalid" });
+    assert.equal(config.env.AI, undefined);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("nextReturnLikeAlarmAt schedules only likes on poll interval (min 10m) and returns null when disabled", async () => {
+  const { nextReturnLikeAlarmAt } = await import("../src/cloud/schedule.js");
+  const now = new Date("2026-10-18T02:00:00Z");
+  const nowMs = now.getTime();
+  assert.equal(nextReturnLikeAlarmAt({ likes: { enabled: false, pollMinutes: 10 } }, {}, now), null);
+  assert.equal(nextReturnLikeAlarmAt({}, {}, now), null);
+
+  assert.equal(nextReturnLikeAlarmAt({ likes: { enabled: true, pollMinutes: 60 } }, null, now), nowMs + 1000);
+  assert.equal(nextReturnLikeAlarmAt({ likes: { enabled: true, pollMinutes: 60 } }, { lastCheckedAt: "bad" }, now), nowMs + 1000);
+
+  assert.equal(
+    nextReturnLikeAlarmAt({ likes: { enabled: true, pollMinutes: 10 } }, { lastCheckedAt: "2026-10-18T01:40:00.000Z" }, now),
+    nowMs + 1000,
+  );
+  assert.equal(
+    nextReturnLikeAlarmAt({ likes: { enabled: true, pollMinutes: 10 } }, { lastCheckedAt: "2026-10-18T01:55:00.000Z" }, now),
+    nowMs + 5 * 60_000,
+  );
+  assert.equal(
+    nextReturnLikeAlarmAt({ likes: { enabled: true, pollMinutes: 1 } }, { lastCheckedAt: "2026-10-18T01:55:00.000Z" }, now),
+    nowMs + 5 * 60_000,
+  );
+});
