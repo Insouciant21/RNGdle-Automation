@@ -83,3 +83,147 @@ if (args.includes("bulk-edit") && fileIndex !== -1) {
   assert.deepEqual(uploaded.secrets.RNGDLE_EMAIL, { type: "secret_text", text: "player@example.com" });
 });
 
+
+import http from "node:http";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+async function runCli(script, args, options) {
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [script, ...args], { ...options, timeout: 10_000 });
+    return { status: 0, stdout, stderr };
+  } catch (error) {
+    return { status: error.code ?? 1, stdout: error.stdout ?? "", stderr: error.stderr ?? String(error.message) };
+  }
+}
+
+async function startMockAdmin(context, handler) {
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    requests.push({ method: req.method, url: req.url, headers: req.headers, body });
+    await handler(req, res, requests.length);
+  });
+  await new Promise((resolve) => server.listen(0, "::1", resolve));
+  context.after(() => new Promise((resolve) => { server.closeAllConnections?.(); server.close(resolve); }));
+  const origin = `http://[::1]:${server.address().port}`;
+  return { origin, requests };
+}
+
+async function writePrivate(file, value, mode = 0o600) {
+  await fs.writeFile(file, JSON.stringify(value), { mode });
+  await fs.chmod(file, mode);
+}
+
+test("CLI sends Access Service Token headers (0600 enforced) alongside legacy Bearer and keeps secrets out of output", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-access-cli-test-"));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const accessFile = path.join(directory, "cloudflare-access-client.json");
+  const adminFile = path.join(directory, "cloudflare-admin.json");
+  const clientSecret = "synthetic-test-client-secret-placeholder";
+  await writePrivate(accessFile, { clientId: "test-client-id.access", clientSecret });
+  await writePrivate(adminFile, { origin: "https://unused.invalid", token: "legacy-admin-bearer-token" });
+
+  const mock = await startMockAdmin(context, (_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ paused: false, configured: true }));
+  });
+
+  const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
+  const env = {
+    PATH: process.env.PATH,
+    ADMIN_CREDENTIALS: adminFile,
+    ACCESS_CLIENT_CREDENTIALS: accessFile,
+    ADMIN_ORIGIN: mock.origin,
+  };
+  const run = (...args) => runCli(script, args, { cwd: directory, env });
+
+  // World/group-readable Access credentials file is refused before any request.
+  await fs.chmod(accessFile, 0o644);
+  const insecure = await run("status");
+  assert.notEqual(insecure.status, 0);
+  assert.match(insecure.stderr, /0600/);
+  assert.doesNotMatch(insecure.stderr, new RegExp(clientSecret));
+  assert.equal(mock.requests.length, 0);
+
+  // Proper 0600 file sends both Access headers and legacy Bearer during cutover.
+  await fs.chmod(accessFile, 0o600);
+  const ok = await run("status");
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.doesNotMatch(ok.stdout + ok.stderr, new RegExp(clientSecret));
+  assert.equal(mock.requests.length, 1);
+  assert.equal(mock.requests[0].headers["cf-access-client-id"], "test-client-id.access");
+  assert.equal(mock.requests[0].headers["cf-access-client-secret"], clientSecret);
+  assert.equal(mock.requests[0].headers.authorization, "Bearer legacy-admin-bearer-token");
+
+  // --no-bearer omits the legacy Authorization header.
+  const noBearer = await run("status", "--no-bearer");
+  assert.equal(noBearer.status, 0, noBearer.stderr);
+  assert.equal(mock.requests[1].headers.authorization, undefined);
+  assert.equal(mock.requests[1].headers["cf-access-client-secret"], clientSecret);
+
+  // Pure Service Token mode (no legacy admin token file at all) also works.
+  const pureEnv = { PATH: process.env.PATH, ADMIN_CREDENTIALS: path.join(directory, "missing-admin.json"), ACCESS_CLIENT_CREDENTIALS: accessFile, ADMIN_ORIGIN: mock.origin };
+  const pure = await runCli(script, ["status"], { cwd: directory, env: pureEnv });
+  assert.equal(pure.status, 0, pure.stderr);
+  assert.equal(mock.requests[2].headers.authorization, undefined);
+  assert.equal(mock.requests[2].headers["cf-access-client-secret"], clientSecret);
+});
+
+test("CLI never follows redirects with credentials and handles HTML or non-JSON responses cleanly", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "rngdle-access-redirect-test-"));
+  context.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const accessFile = path.join(directory, "access.json");
+  await writePrivate(accessFile, { clientId: "cid.access", clientSecret: "synthetic-access-secret" });
+  const adminFile = path.join(directory, "admin.json");
+  await writePrivate(adminFile, { origin: "https://unused.invalid", token: "synthetic-bearer-token" });
+
+  let mode = "redirect";
+  const mock = await startMockAdmin(context, (_req, res) => {
+    if (mode === "redirect") {
+      res.writeHead(302, { location: `${mock.origin}/landing`, "content-type": "text/html" });
+      res.end("<html>redirecting</html>");
+      return;
+    }
+    if (mode === "html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("<!doctype html><html><body>Cloudflare Access login</body></html>");
+      return;
+    }
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ message: "Not found" }));
+  });
+
+  const script = fileURLToPath(new URL("../scripts/cloudflare.mjs", import.meta.url));
+  const env = {
+    PATH: process.env.PATH,
+    ADMIN_CREDENTIALS: adminFile,
+    ACCESS_CLIENT_CREDENTIALS: accessFile,
+    ADMIN_ORIGIN: mock.origin,
+  };
+  const run = (...args) => runCli(script, args, { cwd: directory, env });
+
+  const redirected = await run("status");
+  assert.notEqual(redirected.status, 0);
+  assert.match(redirected.stderr, /redirect HTTP 302/);
+  assert.doesNotMatch(redirected.stderr, /synthetic-access-secret|synthetic-bearer-token/);
+  // Only the initial request reached the server; /landing was never requested.
+  assert.equal(mock.requests.length, 1);
+  assert.equal(mock.requests[0].url, "/__admin/status");
+
+  mode = "html";
+  const htmlResult = await run("status");
+  assert.notEqual(htmlResult.status, 0);
+  assert.match(htmlResult.stderr, /Expected JSON from admin endpoint, got text\/html/);
+  assert.doesNotMatch(htmlResult.stderr, /Unexpected token|is not valid JSON/);
+  assert.doesNotMatch(htmlResult.stderr, /synthetic-access-secret|synthetic-bearer-token/);
+
+  mode = "json-401";
+  const unauthorized = await run("backup", path.join(directory, "backup.json"));
+  assert.notEqual(unauthorized.status, 0);
+  assert.match(unauthorized.stderr, /Not found/);
+  await assert.rejects(() => fs.stat(path.join(directory, "backup.json")));
+});

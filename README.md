@@ -52,6 +52,20 @@ mise run build
 - Control Session 使用 Secure、HttpOnly Cookie，写操作要求同源和 CSRF Token
 - 邮件服务接受请求后、状态保存前中断仍可能导致重复投递，系统不承诺严格一次发送
 
+
+### Cloudflare Access Service Token（管理 CLI 过渡支持）
+
+`pnpm run cloudflare` 的 `/__admin/*` 请求支持 Cloudflare Access Service Token：将 Service Token 写入仓库根目录下权限为 `0600` 的私有文件 `data/cloudflare-access-client.json`（路径可用环境变量 `ACCESS_CLIENT_CREDENTIALS` 覆盖，`data/` 已被 `.gitignore` 忽略）：
+
+```json
+{
+  "clientId": "<CLIENT_ID>.access",
+  "clientSecret": "<CLIENT_SECRET>"
+}
+```
+
+CLI 会发送 `CF-Access-Client-Id` 与 `CF-Access-Client-Secret` 头，并设置 `redirect: "manual"`（绝不携带凭证跟随重定向，Access 拦截返回登录页或跳转时给出明确报错而非解析 HTML）。在 Access 切换过渡期内，若同时存在旧的 `data/cloudflare-admin.json` `token`，CLI 会同时携带旧 `Authorization: Bearer` 以兼容尚未移除密码/Bearer 校验的 Worker；切换完成后可传 `--no-bearer` 或设置 `ADMIN_DISABLE_BEARER=1` 只发送 Service Token 头。
+
 ## 管理与备份
 
 管理工具通过 `/__admin/*` 和 `ADMIN_TOKEN` Secret（Bearer Token）访问。Token 保存在被忽略的 `data/cloudflare-admin.json`，可用 `ADMIN_CREDENTIALS` 指定其他路径，`ADMIN_ORIGIN` 临时覆盖目标地址。旧版 `/__migration/*` 路由与 `MIGRATION_TOKEN` / `MIGRATION_CREDENTIALS` / `MIGRATION_ORIGIN` 变量已不再支持。
