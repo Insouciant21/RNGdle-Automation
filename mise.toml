@@ -13,12 +13,12 @@ run = "pnpm run dev"
 raw = true
 
 [tasks.build]
-description = "Build the Astro Worker"
+description = "Build the production Worker bundle (astro build)"
 depends = ["install"]
 run = "pnpm run build"
 
 [tasks.preview]
-description = "Build and preview the Astro Worker"
+description = "Build and run the isolated local preview (never touches production DO/Workflow)"
 depends = ["build"]
 run = "pnpm run preview"
 raw = true
@@ -34,7 +34,7 @@ depends = ["install"]
 run = "pnpm run test:e2e"
 
 [tasks.check]
-description = "Run type checks, unit and browser tests"
+description = "Run unit tests, browser E2E tests, and astro check (type checks)"
 depends = ["test", "test:e2e"]
 run = "pnpm run check"
 
@@ -44,7 +44,7 @@ depends = ["install"]
 run = "pnpm exec playwright install chromium"
 
 [tasks."ci:build"]
-description = "Run unit tests and build the Astro Worker"
+description = "Run unit tests, astro check, astro build, and isolated preview integration tests (Workers Builds CI command)"
 depends = ["install"]
 run = "pnpm run ci:build"
 

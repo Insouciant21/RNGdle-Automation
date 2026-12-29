@@ -81,13 +81,13 @@ Next-Action: 409a75baa9c4fca99f605d7ddc6021fe422e0cea7f
 词块或审读不通过时，把被拒文本与具体问题反馈给生成模型，最多生成 `LLM_MAX_ATTEMPTS` 轮（默认三轮，每轮最多一次生成、一次审读，共六次请求）。次数耗尽后保留失败状态，交给工作流稍后重试，不提交未通过审读的文本。传输层错误（请求失败、SSE `error` 事件、无完成标志的提前 EOF）不在轮内重试，直接交给工作流稍后重试。审读仍由 LLM 完成，能减少无意义输出，不能保证文学质量。
 
 
-工作流为 `roll → poem_pending → email_pending → success`。草稿在提交前写入 Durable Object；重试先读取网站已有诗歌，再复用相同 roll、游戏日期、词库和审读版本的草稿。旧版未审读草稿会重新生成；通过审读的草稿在提交失败后可复用。邮件失败只重试邮件，不重新生成或提交。已有人工诗歌直接复用。
+每日阶段状态按 `roll → poem_pending → email_pending → success` 推进（终态还包括需人工介入的 `delivery_unknown` 与等待登录的 `auth_required`），由 **Cloudflare Workflows（`DailyWorkflow` / `rngdle-daily`）** 驱动阶段执行与确定性等待，独立的 DO Alarm 只负责回赞轮询（详见根目录 `README.md` 的“调度架构”一节）。草稿在提交前写入 Durable Object（`days` 表当日记）；重试先读取网站已有诗歌，再复用相同 roll、游戏日期、词库和审读版本的草稿。旧版未审读草稿会重新生成；通过审读的草稿在提交失败后可复用。邮件失败只重试邮件，不重新生成或提交。已有人工诗歌直接复用。
 
 诗歌也显示在 Control 概览和结果邮件中。控制台显示作诗次数与下次重试时间；模型凭证由 Cloudflare Workers AI 绑定内部管理，不涉及外部 API 密钥。
 
 ## Workers AI 配置
 
-通过 Worker 的 `AI` 绑定（`cloudflare.config.ts` 中 `bindings.ai({ dev: { remote: true } })`）直接调用 Cloudflare Workers AI，不使用 `openai` SDK、也不需要 `LLM_API_KEY` 或 `LLM_ENDPOINT`（旧环境变量会被忽略且不会上传为 Secret）。默认模型为 `@cf/deepseek-ai/deepseek-v4.1-flash-1214`，通过 `response_format: { type: "json_schema", json_schema: { strict: true, ... } }` 约束 JSON 输出，`reasoning_effort` 由 `LLM_THINKING` 控制（`disabled`/`none` 映射为 `none`）。
+通过 Worker 的 `AI` 绑定（`cloudflare.config.ts` 中 `bindings.ai({ dev: { remote: true } })`）直接调用 Cloudflare Workers AI，并经由 AI Gateway（`runtimeVars.AI_GATEWAY_ID`，当前为 `rngdle-automation`）以 `{ gateway: { id, skipCache: true } }` 路由（关闭响应缓存），不使用 `openai` SDK、也不需要 `LLM_API_KEY`、`LLM_ENDPOINT` 或 AI Gateway Token（同账户 `AI` 绑定调用已预认证；旧环境变量会被忽略且不会上传为 Secret）。默认模型为 `@cf/deepseek-ai/deepseek-v4.1-flash-1214`，通过 `response_format: { type: "json_schema", json_schema: { strict: true, ... } }` 约束 JSON 输出，`reasoning_effort` 由 `LLM_THINKING` 控制（`disabled`/`none` 映射为 `none`）。
 
 请求以流式（`stream: true`）发起，只拼接 `delta.content` 正文并忽略推理 token；单次请求通过 `AbortSignal.timeout` 设置 **120 秒**超时。
 
@@ -98,13 +98,28 @@ Next-Action: 409a75baa9c4fca99f605d7ddc6021fe422e0cea7f
 
 ## 操作与验证
 
-通过 Workers 管理接口检查登录态、词库和 LLM 生成能力：
+### 日常巡检（只读、零外部副作用）
+
+通过 Access Service Token CLI 检查控制台状态、PITR guard 状态或导出备份：
 
 ```bash
-pnpm cloudflare verify rngdle
-pnpm cloudflare verify poem  # 调用 LLM 检查生成能力，不向网站提交
+pnpm run cloudflare status        # 只读：认证/暂停状态、最新日期与任务状态、回赞闹钟
+pnpm run cloudflare pitr-status   # 只读：PITR 独立保护 DO 状态
+pnpm run cloudflare pitr-bookmark # 只读：生产 DO PITR 书签（本地 workerd 返回 501）
+pnpm run cloudflare backup        # 只读导出：把配置、Cookie、每日状态、诗歌草稿与 Settings 覆盖导出到 backups/*.json
 ```
 
-自动提交由 Durable Object Alarm 执行，已完成日期不会重新运行。Cookie、每日状态和诗歌草稿均保存在 Durable Object 中，可通过 `pnpm cloudflare backup` 备份。
+### 带外部副作用的自检接口（谨慎使用，非日常巡检）
+
+管理端点 `POST /__admin/verify` 提供几种自检类型，**除 `email-binding` 外都会触发真实外部副作用**，不要在生产环境随意运行：
+
+| 类型 | 实际行为 | 是否推荐日常使用 |
+| --- | --- | --- |
+| `verify email-binding` | 仅校验 `env.EMAIL`（`send_email`）绑定存在，**不发邮件、不调模型**。 | 可在需要确认绑定配置时使用 |
+| `verify rngdle` | 用已保存 Cookie 真实请求 `https://www.rngdle.com/api/home` 检查登录态；**若返回登录失效（`AuthenticationRequiredError`），会把 DO 标记为 `authenticated: false` 并删除回赞闹钟**（暂停每日自动执行直至重新登录）。 | 不推荐主动触发；登录状态请通过控制台 `Overview` 查看 |
+| `verify poem` | 真实读取当天词库并**调用远端 Workers AI 生成诗歌**（消耗账号 AI 配额、产生计费；结果仅在响应中返回，**不会向网站提交**）。 | 仅在本地/开发环境或专门排查模型时按需运行 |
+| `verify email` | 按最近一次的 roll 结果**向 `MAIL_TO` 真实发送一封邮件**。 | 仅在明确需要测试投递时人工执行 |
+
+每日 `roll → poem → email` 自动提交由 Cloudflare Workflows（`DailyWorkflow`，实例 ID `daily-YYYY-MM-DD`）驱动执行，**不是由 DO Alarm 触发**；已完成日期（`success`）不会重新运行。Cookie、每日状态（含 roll 结果、诗歌草稿与成就快照）均保存在 Durable Object SQLite（`days`、`kv_meta`、`asset_cache`、`logs` 表）中，可通过 `pnpm run cloudflare backup` 备份，也支持平台 Durable Object PITR（需遵循根目录 `README.md` 中的 PITR 安全恢复协议，严禁直接裸调 `onNextSessionRestoreBookmark`）。
 
 HTTP 测试覆盖请求头、Cookie 持久化、词块数组、RSC 返回解析、错误拒绝及响应丢失恢复；其他测试覆盖 prompt、词块规则、模型输出修复、错误脱敏、跨日防护和各阶段重试。

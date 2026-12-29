@@ -382,6 +382,11 @@ if (command === "init") {
   await privateFile(destination, data);
   console.log(JSON.stringify({ file: destination, days: Object.keys(data.state.days).length }));
 } else {
-  console.log("Commands: init <url>, secrets [config-or-backup.json] [--local] [--merge-local-vars], origin <url>, import <backup.json> [--bearer], status, pause, resume, verify <email-binding|rngdle|poem|email> [--bearer], backup [file] [--bearer], pitr-bookmark, pitr-status, pitr-restore <bookmark|timestamp> | --bookmark <bm> | --timestamp <iso-or-ms> [--operation-id <id>], pitr-undo [--operation-id <id>], pitr-clear-guard");
+  console.log("Commands (full reference and side-effect warnings in README.md > 管理与备份):");
+  console.log("  Read-only:      status | backup [file] | pitr-status | pitr-bookmark");
+  console.log("  Schedule:       pause | resume");
+  console.log("  Config/Secrets: init <url> | origin <url> | secrets [config-or-backup.json] [--local] [--merge-local-vars] | import <backup.json>");
+  console.log("  PITR (backup first!): pitr-restore <bookmark|timestamp> | --bookmark <bm> | --timestamp <iso-or-ms> [--operation-id <id>] | pitr-undo [--operation-id <id>] | pitr-clear-guard");
+  console.log("  Verify (side effects!): verify email-binding (config-only, safe) | verify rngdle | verify poem (uses Workers AI) | verify email (sends real email)");
   process.exitCode = command ? 1 : 0;
 }
