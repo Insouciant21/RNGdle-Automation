@@ -12,7 +12,7 @@
     "build": "astro build",
     "preview": "node scripts/preview-isolated.mjs",
     "deploy": "node scripts/deploy.mjs",
-    "ci:build": "pnpm run test && pnpm run check && pnpm run build && node --test test/preview-isolation.test.js",
+    "ci:build": "pnpm run test && pnpm run check && pnpm run build && node --test test/integration/preview-isolation.test.js",
     "test:e2e": "playwright test",
     "cloudflare": "node scripts/cloudflare.mjs",
     "cloudflare:init": "node scripts/cloudflare.mjs init"

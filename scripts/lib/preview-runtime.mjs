@@ -24,6 +24,11 @@ export async function prepareIsolatedWorkerConfig({
   keepAi = false,
 }) {
   const sourceOutput = path.join(sourceRoot, ".cloudflare/output");
+  try {
+    await fs.access(path.join(sourceOutput, "v1/workers/default/worker.config.json"));
+  } catch {
+    throw new Error("Built worker config not found under .cloudflare/output; run `pnpm run build` first.");
+  }
   await fs.cp(sourceOutput, path.join(directory, ".cloudflare/output"), { recursive: true });
 
   const workerDir = path.join(directory, ".cloudflare/output/v1/workers/default");
