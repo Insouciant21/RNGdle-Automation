@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { log } from "../logger.js";
-import { cardRarity, rarityLabel } from "../rarity.js";
+import { cardRarity, normalizeRarity, rarityLabel } from "../rarity.js";
+import { isRngdleUrl } from "../rngdle-http.js";
 import { utcDate } from "../schedule.js";
 
 export const BOT_NOTIFICATIONS_NAME = "bot-notifications";
@@ -13,6 +14,25 @@ const BINDINGS_KEY = "bindings";
 const DELIVERY_KEY = "daily-delivery";
 const CODE_TTL_MS = 10 * 60_000;
 const MAX_RECIPIENTS = 20;
+const DEFAULT_RNGDLE_BASE_URL = "https://www.rngdle.com";
+const MAX_QQ_BADGES = 5;
+const MAX_TG_BADGES = 25;
+const MAX_UNLOCKED_ITEMS = 5;
+const MAX_POEM_CHARS = 600;
+const MAX_LABEL_CHARS = 80;
+const RARITY_EMOJI = {
+  trash: "🟤",
+  common: "⚪",
+  uncommon: "🟢",
+  rare: "🔵",
+  epic: "🟣",
+  anomaly: "🟠",
+  mythic: "🌈",
+  unknown: "⬜",
+};
+// QQ explicit recipient/quota refusals where falling back from Markdown to
+// plain text cannot succeed.
+const QQ_TERMINAL_RECIPIENT_CODES = new Set([40054013, 40054004, 40034101, 40034105, 40034145, 40034146]);
 const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 const MANIFEST = {
   namespace: "rngdle",
@@ -97,30 +117,249 @@ function privateChatCommand({ bot, event, reply, timestamp }) {
   };
 }
 
-export function botReportText(date, result) {
-  const rarity = result.rarity && result.rarity !== "unknown" ? result.rarity : cardRarity(result.earnedEp);
-  return [
-    `RNGdle 日报 · ${date} UTC`,
-    `号码 ${result.number} · ${rarityLabel(rarity)} · +${result.earnedEp} EP`,
-    ...(result.totalEp == null ? [] : [`累计 ${result.totalEp} EP`]),
-    ...(result.poem ? ["", result.poem] : []),
-  ].join("\n").slice(0, 1800);
+function formatInt(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number.toLocaleString("en-US") : String(value ?? "-");
 }
 
-async function postResult(config, recipient, date, text, fetcher, now) {
+function truncateText(value, limit) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  const chars = Array.from(trimmed);
+  return chars.length > limit ? `${chars.slice(0, limit - 1).join("")}…` : trimmed;
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function escapeMarkdown(value) {
+  return String(value).replace(/([\\*_`~[\]<>#])/g, "\\$1");
+}
+
+function resolveRarity(result) {
+  const raw = normalizeRarity(result.rarity);
+  return raw !== "unknown" ? raw : cardRarity(result.earnedEp);
+}
+
+function normalizedBadges(result) {
+  if (!Array.isArray(result.badges)) return [];
+  return result.badges
+    .filter((badge) => badge && typeof badge === "object")
+    .map((badge) => ({
+      label: truncateText(String(badge.label ?? badge.id ?? "Unknown badge"), MAX_LABEL_CHARS),
+      emoji: typeof badge.emoji === "string" ? truncateText(badge.emoji, 12) : "",
+      score: Number.isFinite(Number(badge.score)) ? Number(badge.score) : 0,
+      isNew: badge.isNew === true,
+      isScoring: badge.isScoring !== false,
+    }));
+}
+
+function remainingScoringEp(badges) {
+  return badges.reduce((sum, badge) => sum + (badge.isScoring ? badge.score : 0), 0);
+}
+
+function achievementsSummary(achievements) {
+  if (!achievements || typeof achievements !== "object") return null;
+  const poetry = achievements.poetry && typeof achievements.poetry === "object" ? achievements.poetry : null;
+  const total = poetry && Number.isFinite(Number(poetry.total)) ? Number(poetry.total) : null;
+  const currentRun = poetry && Number.isFinite(Number(poetry.currentRun)) ? Number(poetry.currentRun) : null;
+  const bestRun = poetry && Number.isFinite(Number(poetry.bestRun)) ? Number(poetry.bestRun) : null;
+  const unlocked = Array.isArray(achievements.newlyUnlocked)
+    ? achievements.newlyUnlocked
+      .filter((item) => item && typeof item.name === "string" && item.name.trim())
+      .map((item) => truncateText(item.name, MAX_LABEL_CHARS))
+    : [];
+  if (total === null && currentRun === null && unlocked.length === 0) return null;
+  return { total, currentRun, bestRun, unlocked };
+}
+
+export function botReportText(date, result, { achievements = null } = {}) {
+  const rarity = resolveRarity(result);
+  const badges = normalizedBadges(result);
+  const poem = truncateText(result.poem, MAX_POEM_CHARS);
+  const summary = achievementsSummary(achievements);
+  const lines = [
+    `RNGdle 日报 · ${date} UTC`,
+    `号码 ${result.number} · ${rarityLabel(rarity)} · +${formatInt(result.earnedEp)} EP`,
+    ...(result.totalEp != null && Number.isFinite(Number(result.totalEp)) ? [`累计 ${formatInt(result.totalEp)} EP`] : []),
+    ...(poem ? ["", poem] : []),
+  ];
+  if (badges.length > 0) {
+    const top = badges.slice(0, MAX_QQ_BADGES);
+    const rest = badges.slice(MAX_QQ_BADGES);
+    lines.push("", `徽章（${badges.length}）`);
+    for (const badge of top) {
+      lines.push(
+        `- ${badge.emoji ? `${badge.emoji} ` : ""}${badge.label}${badge.isNew ? " [NEW]" : ""} · +${formatInt(badge.score)} EP${badge.isScoring ? "" : "（不计分）"}`,
+      );
+    }
+    if (rest.length > 0) {
+      const restEp = remainingScoringEp(rest);
+      lines.push(`- 其余 ${rest.length} 枚徽章${restEp > 0 ? `（计分 +${formatInt(restEp)} EP）` : ""}`);
+    }
+  }
+  if (summary) {
+    lines.push("");
+    if (summary.total !== null) {
+      const streak = summary.currentRun !== null
+        ? ` · 连续 ${formatInt(summary.currentRun)} 天${summary.bestRun !== null ? `（最高 ${formatInt(summary.bestRun)} 天）` : ""}`
+        : "";
+      lines.push(`写诗 ${formatInt(summary.total)} 篇${streak}`);
+    }
+    if (summary.unlocked.length > 0) {
+      const shown = summary.unlocked.slice(0, MAX_UNLOCKED_ITEMS).join("、");
+      lines.push(`今日新解锁成就（${summary.unlocked.length}）：${shown}${summary.unlocked.length > MAX_UNLOCKED_ITEMS ? " 等" : ""}`);
+    }
+  }
+  return lines.join("\n").slice(0, 1800);
+}
+
+export function formatQqMarkdownReport(date, result, { achievements = null } = {}) {
+  const rarity = resolveRarity(result);
+  const emoji = RARITY_EMOJI[rarity] ?? RARITY_EMOJI.unknown;
+  const badges = normalizedBadges(result);
+  const poem = truncateText(result.poem, MAX_POEM_CHARS);
+  const summary = achievementsSummary(achievements);
+  const totalPart = result.totalEp != null && Number.isFinite(Number(result.totalEp))
+    ? ` ｜ 累计 \`${formatInt(result.totalEp)} EP\``
+    : "";
+  const lines = [
+    `### 🎲 RNGdle 日报 · ${escapeMarkdown(date)} UTC`,
+    "",
+    `**${escapeMarkdown(result.number)}** · ${emoji} **${escapeMarkdown(rarityLabel(rarity))}**`,
+    `当日 **+${formatInt(result.earnedEp)} EP**${totalPart}`,
+  ];
+  if (poem) {
+    lines.push("", ...poem.split(/\r?\n/).map((line) => (line.trim() ? `> *${escapeMarkdown(line)}*` : ">")));
+  }
+  if (badges.length > 0) {
+    const top = badges.slice(0, MAX_QQ_BADGES);
+    const rest = badges.slice(MAX_QQ_BADGES);
+    lines.push("", "---", `**徽章明细（${badges.length}）**`);
+    for (const badge of top) {
+      const prefix = badge.emoji ? `${escapeMarkdown(badge.emoji)} ` : "";
+      const newTag = badge.isNew ? " `NEW`" : "";
+      const nonScoring = badge.isScoring ? "" : "（不计分）";
+      lines.push(`- ${prefix}**${escapeMarkdown(badge.label)}**${newTag} · +${formatInt(badge.score)} EP${nonScoring}`);
+    }
+    if (rest.length > 0) {
+      const restEp = remainingScoringEp(rest);
+      lines.push(`- 其余 ${rest.length} 枚徽章${restEp > 0 ? `（计分 +${formatInt(restEp)} EP）` : ""}`);
+    }
+  }
+  if (summary) {
+    lines.push("", "---");
+    if (summary.total !== null) {
+      const streak = summary.currentRun !== null
+        ? ` · 连续 **${formatInt(summary.currentRun)}** 天${summary.bestRun !== null ? `（最高 ${formatInt(summary.bestRun)} 天）` : ""}`
+        : "";
+      lines.push(`✍️ 写诗 **${formatInt(summary.total)}** 篇${streak}`);
+    }
+    if (summary.unlocked.length > 0) {
+      const shown = summary.unlocked.slice(0, MAX_UNLOCKED_ITEMS).map(escapeMarkdown).join("、");
+      lines.push(`🏆 今日新解锁成就（${summary.unlocked.length}）：${shown}${summary.unlocked.length > MAX_UNLOCKED_ITEMS ? " 等" : ""}`);
+    }
+  }
+  return { type: "text", format: "markdown", text: lines.join("\n") };
+}
+
+export function formatTelegramHtmlReport(date, result, { achievements = null, baseUrl = DEFAULT_RNGDLE_BASE_URL } = {}) {
+  const rarity = resolveRarity(result);
+  const emoji = RARITY_EMOJI[rarity] ?? RARITY_EMOJI.unknown;
+  const badges = normalizedBadges(result);
+  const poem = truncateText(result.poem, MAX_POEM_CHARS);
+  const summary = achievementsSummary(achievements);
+  const totalPart = result.totalEp != null && Number.isFinite(Number(result.totalEp))
+    ? ` ｜ 累计 <code>${formatInt(result.totalEp)} EP</code>`
+    : "";
+  const lines = [
+    `<b>🎲 RNGdle 日报 · ${escapeHtml(date)} UTC</b>`,
+    "",
+    `<code>${escapeHtml(result.number)}</code> · ${emoji} <b>${escapeHtml(rarityLabel(rarity))}</b>`,
+    `当日 <b>+${formatInt(result.earnedEp)} EP</b>${totalPart}`,
+  ];
+  if (poem) {
+    lines.push("", `<blockquote><i>${escapeHtml(poem)}</i></blockquote>`);
+  }
+  if (badges.length > 0) {
+    const shown = badges.slice(0, MAX_TG_BADGES);
+    const rest = badges.slice(MAX_TG_BADGES);
+    const badgeLines = shown.map((badge) => {
+      const prefix = badge.emoji ? `${escapeHtml(badge.emoji)} ` : "";
+      const newTag = badge.isNew ? " <code>NEW</code>" : "";
+      const nonScoring = badge.isScoring ? "" : " <i>(不计分)</i>";
+      return `${prefix}<b>${escapeHtml(badge.label)}</b>${newTag} · +${formatInt(badge.score)} EP${nonScoring}`;
+    });
+    if (rest.length > 0) {
+      const restEp = remainingScoringEp(rest);
+      badgeLines.push(`其余 ${rest.length} 枚徽章${restEp > 0 ? `（计分 +${formatInt(restEp)} EP）` : ""}`);
+    }
+    const openTag = badges.length > 3 ? "<blockquote expandable>" : "<blockquote>";
+    lines.push("", `<b>徽章明细（${badges.length}）</b>`, `${openTag}${badgeLines.join("\n")}</blockquote>`);
+  }
+  if (summary) {
+    lines.push("");
+    if (summary.total !== null) {
+      const streak = summary.currentRun !== null
+        ? ` · 连续 <b>${formatInt(summary.currentRun)}</b> 天${summary.bestRun !== null ? `（最高 ${formatInt(summary.bestRun)} 天）` : ""}`
+        : "";
+      lines.push(`✍️ 写诗 <b>${formatInt(summary.total)}</b> 篇${streak}`);
+    }
+    if (summary.unlocked.length > 0) {
+      const shown = summary.unlocked.slice(0, MAX_UNLOCKED_ITEMS).map(escapeHtml).join("、");
+      lines.push(`🏆 今日新解锁成就（${summary.unlocked.length}）：${shown}${summary.unlocked.length > MAX_UNLOCKED_ITEMS ? " 等" : ""}`);
+    }
+  }
+  const safeBase = typeof baseUrl === "string" && isRngdleUrl(baseUrl, DEFAULT_RNGDLE_BASE_URL)
+    ? baseUrl.replace(/\/+$/, "")
+    : DEFAULT_RNGDLE_BASE_URL;
+  const links = [`<a href="${escapeHtml(safeBase)}">打开 RNGdle</a>`];
+  if (typeof achievements?.profileUrl === "string" && isRngdleUrl(achievements.profileUrl, safeBase)) {
+    links.push(`<a href="${escapeHtml(achievements.profileUrl)}">成就墙</a>`);
+  }
+  lines.push("", links.join(" · "));
+  return {
+    type: "text",
+    text: lines.join("\n"),
+    extraBody: { parse_mode: "HTML", link_preview_options: { is_disabled: true } },
+  };
+}
+
+export function buildBotReport(date, result, options = {}) {
+  return {
+    text: botReportText(date, result, options),
+    messages: {
+      qq: formatQqMarkdownReport(date, result, options),
+      telegram: formatTelegramHtmlReport(date, result, options),
+    },
+  };
+}
+
+function outboundMessage(daily, platform, forcePlain = false) {
+  if (!forcePlain && daily.messages?.[platform]) return daily.messages[platform];
+  return { type: "text", text: daily.text };
+}
+
+async function postResult(config, recipient, date, message, keySuffix, fetcher, now) {
   try {
     const response = await fetcher(`${config.origin}/v1/bots/${encodeURIComponent(recipient.botId)}/messages`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${config.apiToken}`,
         "Content-Type": "application/json",
-        "Idempotency-Key": `rngdle:${date}:${recipient.id}`,
+        "Idempotency-Key": `rngdle:${date}:${recipient.id}${keySuffix}`,
       },
       body: JSON.stringify({
         scene: "c2c",
         targetId: recipient.targetId,
         threadId: recipient.threadId,
-        message: { type: "text", text },
+        message,
       }),
       signal: AbortSignal.timeout(12_000),
       redirect: "error",
@@ -133,11 +372,24 @@ async function postResult(config, recipient, date, text, fetcher, now) {
       return { status: "retry", after: now() + Math.max(60, seconds || 0) * 1000 };
     }
     if (body?.deliveryState === "rejected" || (response.status >= 400 && response.status < 500)) {
-      return { status: "rejected", httpStatus: response.status };
+      const platformCode = Number(body?.platformCode);
+      return {
+        status: "rejected",
+        httpStatus: response.status,
+        ...(Number.isFinite(platformCode) ? { platformCode } : {}),
+        ...(typeof body?.deliveryState === "string" ? { deliveryState: body.deliveryState } : {}),
+      };
     }
   } catch {
     // A disconnected request can still have reached the platform.
   }
+  return { status: "unknown" };
+}
+
+function persistableOutcome(outcome, plain) {
+  if (outcome.status === "sent") return { status: "sent" };
+  if (outcome.status === "retry") return plain ? { status: "retry", after: outcome.after, plain: true } : { status: "retry", after: outcome.after };
+  if (outcome.status === "rejected") return { status: "rejected", httpStatus: outcome.httpStatus };
   return { status: "unknown" };
 }
 
@@ -212,17 +464,45 @@ export class BotNotifications {
       const recipient = (this.kv.get(BINDINGS_KEY) ?? []).find((binding) => binding.id === id);
       if (!recipient || recipient.boundAt > report.rolledAt) continue;
       let daily = this.kv.get(DELIVERY_KEY);
-      if (daily?.date !== date) daily = { date, text: report.text, entries: {} };
-      if (!due(daily.entries[id], this.now())) continue;
+      if (daily?.date !== date) {
+        daily = {
+          date,
+          text: report.text,
+          ...(report.messages ? { messages: report.messages } : {}),
+          entries: {},
+        };
+      }
+      const existing = daily.entries[id];
+      if (!due(existing, this.now())) continue;
+
+      const usePlain = existing?.plain === true;
+      const message = outboundMessage(daily, recipient.platform, usePlain);
+      const keySuffix = usePlain ? ":plain" : "";
 
       // Claim before fetch. An interruption leaves an uncertain delivery that
       // another invocation must not resend. The day key also survives primary PITR.
       daily.entries[id] = { status: "unknown" };
       this.kv.put(DELIVERY_KEY, daily);
-      const outcome = await postResult(config, recipient, date, daily.text, this.fetcher, this.now);
+      let outcome = await postResult(config, recipient, date, message, keySuffix, this.fetcher, this.now);
+      let finalPlain = usePlain;
+
+      // If QQ explicitly rejected native Markdown before delivery (syntax or
+      // platform policy, not recipient/quota refusal), fall back once to plain
+      // text with a distinct Idempotency-Key.
+      const canFallbackPlain = !usePlain && recipient.platform === "qq" && message.format === "markdown" &&
+        outcome.status === "rejected" && (outcome.deliveryState === "rejected" || outcome.httpStatus === 400) &&
+        !QQ_TERMINAL_RECIPIENT_CODES.has(outcome.platformCode) && Boolean(daily.text);
+      if (canFallbackPlain) {
+        log("warn", "Bot Gateway rejected QQ markdown; falling back to plain text", {
+          date, httpStatus: outcome.httpStatus, platformCode: outcome.platformCode ?? null,
+        });
+        finalPlain = true;
+        outcome = await postResult(config, recipient, date, { type: "text", text: daily.text }, ":plain", this.fetcher, this.now);
+      }
+
       const latest = this.kv.get(DELIVERY_KEY);
       if (latest?.date === date) {
-        latest.entries[id] = outcome;
+        latest.entries[id] = persistableOutcome(outcome, finalPlain);
         this.kv.put(DELIVERY_KEY, latest);
       }
       if (outcome.status !== "sent") {

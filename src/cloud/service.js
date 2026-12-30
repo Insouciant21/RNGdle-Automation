@@ -15,7 +15,7 @@ import { defaultDayRecord, determineWorkflowStage, notifyAuthenticationRequired,
 import { createReturnLikeState, isReturnLikeState, processReturnLikes } from "../rngdle-likes.js";
 import { parseInboundAuthEmail } from "../inbound-auth.js";
 import { PitError, parseRestoreRequest } from "./pitr.js";
-import { botReportText } from "./bot-notifications.js";
+import { buildBotReport } from "./bot-notifications.js";
 import {
   SETTINGS_STORAGE_KEY,
   sanitizeStoredOverrides,
@@ -340,12 +340,18 @@ export class AutomationService {
   async rpcBotReport(date) {
     if (utcDate(this.now()) !== date || (await this.guardSnapshot()).blocked || (await this.meta()).paused) return null;
     const day = await this.day(date);
-    // The roll and optional poem are persisted when the email stage becomes
-    // eligible. Bot delivery is independent of the result of sending email.
+    // Wait until the email stage has checked achievements (or reached a terminal
+    // email outcome) so the report includes the achievements snapshot while
+    // remaining independent of whether sending email succeeds.
     if (!day?.result || !["email_pending", "success", "delivery_unknown"].includes(day.status)) return null;
+    if (!day.achievementsCheckedAt && day.status === "email_pending") return null;
     const rolledAt = Date.parse(day.rolledAt);
     if (!Number.isFinite(rolledAt)) return null;
-    return { rolledAt, text: botReportText(date, day.result) };
+    const baseUrl = (await this.config().catch(() => null))?.rngdle?.baseUrl;
+    return {
+      rolledAt,
+      ...buildBotReport(date, day.result, { achievements: day.achievements ?? null, baseUrl }),
+    };
   }
 
   async readWorkflowState(date) {
