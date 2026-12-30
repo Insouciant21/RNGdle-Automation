@@ -43,6 +43,11 @@ const expectedObservability = {
   },
 };
 
+const gatewayBuildValue = process.env.BOT_GATEWAY_URL?.trim();
+const expectedGatewayBinding = gatewayBuildValue
+  ? { BOT_GATEWAY_URL: { type: "text", value: new URL(gatewayBuildValue).origin } }
+  : {};
+
 function validWorkerConfig() {
   return {
     name: "rngdle-automation",
@@ -62,6 +67,7 @@ function validWorkerConfig() {
       AI_GATEWAY_ID: { type: "text", value: "rngdle-automation" },
       LLM_MODEL: { type: "text", value: "@cf/deepseek-ai/deepseek-v4.1-flash-1214" },
       LLM_MAX_ATTEMPTS: { type: "text", value: "3" },
+      ...expectedGatewayBinding,
       RNGDLE_EMAIL: { type: "secret" },
       MAIL_FROM: { type: "secret" },
       MAIL_TO: { type: "secret" },
@@ -106,6 +112,7 @@ test("cloudflare.config.ts declares committed production vars, domains, and reso
     "ACCESS_ADMIN_AUD",
     "ACCESS_AUD",
     "AI_GATEWAY_ID",
+    ...Object.keys(expectedGatewayBinding),
     "CONTROL_PUBLIC_URL",
     "LLM_MAX_ATTEMPTS",
     "LLM_MODEL",

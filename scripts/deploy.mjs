@@ -8,7 +8,9 @@ import configFn, { runtimeVars } from "../cloudflare.config.ts";
 export const projectRoot = resolve(import.meta.dirname, "..");
 
 export const REQUIRED_SECRET_BINDINGS = Object.freeze(["MAIL_FROM", "MAIL_TO", "RNGDLE_EMAIL"]);
-export const OPTIONAL_SECRET_BINDINGS = Object.freeze(["INBOUND_AUTH_FROM", "INBOUND_AUTH_TO"]);
+export const OPTIONAL_SECRET_BINDINGS = Object.freeze([
+  "INBOUND_AUTH_FROM", "INBOUND_AUTH_TO", "BOT_GATEWAY_SIGNING_SECRET", "BOT_GATEWAY_API_TOKEN",
+]);
 const ALLOWED_SECRET_FILE_KEYS = new Set([...REQUIRED_SECRET_BINDINGS, ...OPTIONAL_SECRET_BINDINGS]);
 
 function describeKey(name) {

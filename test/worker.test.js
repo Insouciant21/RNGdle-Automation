@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import test from "node:test";
 import { registerHooks } from "node:module";
 import { MemoryStorage } from "./helpers/cloud-fixture.js";
@@ -167,6 +168,70 @@ test("email() preserves DO rejection reason and falls back to a default reason",
 
 import { deriveCsrfToken, INTERNAL_HEADERS } from "../src/access-auth.js";
 import { createJwtFixture } from "./helpers/access-fixture.js";
+
+test("Bot Gateway has one signed ingress while code issuance and revocation require Access and CSRF", async () => {
+  const fixture = await createJwtFixture();
+  const origin = fixture.env.CONTROL_PUBLIC_URL;
+  const endpoint = origin + "/api/bot/gateway";
+  const settings = origin + "/api/bot/notifications";
+  const secret = "test-gateway-signing-secret";
+  const namespace = {
+    idFromName: (name) => name,
+    getByName(name) {
+      assert.equal(name, "bot-notifications");
+      return notifications;
+    },
+  };
+  const env = {
+    ...fixture.env,
+    BOT_GATEWAY_URL: "https://bot.example.test",
+    BOT_GATEWAY_SIGNING_SECRET: secret,
+    BOT_GATEWAY_API_TOKEN: "test-gateway-api-token",
+    AUTOMATION: namespace,
+  };
+  const notifications = new workerModule.Automation({
+    id: { equals(name) { return name === "bot-notifications"; } },
+    storage: new MemoryStorage(),
+  }, env);
+  await assert.rejects(() => notifications.rpcStatus(), /only serves notification RPCs/);
+  const send = (url, init) => worker.fetch(new Request(url, init), env, {});
+  assert.equal((await send(endpoint, { method: "POST", body: "{}" })).status, 401);
+  assert.equal((await send(endpoint, { method: "GET" })).status, 405);
+  assert.equal((await send(endpoint, { method: "POST", body: "0".repeat(128 * 1024 + 1) })).status, 413);
+  assert.equal((await send(settings, { method: "POST" })).status, 401);
+
+  const token = await fixture.browserJwt();
+  const csrf = await deriveCsrfToken(token, env.ACCESS_AUD, "user-sub-123");
+  const auth = { "cf-access-jwt-assertion": token, origin };
+  assert.equal((await send(settings, { method: "POST", headers: auth })).status, 403);
+  const headers = { ...auth, "x-csrf-token": csrf };
+  const created = await send(settings, { method: "POST", headers });
+  assert.equal(created.status, 201);
+  const { code } = await created.json();
+
+  const body = JSON.stringify({
+    version: 1, deliveryId: "qq:message-1", timestamp: new Date().toISOString(),
+    bot: { id: "qq-bot", platform: "qq" },
+    event: {
+      type: "message.created", scene: "c2c", sender: { id: "user-openid" },
+      conversation: { id: "chat-openid" }, command: { name: "bind", args: [code] },
+    },
+  });
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const signature = createHmac("sha256", secret).update(timestamp + "." + body).digest("hex");
+  const signed = {
+    "x-gateway-action": "event", "x-gateway-timestamp": timestamp,
+    "x-gateway-signature": `v1=${signature}`, "x-gateway-delivery-id": "qq:message-1",
+  };
+  assert.equal((await send(endpoint + "/other", { method: "POST", headers: signed, body })).status, 401);
+  assert.equal((await send(endpoint, { method: "POST", headers: signed, body })).status, 200);
+
+  const { bindings } = await (await send(settings, { headers: auth })).json();
+  assert.equal(bindings.length, 1);
+  assert.equal(bindings[0].target, "openid");
+  assert.equal((await send(`${settings}/${bindings[0].id}`, { method: "DELETE", headers })).status, 200);
+  assert.deepEqual(notifications.botBindings(), []);
+});
 
 test("fetch() verifies Access JWTs for /api/*, enforces Origin+CSRF on writes, and strips client-spoofed internal headers", async () => {
   const f = await createJwtFixture();

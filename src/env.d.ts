@@ -22,5 +22,8 @@ declare namespace Cloudflare {
     ACCESS_LOCAL_DEV_MODE?: string;
     ACCESS_LOCAL_JWKS_JSON?: string;
     CONTROL_PUBLIC_URL?: string;
+    BOT_GATEWAY_URL?: string;
+    BOT_GATEWAY_SIGNING_SECRET?: string;
+    BOT_GATEWAY_API_TOKEN?: string;
   }
 }
