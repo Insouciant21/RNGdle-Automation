@@ -612,7 +612,8 @@ test("Guard DO vs primary DO isolation via real Automation class: guard never in
   const { Automation } = await loadWorkerModuleWithMocks();
   const ns = {
     idFromName(name) {
-      const hex = name === "pitr-guard" ? "b".repeat(64) : "a".repeat(64);
+      const octet = { primary: "a", "pitr-guard": "b", "bot-notifications": "c" }[name];
+      const hex = octet.repeat(64);
       return { hex, equals(other) { return Boolean(other) && (other.hex === hex || other.toString() === hex); } };
     },
     getByName(name) {

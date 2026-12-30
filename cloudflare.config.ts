@@ -3,6 +3,18 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseEnv } from "node:util";
 
+function readBotGatewayUrl() {
+  const value = process.env.BOT_GATEWAY_URL?.trim();
+  if (!value) return {};
+  try {
+    const url = new URL(value);
+    if (url.protocol === "https:" && url.href === url.origin + "/") return { BOT_GATEWAY_URL: url.origin };
+  } catch {
+    // Keep misconfigured credential material out of build logs.
+  }
+  throw new Error("BOT_GATEWAY_URL must be an HTTPS origin");
+}
+
 export const runtimeVars = {
   CONTROL_PUBLIC_URL: "https://rngdle.moeblue.top",
   ACCESS_AUD: "3354a821899f9156c926dc14f42f431cfb874e56acc5fb6677b43ba47090a75b",
@@ -10,6 +22,7 @@ export const runtimeVars = {
   LLM_MODEL: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
   LLM_MAX_ATTEMPTS: "3",
   AI_GATEWAY_ID: "rngdle-automation",
+  ...readBotGatewayUrl(),
 };
 
 function readLocalDevVars() {

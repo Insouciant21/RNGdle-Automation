@@ -5,8 +5,15 @@ import { AccessAuthError, assertBrowserCsrf, buildInternalRequest, verifyAccessR
 import { runDailyWorkflowLoop } from "./cloud/workflow-loop.js";
 import { ensureDailyWorkflowForDate, handleScheduledCron, wakeDailyWorkflow } from "./cloud/workflow-scheduler.js";
 import { PITR_GUARD_DO_KEY, PITR_GUARD_NAME, PitCoordinator, createGuardDoBackend } from "./cloud/pitr.js";
+import {
+  BOT_GATEWAY_PATH, BOT_NOTIFICATIONS_NAME, BOT_SETTINGS_PATH, MAX_BOT_EVENT_BYTES,
+  BotNotifications, botGatewayConfig, handleBotGateway,
+} from "./cloud/bot-notifications.js";
 
 const MAX_EMAIL_BYTES = 2 * 1024 * 1024;
+const privateJson = (value, status = 200) => Response.json(value, {
+  status, headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+});
 
 async function readBoundedStream(stream, maximum) {
   const chunks = [];
@@ -30,6 +37,26 @@ function authErrorResponse(error) {
   );
 }
 
+function botStub(env) {
+  return env.AUTOMATION.getByName(BOT_NOTIFICATIONS_NAME);
+}
+
+async function botSettings(request, pathname, env) {
+  const enabled = Boolean(botGatewayConfig(env));
+  const atRoot = pathname === BOT_SETTINGS_PATH;
+  if (atRoot && request.method === "GET") {
+    return privateJson({ enabled, bindings: enabled ? await botStub(env).botBindings() : [] });
+  }
+  if (!enabled) return privateJson({ message: "Bot notifications are not configured" }, 503);
+  if (atRoot && request.method === "POST") return privateJson(await botStub(env).botIssueCode(), 201);
+  const bindingId = pathname.slice(BOT_SETTINGS_PATH.length + 1);
+  if (request.method === "DELETE" && /^[0-9a-f]{64}$/.test(bindingId)) {
+    await botStub(env).botRevoke(bindingId);
+    return privateJson({ ok: true });
+  }
+  return privateJson({ message: "Not found" }, 404);
+}
+
 export class DailyWorkflow extends WorkflowEntrypoint {
   async run(event, step) {
     return runDailyWorkflowLoop(event, step, () => this.env.AUTOMATION.getByName("primary"));
@@ -37,6 +64,8 @@ export class DailyWorkflow extends WorkflowEntrypoint {
 }
 
 export class Automation extends DurableObject {
+  #notifications = null;
+
   constructor(ctx, env) {
     super(ctx, env);
     const namespace = env?.AUTOMATION;
@@ -52,6 +81,12 @@ export class Automation extends DurableObject {
       this.service = null;
       this.pit = null;
       this.guardReady = Promise.resolve();
+      return;
+    }
+
+    if (canIdentify && ctx.id.equals(namespace.idFromName(BOT_NOTIFICATIONS_NAME))) {
+      // This isolated database owns opt-ins and send receipts across primary restores.
+      this.#notifications = new BotNotifications(ctx.storage);
       return;
     }
 
@@ -103,6 +138,7 @@ export class Automation extends DurableObject {
   }
 
   assertPrimary() {
+    if (this.#notifications) throw new Error("bot-notifications instance only serves notification RPCs");
     if (this.isPitGuard) {
       const error = new Error("pitr-guard instance only serves internal guard record RPCs");
       error.statusCode = 403;
@@ -141,11 +177,30 @@ export class Automation extends DurableObject {
   workflowWatchdogSnapshot(date) { return this.#forPrimary((s) => s.workflowWatchdogSnapshot(date)); }
   ensureLikesAlarm() { return this.#forPrimary((s) => s.ensureLikesAlarm()); }
   pitrGuardActive() { return this.#forPrimary((s) => s.pitrGuardActive()); }
+
+  #botStore() {
+    if (!this.#notifications) throw new Error("Notification RPC requires the bot-notifications instance");
+    return this.#notifications;
+  }
+  botBindings() { return this.#botStore().bindings(); }
+  botIssueCode() { return this.#botStore().issueCode(); }
+  botRevoke(id) { this.#botStore().revoke(id); }
+  botCommand(message) { return this.#botStore().command(message); }
 }
 
 export default {
   async fetch(request, env, ctx) {
     const { pathname } = new URL(request.url);
+    // The exact gateway path authenticates the original body with its own
+    // HMAC. All other /api/* routes continue through Access and browser CSRF.
+    if (pathname === BOT_GATEWAY_PATH) {
+      const config = botGatewayConfig(env);
+      if (!config) return privateJson({ message: "Not found" }, 404);
+      if (request.method !== "POST") return privateJson({ message: "Method not allowed" }, 405);
+      const raw = await readBoundedStream(request.body, MAX_BOT_EVENT_BYTES);
+      if (!raw) return privateJson({ message: "Request body is too large" }, 413);
+      return handleBotGateway(request.headers, raw, config.signingSecret, (command) => botStub(env).botCommand(command));
+    }
     const isAdminPath = pathname === "/__admin" || pathname.startsWith("/__admin/");
     const isApiPath = pathname.startsWith("/api/") || pathname.startsWith("/preview/");
 
@@ -162,6 +217,9 @@ export default {
         return authErrorResponse(error);
       }
 
+      if (pathname === BOT_SETTINGS_PATH || pathname.startsWith(BOT_SETTINGS_PATH + "/")) {
+        return botSettings(request, pathname, env);
+      }
       let body;
       if (request.body) {
         const maximum = pathname.endsWith("/import") ? 2 * 1024 * 1024 : 32768;

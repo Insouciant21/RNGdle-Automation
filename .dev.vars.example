@@ -15,3 +15,6 @@ POEM_ENABLED=false
 # RETURN_LIKES_ENABLED=false
 # INBOUND_AUTH_TO=rngdle-auth-secret@inbox.example.com
 # INBOUND_AUTH_FROM=player@example.com
+# BOT_GATEWAY_URL=https://bot.example.com
+# BOT_GATEWAY_SIGNING_SECRET=
+# BOT_GATEWAY_API_TOKEN=
