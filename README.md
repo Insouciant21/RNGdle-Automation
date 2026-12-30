@@ -65,7 +65,7 @@ mise run build
 - 已完成日期直接跳过；已有 roll 或诗歌会复用，不重复生成或提交
 - 第一路准备日报时会尝试拉取一份只读成就快照（最多 10 秒），两路报告及其重试共用。拉取失败时仍可发送日报。`Overview` 的 `Refresh` 可手动刷新所选日期的本地快照。
 - 回赞生产默认开启，每 60 分钟检查一次，每天最多 10 次；同一用户的多个通知只回赞一次，已有自己的心或 roll 过旧时跳过
-- 6 个部署普通变量（`CONTROL_PUBLIC_URL`、`ACCESS_AUD`、`ACCESS_ADMIN_AUD`、`LLM_MODEL`、`LLM_MAX_ATTEMPTS`、`AI_GATEWAY_ID`）在 `cloudflare.config.ts` 声明并随部署同步；12 个运行参数存储在 Durable Object SQLite 中，直接在 Control `Settings` 页面修改并立即生效；敏感凭证由 Workers Secrets 提供
+- 6 个部署普通变量（`CONTROL_PUBLIC_URL`、`ACCESS_AUD`、`ACCESS_ADMIN_AUD`、`LLM_MODEL`、`LLM_MAX_ATTEMPTS`、`AI_GATEWAY_ID`）在 `cloudflare.config.ts` 声明并随部署同步。12 个运行参数在 Control `Settings` 页面自动保存到 Durable Object SQLite。开关与下拉选项直接保存，数值在离开输入框或按 Enter 时保存。敏感凭证由 Workers Secrets 提供。
 - 控制台认证：浏览器通过 Cloudflare Access 登录后持有 RS256 JWT（`Cf-Access-Jwt-Assertion` 头或 `CF_Authorization` Cookie）；Worker 使用 `jose` 对每个请求独立校验签名、`iss`、`aud`（`ACCESS_AUD`）、`exp`、`iat`、`sub` 与 `type === "app"`，浏览器 API（`/api/*` 与 `/preview/*`）写操作额外要求严格同源 `Origin` 与由 JWT 派生的 `HMAC-SHA256` CSRF Token。登出指向 `/cdn-cgi/access/logout`（Access 全局会话登出）
 - 日报邮件在调用发送绑定前持久化 `deliveryState: "sending"`。被明确拒绝时按邮件重试间隔在当日重试；超时（30 秒）、连接重置或中断后无法确认的发送记为 `deliveryState: "unknown"`，由操作员核对后手动发送。Overview 的 Email 区域单独显示投递状态。
 - **失败告警**：Cloudflare Observability Threshold Monitor 监听 `workflow_stage_failed`。Worker 邮件开关开启时，同阶段连续失败至少 2 次且首次失败已过 30 分钟，后台会发送一次去重告警。发送前持久化告警尝试时间。滚动任务、作诗与邮件投递各自记录重试；`workflow_auth_required` 和 `workflow_delivery_unknown` 使用独立事件。
