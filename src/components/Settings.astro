@@ -20,9 +20,9 @@ const groupFields = (key: string): [string, SettingsField][] =>
   <div class="view-header">
     <div>
       <h1 class="view-title">Settings</h1>
-      <p class="view-kicker">Automation and model preferences</p>
+      {fields && <p class="view-kicker">Changes save automatically.</p>}
     </div>
-    <span id="settings-state-tag" class={`tag ${fields ? 'success' : 'warning'}`}>{fields ? 'Saved' : 'Unavailable'}</span>
+    <span id="settings-state-tag" class={`tag ${fields ? 'success' : 'warning'}`} role="status">{fields ? 'Saved' : 'Unavailable'}</span>
   </div>
 
   <form id="settings-form" class="settings-form" autocomplete="off">
@@ -46,14 +46,14 @@ const groupFields = (key: string): [string, SettingsField][] =>
               </div>
               <div class="settings-control">
                 {field.type === 'boolean' ? (
-                  <input class="settings-checkbox" type="checkbox" id={`setting-${name}`} name={name} data-setting-input={name} data-setting-type="boolean" checked={Boolean(field.value)} />
+                  <input class="settings-checkbox" type="checkbox" id={`setting-${name}`} name={name} data-setting-input={name} checked={Boolean(field.value)} />
                 ) : field.type === 'enum' ? (
-                  <select class="select settings-select" id={`setting-${name}`} name={name} data-setting-input={name} data-setting-type="enum">
+                  <select class="select settings-select" id={`setting-${name}`} name={name} data-setting-input={name}>
                     {(field.options ?? []).map((option) => <option value={option} selected={option === field.value}>{option}</option>)}
                   </select>
                 ) : (
                   <div class="settings-number-wrap">
-                    <input class="input settings-number" type="number" step="1" min={field.min} max={field.max} id={`setting-${name}`} name={name} data-setting-input={name} data-setting-type="integer" value={field.value == null || typeof field.value === "boolean" ? undefined : field.value} />
+                    <input class="input settings-number" type="number" required step="1" min={field.min} max={field.max} id={`setting-${name}`} name={name} data-setting-input={name} value={field.value == null || typeof field.value === "boolean" ? undefined : field.value} />
                     {field.unit && <span class="settings-unit">{field.unit}</span>}
                   </div>
                 )}
@@ -65,13 +65,13 @@ const groupFields = (key: string): [string, SettingsField][] =>
       </section>
     ))}
 
-    <div class="settings-actions">
-      <div id="settings-feedback" class="feedback" role="status" aria-live="polite"></div>
+    {fields && <div class="settings-actions">
+      <div id="settings-feedback" class="feedback error" role="status"></div>
       <div class="settings-buttons">
+        <button id="settings-retry" class="button" type="button" hidden>Retry save</button>
         <button id="settings-reset-all" class="button secondary" type="button">Reset all to defaults</button>
-        <button id="settings-save" class="button" type="submit">Save settings</button>
       </div>
-    </div>
+    </div>}
   </form>
 
   <section class="section bot-settings" id="bot-settings" aria-labelledby="bot-settings-title" hidden>

@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { importJWK, SignJWT } from "jose";
 import { deriveCsrfToken } from "../../src/access-auth.js";
-import { bundle } from "../helpers/cloud-fixture.js";
+import { bundle, fixtureConfig } from "../helpers/cloud-fixture.js";
 
 const ISSUER = "https://insouciant21.cloudflareaccess.com";
 const BROWSER_AUD = "e2e-browser-aud";
@@ -267,8 +267,7 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   const emailNotifications = page.getByRole("checkbox", { name: "Email notifications" });
   const botReports = page.getByRole("checkbox", { name: "Bot daily reports" });
   await emailNotifications.uncheck();
-  await page.getByRole("button", { name: "Save settings", exact: true }).click();
-  await expect(page.locator("#settings-feedback")).toContainText("Settings saved");
+  await expect(page.locator("#settings-state-tag")).toHaveText("Saved");
   await page.reload();
   await expect(emailNotifications).not.toBeChecked();
   await expect(botReports).toBeChecked();
@@ -293,6 +292,144 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   await page.screenshot({ path: "test-results/control-mobile.png" });
   await expect(page.getByRole("link", { name: "Sign out", exact: true })).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test("Settings save rapid edits in order and preserve newer edits while a response is pending", async ({ page }) => {
+  await loginBrowser(page);
+  await page.goto("/settings");
+  const bot = page.getByRole("checkbox", { name: "Bot daily reports" });
+  const thinking = page.getByRole("combobox", { name: "Reasoning effort" });
+  const state = page.locator("#settings-state-tag");
+  const checked = await bot.isChecked();
+  const effort = (await thinking.inputValue()) === "high" ? "low" : "high";
+  const releases = [Promise.withResolvers(), Promise.withResolvers()];
+  const patches = [];
+  await page.route("**/api/settings", async (route) => {
+    const index = patches.push(route.request().postDataJSON()) - 1;
+    await releases[index]?.promise;
+    await route.continue();
+  });
+
+  try {
+    await bot.setChecked(!checked);
+    await expect.poll(() => patches.length).toBe(1);
+    await bot.setChecked(checked);
+    await thinking.selectOption(effort);
+    await expect(state).toHaveText("Saving…");
+    expect(patches).toEqual([{ BOT_NOTIFICATIONS_ENABLED: !checked }]);
+
+    releases[0].resolve();
+    await expect.poll(() => patches.length).toBe(2);
+    await expect(bot).toBeChecked({ checked });
+    await expect(thinking).toHaveValue(effort);
+  } finally {
+    for (const release of releases) release.resolve();
+  }
+
+  await expect(state).toHaveText("Saved");
+  expect(patches[1]).toEqual({ BOT_NOTIFICATIONS_ENABLED: checked, LLM_THINKING: effort });
+  await page.reload();
+  await expect(bot).toBeChecked({ checked });
+  await expect(thinking).toHaveValue(effort);
+});
+
+test("Settings preserve failed and queued saves after navigating away", async ({ page }) => {
+  await loginBrowser(page);
+  await page.goto("/settings");
+  const bot = page.getByRole("checkbox", { name: "Bot daily reports" });
+  const interval = page.getByRole("spinbutton", { name: "RNGdle retry interval" });
+  const checked = !(await bot.isChecked());
+  const nextValue = (await interval.inputValue()) === "17" ? "18" : "17";
+  const failure = Promise.withResolvers();
+  const patches = [];
+  await page.route("**/api/settings", async (route) => {
+    patches.push(route.request().postDataJSON());
+    if (patches.length === 1) {
+      await failure.promise;
+      await route.fulfill({ status: 503, json: { message: "Settings temporarily unavailable." } });
+    } else {
+      await route.continue();
+    }
+  });
+
+  try {
+    await bot.setChecked(checked);
+    await expect.poll(() => patches.length).toBe(1);
+    await interval.fill(nextValue);
+    await interval.press("Enter");
+    await page.getByRole("link", { name: "Logs", exact: true }).click();
+    await expect(page).toHaveURL(/\/logs$/);
+    await page.getByRole("link", { name: "Settings", exact: true }).click();
+  } finally {
+    failure.resolve();
+  }
+
+  const state = page.locator("#settings-state-tag");
+  await expect(page).toHaveURL(/\/settings$/);
+  await expect(state).toHaveText("Save failed");
+  await expect(page.locator("#settings-feedback")).toContainText("Settings temporarily unavailable");
+  await expect(bot).toBeChecked({ checked });
+  await expect(interval).toHaveValue(nextValue);
+  expect(patches).toEqual([{ BOT_NOTIFICATIONS_ENABLED: checked }]);
+
+  await page.getByRole("button", { name: "Retry save" }).click();
+  await expect(state).toHaveText("Saved");
+  expect(patches[1]).toEqual({ BOT_NOTIFICATIONS_ENABLED: checked, RETRY_MINUTES: Number(nextValue) });
+  await page.reload();
+  await expect(bot).toBeChecked({ checked });
+  await expect(interval).toHaveValue(nextValue);
+});
+
+test("Settings validate numeric edits, retain a failed save for retry, and reset to defaults", async ({ page }) => {
+  await loginBrowser(page);
+  await page.goto("/settings");
+  const bot = page.getByRole("checkbox", { name: "Bot daily reports" });
+  const interval = page.getByRole("spinbutton", { name: "RNGdle retry interval" });
+  const nextValue = (await interval.inputValue()) === "17" ? "18" : "17";
+  const state = page.locator("#settings-state-tag");
+  const feedback = page.locator("#settings-feedback");
+  const patches = [];
+  await page.route("**/api/settings", async (route) => {
+    patches.push(route.request().postDataJSON());
+    if (patches.length === 2) {
+      await route.fulfill({ status: 503, json: { message: "Settings temporarily unavailable." } });
+    } else {
+      await route.continue();
+    }
+  });
+
+  await interval.fill("");
+  await interval.press("Tab");
+  await expect(interval).toHaveAttribute("aria-invalid", "true");
+  await expect(feedback).toContainText("must be a whole number between 1 and 180");
+
+  await interval.fill("17.00000001");
+  await interval.press("Tab");
+  await expect(interval).toHaveAttribute("aria-invalid", "true");
+  const checked = !(await bot.isChecked());
+  await bot.setChecked(checked);
+  await expect.poll(() => patches.length).toBe(1);
+  expect(patches[0]).toEqual({ BOT_NOTIFICATIONS_ENABLED: checked });
+  await expect(state).toHaveText("Unsaved");
+
+  await interval.fill(nextValue);
+  await expect(state).toHaveText("Unsaved");
+  expect(patches).toHaveLength(1);
+  await interval.press("Enter");
+  await expect(state).toHaveText("Save failed");
+  await expect(feedback).toContainText("Settings temporarily unavailable");
+  await expect(interval).toHaveValue(nextValue);
+  await page.getByRole("button", { name: "Retry save" }).click();
+  await expect(state).toHaveText("Saved");
+  const patch = { RETRY_MINUTES: Number(nextValue) };
+  expect(patches.slice(1)).toEqual([patch, patch]);
+
+  await page.reload();
+  await expect(interval).toHaveValue(nextValue);
+  await page.getByRole("button", { name: "Reset all to defaults" }).click();
+  await expect(state).toHaveText("Saved");
+  await expect(interval).toHaveValue(String(fixtureConfig.schedule.retryMinutes));
+  expect(patches[3].RETRY_MINUTES).toBeNull();
 });
 
 test("Bot settings recover from load errors and update a binding on a narrow screen", async ({ page }) => {
@@ -463,7 +600,6 @@ test("Stale CSRF after Access renewal in another tab preserves Settings edits an
 
   const checkbox = page.locator('input[name="POEM_ENABLED"]');
   const initialChecked = await checkbox.isChecked();
-  await checkbox.setChecked(!initialChecked);
 
   // Simulate another tab renewing Access: cookie now holds a different valid JWT,
   // while the open page still holds CSRF derived from firstToken.
@@ -471,7 +607,7 @@ test("Stale CSRF after Access renewal in another tab preserves Settings edits an
   expect(renewedToken).not.toBe(firstToken);
   await page.context().addCookies([{ name: "CF_Authorization", value: renewedToken, url: ORIGIN }]);
 
-  await page.getByRole("button", { name: "Save settings", exact: true }).click();
+  await checkbox.setChecked(!initialChecked);
   await expect(page.locator("#settings-feedback")).toHaveClass(/error/);
   await expect(page.locator("#settings-feedback")).toContainText("security token is stale");
   // Unsaved edit is preserved on screen and we were not redirected to Access login.
@@ -481,14 +617,13 @@ test("Stale CSRF after Access renewal in another tab preserves Settings edits an
   // Reload refreshes SSR CSRF for the renewed cookie; retry then succeeds.
   await page.reload();
   await expect(page.locator("#view-settings")).toHaveAttribute("data-settings-loaded", "true");
-  await page.locator('input[name="POEM_ENABLED"]').setChecked(!initialChecked);
-  await page.getByRole("button", { name: "Save settings", exact: true }).click();
-  await expect(page.locator("#settings-feedback")).toContainText("Settings saved");
+  await expect(checkbox).toBeChecked({ checked: initialChecked });
+  await checkbox.setChecked(!initialChecked);
+  await expect(page.locator("#settings-state-tag")).toHaveText("Saved");
 
   // Restore original state.
-  await page.locator('input[name="POEM_ENABLED"]').setChecked(initialChecked);
-  await page.getByRole("button", { name: "Save settings", exact: true }).click();
-  await expect(page.locator("#settings-feedback")).toContainText("Settings saved");
+  await checkbox.setChecked(initialChecked);
+  await expect(page.locator("#settings-state-tag")).toHaveText("Saved");
 });
 
 test("Achievement card transitions from empty SSR to refreshed snapshot and reloads inline preview", async ({ page }) => {

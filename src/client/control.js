@@ -17,6 +17,10 @@ const byId = (id) => document.getElementById(id);
 let mailRecipients = [];
 let csrfToken = null;
 let pollTimer = null;
+const pendingSettingsEdits = new Map();
+let pendingSettingsSave = null;
+let settingsSaveError = "";
+let settingsView = null;
 let latestOverview = null;
 let selectedDate = null;
 let cachedLogs = [];
@@ -826,23 +830,98 @@ function setup() {
   }
 }
 
-document.addEventListener("astro:before-preparation", () => {
+document.addEventListener("astro:before-preparation", (event) => {
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
   }
+  const active = document.activeElement;
+  if (active?.matches('#settings-form input[type="number"]')) active.blur();
+  if (event.to.pathname === "/settings" || event.to.pathname === "/settings/") {
+    const loadPage = event.loader;
+    event.loader = async () => {
+      // A quick return to Settings should read the confirmed values in SSR.
+      await pendingSettingsSave;
+      if (!event.signal.aborted) await loadPage();
+    };
+  }
 });
+
+async function sendSettingsEdits() {
+  try {
+    if (!csrfToken) throw new Error("Session token is missing; reload the page.");
+    while (pendingSettingsEdits.size) {
+      const batch = [...pendingSettingsEdits];
+      const patch = Object.fromEntries(batch.map(([name, edit]) => [name, edit.value]));
+      const snapshot = await request("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+        keepalive: true,
+      });
+      for (const [name, edit] of batch) {
+        // The response only completes the edit sent in this batch.
+        const completed = pendingSettingsEdits.get(name) === edit;
+        if (completed) pendingSettingsEdits.delete(name);
+        settingsView?.applySavedField(name, snapshot.fields[name], completed);
+      }
+    }
+  } catch (error) {
+    settingsSaveError = error.message || "Failed to save settings.";
+  }
+}
+
+function saveSettings() {
+  if (!pendingSettingsSave && pendingSettingsEdits.size) {
+    settingsSaveError = "";
+    pendingSettingsSave = sendSettingsEdits().finally(() => {
+      pendingSettingsSave = null;
+      settingsView?.renderState();
+    });
+  }
+  settingsView?.renderState();
+}
 
 function setupSettings() {
   const form = byId("settings-form");
-  if (!form || form.dataset.bound === "true") return;
+  if (!form || byId("view-settings").dataset.settingsLoaded !== "true") {
+    settingsView = null;
+    return;
+  }
+  if (form.dataset.bound === "true") return;
   form.dataset.bound = "true";
-  const dirtyFields = new Set();
-
+  const tag = byId("settings-state-tag");
   const feedback = byId("settings-feedback");
-  const saveButton = byId("settings-save");
-  const resetAllButton = byId("settings-reset-all");
-  const inputs = () => Array.from(form.querySelectorAll("[data-setting-input]"));
+  const retry = byId("settings-retry");
+  const readValue = (input) => {
+    if (input.type === "checkbox") return input.checked;
+    if (input.type === "number") return input.valueAsNumber;
+    return input.value;
+  };
+  const writeValue = (input, value) => {
+    if (input.type === "checkbox") input.checked = value;
+    else input.value = String(value);
+  };
+  const isValid = (input) => input.validity.valid
+    && (input.type !== "number" || Number.isInteger(input.valueAsNumber));
+  const fields = new Map(Array.from(form.querySelectorAll("[data-setting-input]"),
+    (input) => [input.name, { input, savedValue: readValue(input), draft: false }]));
+
+  const renderState = () => {
+    const invalid = form.querySelector('[aria-invalid="true"]');
+    let state = ["Saved", "success"];
+    if (pendingSettingsSave) state = ["Saving…", "active"];
+    else if (settingsSaveError) state = ["Save failed", "error"];
+    else if ([...fields.values()].some((field) => field.draft)) state = ["Unsaved", "warning"];
+    const [label, tone] = state;
+    if (tag.textContent !== label) tag.textContent = label;
+    tag.className = `tag ${tone}`;
+    const message = settingsSaveError || (invalid
+      ? `${invalid.labels[0].textContent} must be a whole number between ${invalid.min} and ${invalid.max}.`
+      : "");
+    if (feedback.textContent !== message) feedback.textContent = message;
+    retry.hidden = !settingsSaveError;
+  };
 
   const updateRowSource = (name, field) => {
     const reset = form.querySelector(`[data-setting-reset="${name}"]`);
@@ -856,102 +935,77 @@ function setupSettings() {
     }
   };
 
-  const writeFieldValue = (input, value) => {
-    if (input.dataset.settingType === "boolean") input.checked = Boolean(value);
-    else input.value = String(value);
+  const applySavedField = (name, saved, completed) => {
+    const field = fields.get(name);
+    if (!field) return;
+    field.savedValue = saved.value;
+    updateRowSource(name, saved);
+    if (completed && !field.draft) writeValue(field.input, saved.value);
   };
 
-  const applyFields = (fields, onlyNames = null) => {
-    if (!fields) return;
-    for (const [name, field] of Object.entries(fields)) {
-      if (onlyNames && !onlyNames.has(name)) continue;
-      const input = form.querySelector(`[data-setting-input="${name}"]`);
-      if (!input) continue;
-      writeFieldValue(input, field.value);
-      dirtyFields.delete(name);
-      updateRowSource(name, field);
-    }
-    const tag = byId("settings-state-tag");
-    if (tag) { tag.textContent = "Saved"; tag.className = "tag success"; }
-  };
-
-  const applySnapshot = (snapshot, onlyNames = null) => {
-    if (!snapshot?.fields) return;
-    applyFields(snapshot.fields, onlyNames);
-  };
-
-
-  const savePatch = async (patch, { label, onlyNames = null } = {}) => {
-    saveButton.disabled = true;
-    if (resetAllButton) resetAllButton.disabled = true;
-    saveButton.textContent = "Saving…";
-    feedback.className = "feedback";
-    feedback.textContent = "Saving…";
-    try {
-      if (!csrfToken) throw new Error("Session token is missing; reload the page.");
-      const snapshot = await request("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
-      });
-      // Only overwrite inputs for fields included in this request; unsaved
-      // edits to other fields stay intact on screen.
-      applySnapshot(snapshot, onlyNames ?? new Set(Object.keys(patch)));
-      feedback.className = "feedback ok";
-      feedback.textContent = label || "Settings saved and applied.";
-    } catch (error) {
-      feedback.className = "feedback error";
-      feedback.textContent = error.message || "Failed to save settings";
-    } finally {
-      saveButton.disabled = false;
-      if (resetAllButton) resetAllButton.disabled = false;
-      saveButton.textContent = "Save settings";
-    }
-  };
-
-  form.addEventListener("input", (event) => {
-    if (event.target?.name) dirtyFields.add(event.target.name);
-  });
-  form.addEventListener("change", (event) => {
-    if (event.target?.name) dirtyFields.add(event.target.name);
-  });
-
-  for (const button of form.querySelectorAll("[data-setting-reset]")) {
-    button.addEventListener("click", async () => {
-      const name = button.getAttribute("data-setting-reset");
-      await savePatch({ [name]: null }, { label: `${name} reset to default.`, onlyNames: new Set([name]) });
-    });
+  settingsView = { applySavedField, renderState };
+  for (const [name, { value }] of pendingSettingsEdits) {
+    const field = fields.get(name);
+    if (field && value !== null) writeValue(field.input, value);
   }
+  renderState();
 
-  resetAllButton?.addEventListener("click", async () => {
-    const patch = {};
-    for (const input of inputs()) patch[input.name] = null;
-    await savePatch(patch, { label: "All settings reset to defaults." });
-  });
-
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const patch = {};
-    for (const input of inputs()) {
-      if (!dirtyFields.has(input.name)) continue;
-      if (input.dataset.settingType === "boolean") patch[input.name] = input.checked;
-      else if (input.dataset.settingType === "integer") {
-        const value = Number(input.value);
-        if (!Number.isInteger(value)) {
-          feedback.className = "feedback error";
-          feedback.textContent = `${input.name} must be a whole number.`;
-          return;
-        }
-        patch[input.name] = value;
-      } else patch[input.name] = input.value;
-    }
-    if (!Object.keys(patch).length) {
-      feedback.className = "feedback";
-      feedback.textContent = "No unsaved changes.";
+  const commit = (field) => {
+    const { input } = field;
+    field.draft = !isValid(input);
+    if (field.draft) {
+      input.setAttribute("aria-invalid", "true");
+      renderState();
       return;
     }
-    await savePatch(patch);
+    input.removeAttribute("aria-invalid");
+    const value = readValue(input);
+    const queued = pendingSettingsEdits.get(input.name);
+    if (value !== (queued ? queued.value : field.savedValue)) {
+      pendingSettingsEdits.set(input.name, { value });
+      saveSettings();
+    } else {
+      renderState();
+    }
+  };
+
+  form.addEventListener("input", ({ target }) => {
+    const field = fields.get(target.name);
+    if (field?.input.type !== "number") return;
+    field.draft = true;
+    if (isValid(target)) target.removeAttribute("aria-invalid");
+    renderState();
   });
+  form.addEventListener("change", ({ target }) => {
+    const field = fields.get(target.name);
+    if (field && field.input.type !== "number") commit(field);
+  });
+  form.addEventListener("focusout", ({ target }) => {
+    const field = fields.get(target.name);
+    if (field?.draft) commit(field);
+  });
+  form.addEventListener("keydown", (event) => {
+    const field = fields.get(event.target.name);
+    if (event.key !== "Enter" || field?.input.type !== "number") return;
+    event.preventDefault();
+    commit(field);
+  });
+  form.addEventListener("submit", (event) => event.preventDefault());
+
+  const reset = (names) => {
+    for (const name of names) {
+      const field = fields.get(name);
+      field.draft = false;
+      field.input.removeAttribute("aria-invalid");
+      pendingSettingsEdits.set(name, { value: null });
+    }
+    saveSettings();
+  };
+  for (const button of form.querySelectorAll("[data-setting-reset]")) {
+    button.addEventListener("click", () => reset([button.dataset.settingReset]));
+  }
+  byId("settings-reset-all").addEventListener("click", () => reset(fields.keys()));
+  retry.addEventListener("click", saveSettings);
 }
 
 function setupBotNotifications() {
