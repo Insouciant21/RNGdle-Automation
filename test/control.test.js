@@ -7,7 +7,7 @@ import { AuthenticationRequiredError } from "../src/rngdle.js";
 import { MemoryStorage, fixtureConfig, bundle } from "./helpers/cloud-fixture.js";
 import { serviceAdminHeaders, serviceBrowserHeaders, TEST_CSRF } from "./helpers/access-fixture.js";
 
-async function setup() {
+async function setup(dependencies = {}) {
   const storage = new MemoryStorage();
   const sent = [];
   const service = new AutomationService(storage, {
@@ -16,6 +16,7 @@ async function setup() {
   }, {
     sendRoll: async (_config, date, result) => { sent.push({ type: "result", date, number: result.number }); },
     sendAuthentication: async () => { sent.push({ type: "authentication" }); },
+    ...dependencies,
   });
   const request = (path, options = {}) => service.fetch(new Request(`https://control.example.com${path}`, options));
   const data = await bundle();
@@ -29,7 +30,7 @@ async function setup() {
   const authorized = (path, options = {}) => request(path, {
     ...options, headers: { ...serviceBrowserHeaders({ method: options.method ?? "GET", origin: "https://control.example.com", ...options.headers }), ...options.headers },
   });
-  return { request, authorized, sent };
+  return { service, request, authorized, sent };
 }
 
 test("Worker control APIs expose results and previews without exposing credentials", async () => {
@@ -61,9 +62,81 @@ test("Worker control APIs expose results and previews without exposing credentia
     assert.equal((await authorized("/api/email/send", { method: "POST", body: JSON.stringify({ type }) })).status, 200);
   }
   assert.deepEqual(sent, [{ type: "result", date: "2026-10-18", number: 123456 }, { type: "authentication" }]);
+  const { logs } = await (await authorized("/api/logs?q=Control%20email%20sent")).json();
+  assert.deepEqual(logs.map(({ fields }) => fields.type).sort(), ["authentication", "result"]);
   assert.equal((await authorized("/api/email/send", {
     method: "POST", headers: { Origin: "https://evil.invalid" }, body: "{}",
   })).status, 403);
+});
+
+for (const finishPoem of [false, true]) {
+  test(`manual and automatic email share a lease when ${finishPoem ? "the poem is saved" : "poems are disabled"}`, async () => {
+    const date = "2026-10-18";
+    let clock = Date.parse(`${date}T02:00:00Z`);
+    const started = Promise.withResolvers();
+    const sending = Promise.withResolvers();
+    const poems = [];
+    const { service, authorized } = await setup({
+      now: () => new Date(clock),
+      composePoem: async () => ({ text: "A new poem" }),
+      fetchAchievements: async () => null,
+      sendRoll: async (_config, _date, result) => {
+        poems.push(result.poem ?? null);
+        if (poems.length === 1) {
+          started.resolve();
+          await sending.promise;
+        }
+        if (poems.length === 2) throw new Error("Recipient address is not allowed");
+      },
+    });
+    await service.storage.put("meta", { paused: false, authenticated: true });
+    await service.storage.updateDay(date, ({ result }) => ({ status: "poem_pending", result }));
+
+    const send = () => authorized("/api/email/send", { method: "POST", body: "{}" });
+    const manual = send();
+    try {
+      await started.promise;
+      assert.equal((await send()).status, 409);
+      if (finishPoem) await service.runWorkflowStageStep(date, "poem", "poem-test");
+      else await service.updateSettings({ POEM_ENABLED: false });
+      assert.equal((await service.day(date)).status, "success");
+      assert.ok(await service.rpcEmailNotifications(date) > clock);
+      assert.deepEqual(poems, [null]);
+    } finally {
+      sending.resolve();
+    }
+    assert.equal((await manual).status, 200);
+
+    const retryAt = await service.rpcEmailNotifications(date);
+    if (finishPoem) {
+      assert.ok(retryAt > clock);
+      assert.equal((await service.rpcOverview()).result.emailState, "retry");
+      clock = retryAt;
+      assert.equal(await service.rpcEmailNotifications(date), null);
+      assert.deepEqual(poems, [null, "A new poem", "A new poem"]);
+    } else {
+      assert.equal(retryAt, null);
+      assert.deepEqual(poems, [null]);
+    }
+    assert.equal((await service.rpcOverview()).result.emailState, "sent");
+  });
+}
+
+test("Overview allows an explicit resend after a lease expires with automatic email off", async () => {
+  const date = "2026-10-18";
+  let clock = Date.parse(`${date}T02:00:00Z`);
+  const { service, authorized, sent } = await setup({ now: () => new Date(clock) });
+  await service.updateSettings({ EMAIL_NOTIFICATIONS_ENABLED: false });
+  await service.storage.updateDay(date, ({ status, result }) => ({
+    status, result, deliveryState: "sending", deliveryStartedAt: new Date(clock).toISOString(),
+  }));
+  assert.equal((await service.rpcOverview()).result.emailState, "sending");
+  clock += 60_000;
+  assert.equal((await service.rpcOverview()).result.emailState, "delivery_unknown");
+  assert.equal((await service.day(date)).deliveryState, "sending");
+  assert.equal((await authorized("/api/email/send", { method: "POST", body: "{}" })).status, 200);
+  assert.equal(sent.length, 1);
+  assert.equal((await service.rpcOverview()).result.emailState, "sent");
 });
 
 test("Control achievements refresh validates CSRF and input and updates day snapshot without sending mail", async () => {

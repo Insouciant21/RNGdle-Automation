@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { sendAuthenticationRequiredEmail, sendFailureAlertEmail, sendRollEmail } from "../mail.js";
+import { hasResultEmailReceipt, sendAuthenticationRequiredEmail, sendFailureAlertEmail, sendRollEmail } from "../mail.js";
 import { alertErrorSummary, errorSummary, log } from "../logger.js";
 import { isCompletedDay, nextRetryAt, utcDate } from "../schedule.js";
 
@@ -57,24 +57,24 @@ export function isAmbiguousSendFailure(error) {
   return false;
 }
 
-function deliveryLeaseUntil(day) {
+export function resultEmailLeaseUntil(day) {
   if (day.inFlight?.stage === "email") return Number(day.inFlight.leaseUntil);
   return day.deliveryState === "sending" ? Date.parse(day.deliveryStartedAt) + SEND_LEASE_MS : NaN;
 }
 
 export function resultEmailPlan(day, nowMs, manual = false) {
-  if (!day?.result || !isCompletedDay(day)) return { state: "skip" };
-  const leaseUntil = deliveryLeaseUntil(day);
+  if (!day?.result || (!manual && !isCompletedDay(day))) return { state: "skip" };
+  const leaseUntil = resultEmailLeaseUntil(day);
   if (leaseUntil > nowMs) return { state: "busy", retryAt: leaseUntil };
   if (manual) return { state: "send" };
   if (day.deliveryState === "sending") return { state: "interrupted" };
-  if (day.emailSentAt || day.deliveryState === "unknown" || day.status === "delivery_unknown") return { state: "skip" };
+  if (hasResultEmailReceipt(day) || day.deliveryState === "unknown" || day.status === "delivery_unknown") return { state: "skip" };
   const retryAt = Date.parse(day.nextEmailRetryAt);
   return retryAt > nowMs ? { state: "wait", retryAt } : { state: "send" };
 }
 
 function upgradeLegacyEmailDay(day) {
-  if (!["email_pending", "delivery_unknown"].includes(day.status)) return;
+  if (!["email_pending", "delivery_unknown"].includes(day.status)) return false;
   if (day.status === "delivery_unknown") day.deliveryState = "unknown";
   day.status = "success";
   if (day.lastError) day.emailLastError = day.lastError;
@@ -91,6 +91,7 @@ function upgradeLegacyEmailDay(day) {
   delete day.inFlight;
   for (const field of ["nextRetryAt", "nextRngdleRetryAt", "nextPoemRetryAt", "failureStage",
     "firstFailureAt", "consecutiveFailures", "failureAlertAttemptedAt"]) delete day[field];
+  return true;
 }
 
 // Claim and record delivery independently of the day's roll and poem. Legacy
@@ -103,10 +104,9 @@ export async function deliverResultEmail(config, store, date, {
   const claim = await store.mutateDay(date, (day) => {
     if (!manual && utcDate(now()) !== date) return { value: { state: "skip" } };
     const plan = resultEmailPlan(day, now().getTime(), manual);
-    if (!day?.result || !isCompletedDay(day) || plan.state === "busy") return { value: plan };
+    if (!day?.result || plan.state === "busy") return { value: plan };
 
-    const legacy = day.status !== "success";
-    upgradeLegacyEmailDay(day);
+    const upgraded = upgradeLegacyEmailDay(day);
     if (plan.state === "interrupted") {
       day.deliveryState = "unknown";
       day.deliveryUnknownAt = now().toISOString();
@@ -115,7 +115,7 @@ export async function deliverResultEmail(config, store, date, {
       delete day.emailFailure;
       return { next: day, value: { state: "unknown" } };
     }
-    if (plan.state !== "send") return { ...(legacy ? { next: day } : {}), value: plan };
+    if (plan.state !== "send") return { ...(upgraded ? { next: day } : {}), value: plan };
 
     const startedAt = now().toISOString();
     day.emailAttempts = (day.emailAttempts ?? 0) + 1;
@@ -148,6 +148,7 @@ export async function deliverResultEmail(config, store, date, {
     if (!error) {
       day.deliveryState = "sent";
       day.emailSentAt = now().toISOString();
+      day.emailSentWithPoem = Boolean(claim.day.result.poem);
       day.emailMessageId = info?.messageId ?? null;
       day.emailLastError = null;
       delete day.emailFailure;
@@ -163,7 +164,7 @@ export async function deliverResultEmail(config, store, date, {
     }
 
     // A rejected optional resend does not cancel a receipt already on file.
-    if (day.emailSentAt) {
+    if (hasResultEmailReceipt(day)) {
       day.deliveryState = "sent";
       return { next: day, value: { state: "rejected" } };
     }

@@ -157,6 +157,28 @@ test("revoke and opt-in cutoffs are checked immediately before a gateway send", 
   assert.equal(attempts, 0);
 });
 
+test("a chat rebound after the roll does not keep a retry alarm scheduled", async () => {
+  let clock = now;
+  let attempts = 0;
+  const service = new BotNotifications(new MemoryStorage(), {
+    now: () => clock,
+    fetcher: async () => {
+      attempts++;
+      return Response.json({ code: "DELIVERY_RETRYABLE", deliveryState: "rejected", retryable: true, retryAfter: 60 }, { status: 503 });
+    },
+  });
+  link(service);
+  const retryAt = await service.publish(config, date, readReport);
+  assert.equal(retryAt, now + 60_000);
+
+  clock = report.rolledAt + 1000;
+  link(service);
+  assert.equal(await service.publish(config, date, readReport), null);
+  clock = retryAt + 1000;
+  assert.equal(await service.publish(config, date, readReport), null);
+  assert.equal(attempts, 1);
+});
+
 test("primary exposes today's completed roll and optional poem independently of email, pause and PITR permitting", async () => {
   let blocked = false;
   const service = new AutomationService(new MemoryStorage(), {

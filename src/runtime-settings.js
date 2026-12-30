@@ -1,4 +1,5 @@
 import { isTerminalDay } from "./schedule.js";
+import { hasResultEmailReceipt } from "./mail.js";
 
 // Plain-text Worker variables that live in Durable Object storage instead of
 // cloudflare.config.ts. These are the only runtime parameters editable from
@@ -166,7 +167,7 @@ export function reconcileDayStateForSettings(state, previousConfig, nextConfig, 
 
   if (isTerminalDay(day)) {
     const interval = nextConfig.schedule.emailRetryMinutes;
-    if (!day.nextEmailRetryAt || day.emailSentAt || day.status === "delivery_unknown" || day.deliveryState ||
+    if (!day.nextEmailRetryAt || hasResultEmailReceipt(day) || day.status === "delivery_unknown" || day.deliveryState ||
         interval === prev.schedule.emailRetryMinutes) return false;
     const deadline = Date.parse(day.nextEmailRetryAt);
     const attemptedAt = Date.parse(day.emailLastAttemptAt ?? day.lastAttemptAt);

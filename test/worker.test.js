@@ -579,9 +579,13 @@ test("watchdog wakes independent notification alarms and email retries keep the 
   let calls = 0;
   const email = objects.get("email-notifications");
   objects.set("primary", {
-    rpcEmailNotifications(day) {
+    async rpcEmailNotifications(day) {
       assert.equal(day, date);
       calls++;
+      if (calls === 2) {
+        await email.wakeNotifications(date);
+        t.mock.timers.setTime(now + 2000);
+      }
       return now + 60_000;
     },
   });
@@ -598,7 +602,8 @@ test("watchdog wakes independent notification alarms and email retries keep the 
   await email.alarm();
   assert.equal(calls, 1);
   assert.equal(await email.ctx.storage.getAlarm(), now + 60_000);
-  await email.wakeNotifications(date);
+  await email.ctx.storage.deleteAlarm();
   await email.alarm();
+  assert.equal(calls, 2);
   assert.equal(await email.ctx.storage.getAlarm(), now + 1000);
 });

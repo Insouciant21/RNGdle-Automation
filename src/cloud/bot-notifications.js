@@ -460,18 +460,21 @@ export class BotNotifications {
 
   async publish(config, date, readReport) {
     const recent = this.kv.get(DELIVERY_KEY);
+    let rolledAt = recent?.date === date ? recent.rolledAt : undefined;
     const candidates = (this.kv.get(BINDINGS_KEY) ?? []).filter(
       ({ id }) => recent?.date !== date || due(recent.entries[id], this.now()),
     );
     for (const { id } of candidates) {
       const report = await readReport();
       if (!report || utcDate(new Date(this.now())) !== date) return null;
+      rolledAt = report.rolledAt;
       const recipient = (this.kv.get(BINDINGS_KEY) ?? []).find((binding) => binding.id === id);
-      if (!recipient || recipient.boundAt > report.rolledAt) continue;
+      if (!recipient || recipient.boundAt > rolledAt) continue;
       let daily = this.kv.get(DELIVERY_KEY);
       if (daily?.date !== date) {
         daily = {
           date,
+          rolledAt,
           text: report.text,
           ...(report.messages ? { messages: report.messages } : {}),
           entries: {},
@@ -517,7 +520,9 @@ export class BotNotifications {
     }
     const daily = this.kv.get(DELIVERY_KEY);
     if (daily?.date !== date) return null;
-    const retries = (this.kv.get(BINDINGS_KEY) ?? []).map(({ id }) => daily.entries[id])
+    const retries = (this.kv.get(BINDINGS_KEY) ?? [])
+      .filter(({ boundAt }) => rolledAt === undefined || boundAt <= rolledAt)
+      .map(({ id }) => daily.entries[id])
       .filter((entry) => entry?.status === "retry" && Number.isFinite(entry.after));
     return retries.length ? Math.min(...retries.map(({ after }) => after)) : null;
   }

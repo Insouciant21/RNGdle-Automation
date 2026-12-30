@@ -12,7 +12,7 @@ Astro 控制台与 Cloudflare Workers 每日自动化服务。每天在 UTC `01:
 - 同源 `/api/*` 与邮件预览接口，实际邮件与预览使用同一模板
 - 邮件通过 Workers 原生 `send_email` 绑定发送，无需 SMTP 主机或应用密码
 - SQLite Durable Object 关系表持久化 Cookie、45 天每日状态、静态脚本元数据缓存与最近 2,000 条日志（首次启动自动从旧版 KV 键平滑迁移）
-- Cloudflare Workflows（`DailyWorkflow` / 工作流名 `rngdle-daily`）驱动每日 `roll → poem → email` 阶段编排与确定性等待/唤醒，独立 DO Alarm **只负责回赞轮询**；Cron Trigger（`0 1 * * *` 创建当日实例、`5 * * * *` 每小时第 5 分钟看门狗兜底）确保实例存在并自愈异常状态；每个阶段独立持久化和重试
+- Cloudflare Workflows（`DailyWorkflow` / 工作流名 `rngdle-daily`）执行每日 roll 与可选诗歌，邮件、Bot 日报和回赞各自由独立的 DO Alarm 处理。Cron Trigger（`0 1 * * *` 创建当日实例、`5 * * * *` 每小时第 5 分钟看门狗兜底）确保实例存在并自愈异常状态。
 - roll/诗歌、magic link 登录、回赞、手动成就刷新与导入在主 Durable Object 内串行执行；每日任务的每次阶段执行在 `days` 行内持久化带唯一 token 与过期时间的执行权（`inFlight`），外部提交与草稿落库前校验 token，过期旧执行者不能覆盖新结果。Settings 保存与暂停/恢复使用短事务，不会被长时间模型调用阻塞；Astro SSR 页面通过同 Worker RPC 读取 DO 数据（页面身份由 Access 中间件直接校验 JWT，不走 HTTP 回环）
 - 登录失效时暂停任务并提示重新认证，支持控制台手动提交 magic link 或通过 Cloudflare Email Routing（Outlook 规则转发）自动解析续期（仅在当前会话确实失效时才消费链接，避免抢占本人浏览器登录）
 - 结构化 JSON 日志输出至 Workers Observability；登录认证与暴力破解防护由 Cloudflare Access 边缘策略承担

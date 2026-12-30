@@ -1,5 +1,6 @@
 import { cardRarity } from "./rarity.js";
-import { emailConfigured } from "./mail.js";
+import { emailConfigured, hasResultEmailReceipt } from "./mail.js";
+import { resultEmailLeaseUntil } from "./cloud/email-notifications.js";
 import { isCompletedDay, utcDate, workflowRetryAt } from "./schedule.js";
 
 export function newestDay(state, predicate = () => true) {
@@ -30,10 +31,11 @@ function summarizeResult(date, result) {
   };
 }
 
-function emailState(day, date, today, mail) {
+function emailState(day, date, mail, now) {
   if (day.status === "delivery_unknown" || day.deliveryState === "unknown") return "delivery_unknown";
-  if (day.deliveryState === "sending") return date === today ? "sending" : "delivery_unknown";
-  if (day.emailSentAt) return "sent";
+  if (day.deliveryState === "sending") return resultEmailLeaseUntil(day) > now.getTime() ? "sending" : "delivery_unknown";
+  if (hasResultEmailReceipt(day)) return "sent";
+  const today = utcDate(now);
   if (date !== today) return "not_sent";
   if (!mail.enabled) return "disabled";
   if (!mail.configured) return "unconfigured";
@@ -41,11 +43,11 @@ function emailState(day, date, today, mail) {
   return "pending";
 }
 
-function summarizeEmail(day, date, today, mail) {
-  const state = emailState(day, date, today, mail);
+function summarizeEmail(day, date, mail, now) {
+  const state = emailState(day, date, mail, now);
   return {
     emailState: state,
-    emailSent: Boolean(day.emailSentAt),
+    emailSent: hasResultEmailReceipt(day),
     emailSentAt: day.emailSentAt ?? null,
     emailAttempts: day.emailAttempts ?? 0,
     nextEmailRetryAt: state === "retry" ? day.nextEmailRetryAt : null,
@@ -53,12 +55,12 @@ function summarizeEmail(day, date, today, mail) {
   };
 }
 
-function summarizeDay(date, day, today, mail) {
+function summarizeDay(date, day, mail, now) {
   const result = summarizeResult(date, day.result);
   return {
     date,
     status: isCompletedDay(day) ? "success" : day.status,
-    ...summarizeEmail(day, date, today, mail),
+    ...summarizeEmail(day, date, mail, now),
     poemModel: day.poemModel ?? null,
     result,
     achievements: result ? day.achievements ?? null : null,
@@ -75,10 +77,10 @@ export function overviewPayload(config, status, state, social = null, now = new 
     .sort()
     .reverse()
     .slice(0, 14)
-    .map((date) => summarizeDay(date, state.days[date], today, mail));
+    .map((date) => summarizeDay(date, state.days[date], mail, now));
   const likesConfig = config.likes ?? {};
   const resultSummary = latestResult ? summarizeResult(latestResult.date, latestResult.day.result) : null;
-  if (resultSummary) Object.assign(resultSummary, summarizeEmail(latestResult.day, latestResult.date, today, mail));
+  if (resultSummary) Object.assign(resultSummary, summarizeEmail(latestResult.day, latestResult.date, mail, now));
   if (resultSummary && latestResult.day.poemModel) {
     resultSummary.poemModel = latestResult.day.poemModel;
   }
@@ -114,7 +116,7 @@ export function overviewPayload(config, status, state, social = null, now = new 
           hasPoem: Boolean(latest.day.result?.poem),
           hasPoemDraft: Boolean(latest.day.poemDraft),
           lastError: isCompletedDay(latest.day) ? null : latest.day.lastError ?? null,
-          ...summarizeEmail(latest.day, latest.date, today, mail),
+          ...summarizeEmail(latest.day, latest.date, mail, now),
         }
       : null,
     result: resultSummary,

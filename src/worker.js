@@ -218,10 +218,11 @@ export class Automation extends DurableObject {
     const now = Date.now();
     const next = Math.max(now + 1000, at);
     if (utcDate(new Date(now)) !== date || next >= Date.parse(date) + 86_400_000) return;
-    // An alarm finishing a retry must preserve an earlier settings/cron wake.
+    // An alarm finishing a retry must preserve an earlier settings/cron wake,
+    // including one that became due while this handler was running.
     await this.ctx.storage.transaction(async (tx) => {
       const current = await tx.getAlarm();
-      if (current === null || current <= now || current > next) await tx.setAlarm(next);
+      if (current === null || current > next) await tx.setAlarm(next);
     });
   }
 

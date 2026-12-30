@@ -1,6 +1,6 @@
 import { INTERNAL_HEADERS } from "../access-auth.js";
 import { overviewPayload, newestDay } from "../control-data.js";
-import { buildAuthenticationRequiredMessage, buildRollMessage, emailConfigured, sendAuthenticationRequiredEmail, sendRollEmail, verifyEmailBinding } from "../mail.js";
+import { buildAuthenticationRequiredMessage, buildRollMessage, emailConfigured, hasResultEmailReceipt, sendAuthenticationRequiredEmail, sendRollEmail, verifyEmailBinding } from "../mail.js";
 import { createRngdleSession, isRngdleUrl } from "../rngdle-http.js";
 import { AuthenticationRequiredError, fetchHome, followAuthenticationLink } from "../rngdle.js";
 import { inspectPoem } from "../poem-http.js";
@@ -350,7 +350,7 @@ export class AutomationService {
   async prepareReport(date, config) {
     const day = await this.day(date);
     if (!day?.result || !isCompletedDay(day)) return null;
-    if (day.achievements || day.achievementsCheckedAt || day.emailSentAt ||
+    if (day.achievements || day.achievementsCheckedAt || hasResultEmailReceipt(day) ||
         day.status === "delivery_unknown" || day.deliveryState === "unknown" || day.deliveryState === "sending") return day;
     if (this.achievementPreparation?.date === date) return this.achievementPreparation.promise;
 
@@ -524,8 +524,8 @@ export class AutomationService {
         return json(await this.updateSettings(await readJson(request)));
       }
       const run = () => this.api(request, url);
-      return await (request.method === "GET" || request.method === "HEAD" || url.pathname === "/api/email/send"
-        ? run() : this.exclusive(run));
+      if (request.method === "POST" && url.pathname === "/api/email/send") return await this.logged(run);
+      return await (request.method === "GET" || request.method === "HEAD" ? run() : this.exclusive(run));
     } catch (error) {
       return json({ message: errorSummary(error), ...(error.code ? { code: error.code } : {}) }, error.statusCode ?? 400);
     } finally {
@@ -604,7 +604,7 @@ export class AutomationService {
         try {
           if (type === "authentication") {
             await withNotificationTimeout((this.dependencies.sendAuthentication ?? sendAuthenticationRequiredEmail)(config));
-          } else if (isCompletedDay(selected.day)) {
+          } else {
             const result = await deliverResultEmail(config, this.storage, selected.date, {
               ...this.dependencies,
               now: () => this.now(),
@@ -615,8 +615,6 @@ export class AutomationService {
               if (result.state === "retry") this.wakeNotifications(selected.date);
               throw new Error(result.error ?? "Delivery is unconfirmed");
             }
-          } else {
-            await withNotificationTimeout((this.dependencies.sendRoll ?? sendRollEmail)(config, selected.date, selected.day.result, { achievements: selected.day.achievements ?? null }));
           }
           log("info", "Control email sent", { type, date: selected?.date ?? null });
           return json({ message: `${type === "result" ? "Result" : "Login required"} email sent.`, type, date: selected?.date ?? null });
