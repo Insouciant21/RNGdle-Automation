@@ -1001,18 +1001,29 @@ function setupBotNotifications() {
     feedback.classList.toggle("error", error);
   };
 
-  const clearCode = () => {
-    clearTimeout(expiryTimer);
-    clearInterval(bindingTimer);
-    expiresAt = null;
+  const hideCode = () => {
     if (pairing.contains(document.activeElement)) generate.focus({ preventScroll: true });
     pairing.hidden = true;
     command.textContent = "";
   };
 
+  const clearCode = () => {
+    clearTimeout(expiryTimer);
+    clearInterval(bindingTimer);
+    expiresAt = null;
+    hideCode();
+  };
+
   const expireCode = () => {
-    clearCode();
-    notice("Binding code expired. Generate a new one to bind a chat.");
+    hideCode();
+    clearInterval(bindingTimer);
+    void perform(refresh, "Checking…", async () => {
+      try {
+        renderSettings(await load(), { atExpiry: true });
+      } finally {
+        clearCode();
+      }
+    });
   };
 
   const updateButtons = () => {
@@ -1039,6 +1050,8 @@ function setupBotNotifications() {
       busy = false;
       button.textContent = label;
       updateButtons();
+      // Finish the expiry check if the code timed out during another action.
+      if (pairing.hidden && expiresAt !== null && !signal.aborted) expireCode();
     }
   };
 
@@ -1084,8 +1097,8 @@ function setupBotNotifications() {
       revoke.setAttribute("aria-label", `Unbind ${platform} ${detail.textContent}`);
       revoke.addEventListener("click", async () => {
         await perform(revoke, "Unbinding…", async () => {
-          await request(`${path}/${binding.id}`, { method: "DELETE", signal });
-          renderBindings(bindings.filter(({ id }) => id !== binding.id));
+          const data = await request(`${path}/${binding.id}`, { method: "DELETE", signal });
+          renderSettings(data);
           notice("Private chat unbound.");
         });
         if (!revoke.isConnected && panel.isConnected) refresh.focus();
@@ -1095,18 +1108,22 @@ function setupBotNotifications() {
     }));
   };
 
-  const renderSettings = (data) => {
+  const renderSettings = (data, { atExpiry = false } = {}) => {
     panel.hidden = !data.enabled;
     ready = data.enabled;
     if (!ready) {
       clearCode();
       return;
     }
-    if (expiresAt !== null && data.codeExpiresAt !== expiresAt) {
-      const linked = data.bindings.some((binding) =>
+    if (expiresAt !== null && (atExpiry || data.codeExpiresAt !== expiresAt)) {
+      const linked = data.codeExpiresAt === null && data.bindings.some((binding) =>
         !bindings.some((previous) => previous.id === binding.id && previous.boundAt === binding.boundAt));
+      const replaced = data.codeExpiresAt !== null && data.codeExpiresAt !== expiresAt;
+      const expired = !replaced && (atExpiry || Date.now() >= expiresAt);
       clearCode();
-      notice(linked ? "Private chat bound. Daily reports start with the next roll." : "Binding code is no longer active.");
+      if (linked) notice("Private chat bound. Daily reports start with the next roll.");
+      else if (expired) notice("Binding code expired. Generate a new one to bind a chat.");
+      else notice("Binding code is no longer active.");
     }
     renderBindings(data.bindings);
   };
@@ -1129,6 +1146,7 @@ function setupBotNotifications() {
   generate.addEventListener("click", () => perform(generate, "Generating…", async () => {
     const data = await request(path, { method: "POST", signal });
     clearCode();
+    renderBindings(data.bindings);
     expiresAt = data.expiresAt;
     command.textContent = `/rngdle bind ${data.code}`;
     expiry.dateTime = new Date(expiresAt).toISOString();

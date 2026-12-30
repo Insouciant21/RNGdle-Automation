@@ -63,8 +63,8 @@ async function botSettings(request, pathname, env) {
   if (atRoot && request.method === "POST") return privateJson(await botStub(env).botIssueCode(), 201);
   const bindingId = pathname.slice(BOT_SETTINGS_PATH.length + 1);
   if (request.method === "DELETE" && /^[0-9a-f]{64}$/.test(bindingId)) {
-    await botStub(env).botRevoke(bindingId);
-    return privateJson({ ok: true });
+    const settings = await botStub(env).botRevoke(bindingId);
+    return privateJson({ ok: true, enabled, ...settings });
   }
   return privateJson({ message: "Not found" }, 404);
 }
@@ -204,8 +204,15 @@ export class Automation extends DurableObject {
     return this.#notifications;
   }
   botSettings() { return this.#botStore().settings(); }
-  botIssueCode() { return this.#botStore().issueCode(); }
-  botRevoke(id) { this.#botStore().revoke(id); }
+  botIssueCode() {
+    const store = this.#botStore();
+    return { ...store.issueCode(), bindings: store.bindings() };
+  }
+  botRevoke(id) {
+    const store = this.#botStore();
+    store.revoke(id);
+    return store.settings();
+  }
   botCommand(message) { return this.#botStore().command(message); }
   botPublish(date) {
     const store = this.#botStore();

@@ -233,8 +233,14 @@ test("Bot Gateway has one signed ingress while code issuance and revocation requ
   assert.equal(bindings.length, 1);
   assert.equal(bindings[0].target, "openid");
   assert.equal(codeExpiresAt, null);
-  assert.equal((await send(`${settings}/${bindings[0].id}`, { method: "DELETE", headers })).status, 200);
-  assert.deepEqual(notifications.botSettings().bindings, []);
+  const nextCode = await send(settings, { method: "POST", headers });
+  assert.equal(nextCode.status, 201);
+  const issued = await nextCode.json();
+  assert.deepEqual(issued.bindings, bindings);
+
+  const unbound = await send(`${settings}/${bindings[0].id}`, { method: "DELETE", headers });
+  assert.equal(unbound.status, 200);
+  assert.deepEqual(await unbound.json(), { ok: true, enabled: true, bindings: [], codeExpiresAt: issued.expiresAt });
 });
 
 test("fetch() verifies Access JWTs for /api/*, enforces Origin+CSRF on writes, and strips client-spoofed internal headers", async () => {

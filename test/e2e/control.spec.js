@@ -293,10 +293,12 @@ test("Bot settings recover from load errors and update a binding on a narrow scr
   const code = "sampleBindingCode12345";
   const command = `/rngdle bind ${code}`;
   const qq = { id: "a".repeat(64), platform: "qq", botId: `qq-${"b".repeat(125)}`, target: "abc123", boundAt: Date.now() };
+  const telegram = { id: "c".repeat(64), platform: "telegram", botId: "test-tg", target: "123456", boundAt: Date.now() };
   let bindings = [];
   let codeExpiresAt = null;
   let failFirstLoad = true;
   let codeLifetime = 60_000;
+  const settings = () => ({ enabled: true, bindings, codeExpiresAt: codeExpiresAt > Date.now() ? codeExpiresAt : null });
 
   await loginBrowser(page);
   await page.setViewportSize({ width: 320, height: 800 });
@@ -309,18 +311,18 @@ test("Bot settings recover from load errors and update a binding on a narrow scr
     const method = route.request().method();
     if (method === "POST") {
       codeExpiresAt = Date.now() + codeLifetime;
-      return route.fulfill({ status: 201, json: { code, expiresAt: codeExpiresAt } });
+      return route.fulfill({ status: 201, json: { code, expiresAt: codeExpiresAt, bindings } });
     }
     if (method === "DELETE") {
       expect(new URL(route.request().url()).pathname).toBe(`${path}/${qq.id}`);
-      bindings = [];
-      return route.fulfill({ json: { ok: true } });
+      bindings = bindings.filter(({ id }) => id !== qq.id);
+      return route.fulfill({ json: { ok: true, ...settings() } });
     }
     if (failFirstLoad) {
       failFirstLoad = false;
       return route.fulfill({ status: 503, json: { message: "Bindings temporarily unavailable" } });
     }
-    return route.fulfill({ json: { enabled: true, bindings, codeExpiresAt } });
+    return route.fulfill({ json: settings() });
   });
 
   await page.goto("/settings");
@@ -349,11 +351,28 @@ test("Bot settings recover from load errors and update a binding on a narrow scr
   await expect(panel.locator("#bot-command")).toBeEmpty();
   expect(await panel.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
 
+  bindings = [...bindings, telegram];
   await chat.getByRole("button", { name: /^Unbind QQ/ }).click();
   await expect(feedback).toHaveText("Private chat unbound.");
-  await expect(panel.getByText("No private chats bound yet.")).toBeVisible();
+  await expect(chat).toContainText("Telegram");
+
+  bindings = [...bindings, qq];
+  await generate.click();
+  await expect(panel.getByRole("listitem")).toHaveCount(2);
+  bindings = bindings.map((binding) => ({ ...binding, boundAt: binding.boundAt + 1 }));
+  codeExpiresAt += 1_000;
+  await panel.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(feedback).toHaveText("Binding code is no longer active.");
+  await expect(panel.locator("#bot-command")).toBeEmpty();
 
   codeLifetime = 2_000;
+  await generate.click();
+  await expect(panel.getByText(command, { exact: true })).toBeVisible();
+  bindings = bindings.map((binding) => binding.id === qq.id ? { ...binding, boundAt: binding.boundAt + 1 } : binding);
+  codeExpiresAt = null;
+  await expect(feedback).toContainText("Private chat bound");
+  await expect(panel.locator("#bot-command")).toBeEmpty();
+
   await generate.click();
   await expect(panel.getByText(command, { exact: true })).toBeVisible();
   await expect(feedback).toContainText("Binding code expired");
