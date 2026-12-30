@@ -69,8 +69,6 @@ function validWorkerConfig() {
       LLM_MAX_ATTEMPTS: { type: "text", value: "3" },
       ...expectedGatewayBinding,
       RNGDLE_EMAIL: { type: "secret" },
-      MAIL_FROM: { type: "secret" },
-      MAIL_TO: { type: "secret" },
     },
     exports: {
       Automation: { type: "durable-object", storage: "sqlite" },
@@ -119,7 +117,7 @@ test("cloudflare.config.ts declares committed production vars, domains, and reso
   ]);
   assert.equal(worker.env.LOGIN_RATE_LIMITER, undefined);
   assert.equal(worker.env.CONTROL_SESSION_DAYS, undefined);
-  assert.deepEqual(REQUIRED_SECRET_BINDINGS, ["MAIL_FROM", "MAIL_TO", "RNGDLE_EMAIL"]);
+  assert.deepEqual(REQUIRED_SECRET_BINDINGS, ["RNGDLE_EMAIL"]);
 });
 
 test("astro.config.mjs keeps remote bindings off unless `astro dev` is running", async () => {
@@ -274,15 +272,15 @@ test("verifyBuildOutput accepts the committed configuration and rejects drift or
     (config) => { config.env.RNGDLE_EMAIL = { type: "secret_text", text: "baked@example.com" }; },
     (config) => { config.env.MAIL_TO = { type: "secret_text", text: "a@example.com,b@example.com" }; },
     (config) => { config.env.ADMIN_TOKEN = { type: "secret_text", text: "baked-token" }; },
-    // Only the 3 required business secrets may use { type: "secret" }; nothing else.
+    // Only the account email secret may use { type: "secret" }; nothing else.
     (config) => { config.env.CONTROL_PASSWORD = { type: "secret" }; },
     (config) => { config.env.ADMIN_TOKEN = { type: "secret" }; },
     (config) => { config.env.INBOUND_AUTH_TO = { type: "secret" }; },
     (config) => { config.env.INBOUND_AUTH_FROM = { type: "secret" }; },
     (config) => { config.env.MAIL_FROM = { type: "secret", value: "unexpected@example.com" }; },
     (config) => { delete config.env.RNGDLE_EMAIL; },
-    (config) => { delete config.env.MAIL_FROM; },
-    (config) => { delete config.env.MAIL_TO; },
+    (config) => { config.env.MAIL_FROM = { type: "secret" }; },
+    (config) => { config.env.MAIL_TO = { type: "secret" }; },
     (config) => { delete config.env.LLM_MODEL; },
     (config) => { config.env.POEM_ENABLED = { type: "text", value: "true" }; },
     (config) => { config.env.RETRY_MINUTES = { type: "text", value: "10" }; },

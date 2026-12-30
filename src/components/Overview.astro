@@ -1,5 +1,6 @@
 ---
 import {
+  emailStatusInfo,
   formatCount,
   formatLocalTooltip,
   formatUtcTimestamp,
@@ -39,6 +40,7 @@ const rarity = result ? resolveRarity(result.rarity) : 'unknown';
 const badges = Array.isArray(result?.badges) ? result.badges : null;
 const statusMeta = runStatusInfo(latest?.status);
 const stages = pipelineStages(latest, schedule);
+const email = emailStatusInfo(result, mail);
 const tryUnit = (count: number | undefined) => (count === 1 ? 'try' : 'tries');
 const nextScheduleHint = scheduleHint(status?.state, latest?.nextRetryAt, schedule?.time);
 const likesPct = likes?.maxPerDay ? Math.min(100, Math.round(((likes.todayCount ?? 0) / likes.maxPerDay) * 100)) : 0;
@@ -109,8 +111,8 @@ const likesPct = likes?.maxPerDay ? Math.min(100, Math.round(((likes.todayCount 
               <span id="badge-count" class="stat-value">{result ? (badges ? badges.length : result.badges) : '-'}</span>
               <span class="stat-label">Badges</span>
             </div>
-            <div id="mail-stat-box" class={`stat stat-mail ${latest ? (latest.emailSent ? 'is-sent' : latest.status === 'delivery_unknown' ? 'is-warning' : 'is-pending') : ''}`}>
-              <span id="mail-state" class="stat-value">{latest ? (latest.emailSent ? 'Sent' : latest.status === 'delivery_unknown' ? 'Check' : 'Pending') : '-'}</span>
+            <div id="mail-stat-box" class={`stat stat-mail ${email.tone}`}>
+              <span id="mail-state" class="stat-value">{email.label}</span>
               <span class="stat-label">Email</span>
             </div>
           </div>
@@ -294,27 +296,6 @@ const likesPct = likes?.maxPerDay ? Math.min(100, Math.round(((likes.todayCount 
                 </div>
               </div>
             </div>
-
-            <div id="pipe-email" class="pipe-step" data-state={stages.email.state}>
-              <span id="pipe-email-icon" class="pipe-icon" aria-hidden="true">{stepSymbol(stages.email.state)}</span>
-              <div class="pipe-body">
-                <div class="pipe-head">
-                  <span class="pipe-title">Result email</span>
-                  <span class="pipe-badge"><span id="email-attempts">{latest?.emailAttempts ?? '-'}</span> <span id="email-attempts-unit">{tryUnit(latest?.emailAttempts)}</span></span>
-                </div>
-                <div class="pipe-sub">
-                  <span id="pipe-email-note" class="pipe-note">{stages.email.note}</span>
-                  <span class="pipe-retry" data-empty={latest?.nextEmailRetryAt ? 'false' : 'true'}>
-                    Next: <span id="next-email-retry" title={formatLocalTooltip(latest?.nextEmailRetryAt)}>{latest ? formatUtcTimestamp(latest.nextEmailRetryAt) : '-'}</span>
-                  </span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="detail-row">
-            <span class="detail-label">Recipients</span>
-            <strong id="mail-recipients" class="detail-value">{mail ? mail.to.join(', ') : '-'}</strong>
           </div>
         </div>
       </section>
@@ -325,9 +306,30 @@ const likesPct = likes?.maxPerDay ? Math.min(100, Math.round(((likes.todayCount 
           <span id="email-target-label" class="section-meta">{result ? result.date : 'Result delivery'}</span>
         </div>
         <div class="panel">
+          <div class="pipeline">
+            <div id="pipe-email" class="pipe-step" data-state={email.state}>
+              <span id="pipe-email-icon" class="pipe-icon" aria-hidden="true">{stepSymbol(email.state)}</span>
+              <div class="pipe-body">
+                <div class="pipe-head">
+                  <span class="pipe-title">Result email</span>
+                  <span class="pipe-badge"><span id="email-attempts">{result?.emailAttempts ?? '-'}</span> <span id="email-attempts-unit">{tryUnit(result?.emailAttempts)}</span></span>
+                </div>
+                <div class="pipe-sub">
+                  <span id="pipe-email-note" class="pipe-note">{email.note}</span>
+                  <span class="pipe-retry" data-empty={result?.nextEmailRetryAt ? 'false' : 'true'}>
+                    Next: <span id="next-email-retry" title={formatLocalTooltip(result?.nextEmailRetryAt)}>{formatUtcTimestamp(result?.nextEmailRetryAt)}</span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="detail-row">
+            <span class="detail-label">Recipients</span>
+            <strong id="mail-recipients" class="detail-value">{mail?.to.join(', ') || 'Not configured'}</strong>
+          </div>
           <div class="sidebar-actions">
             <div class="action-row">
-              <button id="email-send" class="button" type="button" disabled={!result}>Send email</button>
+              <button id="email-send" class="button" type="button" disabled={!result || !mail?.configured || result.emailState === 'sending'}>Send email</button>
               <a id="preview-open" class="button secondary" href="/preview/email?type=result" target="_blank">Open preview</a>
             </div>
             <button id="preview-toggle" class="button quiet block" type="button" aria-expanded="false" disabled={!result}>

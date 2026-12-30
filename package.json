@@ -43,10 +43,10 @@
         "description": "RNGdle account email. Store as a Worker secret."
       },
       "MAIL_FROM": {
-        "description": "Sender address on a domain onboarded to Cloudflare Email Sending. Store as a Worker secret."
+        "description": "Optional sender address on a domain onboarded to Cloudflare Email Sending. Store as a Worker secret."
       },
       "MAIL_TO": {
-        "description": "Comma-separated result email recipients. Store as a Worker secret."
+        "description": "Optional comma-separated result email recipients. Store as a Worker secret."
       },
       "CONTROL_PUBLIC_URL": {
         "description": "Public HTTPS URL for the Control page. Declared in cloudflare.config.ts and maintained in source control."

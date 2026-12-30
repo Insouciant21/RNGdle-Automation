@@ -119,8 +119,8 @@ test("preview requires a prior production build (astro build produces the secret
   const configPath = path.join(root, ".cloudflare/output/v1/workers/default/worker.config.json");
   const built = JSON.parse(await fs.readFile(configPath, "utf8"));
   assert.deepEqual(built.env.RNGDLE_EMAIL, { type: "secret" });
-  assert.deepEqual(built.env.MAIL_FROM, { type: "secret" });
-  assert.deepEqual(built.env.MAIL_TO, { type: "secret" });
+  assert.equal(built.env.MAIL_FROM, undefined);
+  assert.equal(built.env.MAIL_TO, undefined);
   assert.equal(built.secrets, undefined);
 });
 

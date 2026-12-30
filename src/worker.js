@@ -9,6 +9,7 @@ import {
   BOT_GATEWAY_PATH, BOT_NOTIFICATIONS_NAME, BOT_SETTINGS_PATH, MAX_BOT_EVENT_BYTES,
   BotNotifications, botGatewayConfig, handleBotGateway,
 } from "./cloud/bot-notifications.js";
+import { EMAIL_NOTIFICATIONS_NAME } from "./cloud/email-notifications.js";
 import { log } from "./logger.js";
 import { utcDate } from "./schedule.js";
 
@@ -43,12 +44,14 @@ function botStub(env) {
   return env.AUTOMATION.getByName(BOT_NOTIFICATIONS_NAME);
 }
 
-async function pushBotResult(env, date) {
-  if (!botGatewayConfig(env)) return;
-  try {
-    await botStub(env).botPublish(date);
-  } catch {
-    log("error", "Bot notification check failed", { date });
+function wakeNotificationAlarms(env, ctx, date) {
+  const names = [];
+  if (env.EMAIL && env.MAIL_FROM && env.MAIL_TO) names.push(EMAIL_NOTIFICATIONS_NAME);
+  if (botGatewayConfig(env)) names.push(BOT_NOTIFICATIONS_NAME);
+  for (const name of names) {
+    ctx.waitUntil(Promise.resolve().then(() => env.AUTOMATION.getByName(name).wakeNotifications(date)).catch(() => {
+      log("error", "Unable to schedule notification delivery", { date, channel: name });
+    }));
   }
 }
 
@@ -77,6 +80,7 @@ export class DailyWorkflow extends WorkflowEntrypoint {
 
 export class Automation extends DurableObject {
   #notifications = null;
+  #emailAlarm = false;
 
   constructor(ctx, env) {
     super(ctx, env);
@@ -101,6 +105,10 @@ export class Automation extends DurableObject {
       this.#notifications = new BotNotifications(ctx.storage);
       return;
     }
+    if (canIdentify && ctx.id.equals(namespace.idFromName(EMAIL_NOTIFICATIONS_NAME))) {
+      this.#emailAlarm = true;
+      return;
+    }
 
     const workflowBinding = env?.DAILY_WORKFLOW;
     const hasFullDoContext = canIdentify && typeof namespace.getByName === "function" && typeof ctx?.blockConcurrencyWhile === "function";
@@ -122,6 +130,7 @@ export class Automation extends DurableObject {
       ...(pit ? { pit } : {}),
       workflowWake: (date, reason) => wakeDailyWorkflow(workflowBinding, date, reason),
       workflowEnsure: (date, _reason, opts) => ensureDailyWorkflowForDate(workflowBinding, date, { restartFailed: true, restartComplete: opts?.restartComplete === true }),
+      notificationWake: (date) => wakeNotificationAlarms(env, ctx, date),
     });
     if (pit) pit.serviceStorage = this.service.storage;
 
@@ -150,7 +159,7 @@ export class Automation extends DurableObject {
   }
 
   assertPrimary() {
-    if (this.#notifications) throw new Error("bot-notifications instance only serves notification RPCs");
+    if (this.#notifications || this.#emailAlarm) throw new Error("Notification instances only serve notification RPCs");
     if (this.isPitGuard) {
       const error = new Error("pitr-guard instance only serves internal guard record RPCs");
       error.statusCode = 403;
@@ -165,6 +174,14 @@ export class Automation extends DurableObject {
   }
 
   async alarm() {
+    if (this.#notifications || this.#emailAlarm) {
+      const date = utcDate(new Date());
+      const at = this.#emailAlarm
+        ? await this.env.AUTOMATION.getByName("primary").rpcEmailNotifications(date)
+        : await this.botPublish(date);
+      if (Number.isFinite(at)) await this.#armNotification(date, at);
+      return;
+    }
     this.assertPrimary();
     await this.guardReady;
     return this.service.tickReturnLikes();
@@ -184,20 +201,29 @@ export class Automation extends DurableObject {
   rpcSettings() { return this.#forPrimary((s) => s.rpcSettings()); }
   rpcLogs(options) { return this.#forPrimary((s) => s.rpcLogs(options)); }
   readWorkflowState(date) { return this.#forPrimary((s) => s.readWorkflowState(date)); }
-  runWorkflowStageStep(date, stage, attemptKey) {
-    return this.#forPrimary(async (s) => {
-      const plan = await s.runWorkflowStageStep(date, stage, attemptKey);
-      if (plan.stage === "email" && botGatewayConfig(this.env)) {
-        this.ctx.waitUntil(pushBotResult(this.env, date));
-      }
-      return plan;
-    });
-  }
+  runWorkflowStageStep(date, stage, attemptKey) { return this.#forPrimary((s) => s.runWorkflowStageStep(date, stage, attemptKey)); }
   tickReturnLikes() { return this.#forPrimary((s) => s.tickReturnLikes()); }
   workflowWatchdogSnapshot(date) { return this.#forPrimary((s) => s.workflowWatchdogSnapshot(date)); }
   ensureLikesAlarm() { return this.#forPrimary((s) => s.ensureLikesAlarm()); }
   pitrGuardActive() { return this.#forPrimary((s) => s.pitrGuardActive()); }
   rpcBotReport(date) { return this.#forPrimary((s) => s.rpcBotReport(date)); }
+  rpcEmailNotifications(date) { return this.#forPrimary((s) => s.rpcEmailNotifications(date)); }
+
+  wakeNotifications(date) {
+    if (!this.#notifications && !this.#emailAlarm) throw new Error("Notification RPC requires a notification instance");
+    return this.#armNotification(date, Date.now() + 1000);
+  }
+
+  async #armNotification(date, at) {
+    const now = Date.now();
+    const next = Math.max(now + 1000, at);
+    if (utcDate(new Date(now)) !== date || next >= Date.parse(date) + 86_400_000) return;
+    // An alarm finishing a retry must preserve an earlier settings/cron wake.
+    await this.ctx.storage.transaction(async (tx) => {
+      const current = await tx.getAlarm();
+      if (current === null || current <= now || current > next) await tx.setAlarm(next);
+    });
+  }
 
   #botStore() {
     if (!this.#notifications) throw new Error("Notification RPC requires the bot-notifications instance");
@@ -283,9 +309,7 @@ export default {
 
   async scheduled(controller, env, ctx) {
     ctx.waitUntil(handleScheduledCron(controller?.cron, env, new Date()));
-    if (controller?.cron === WATCHDOG_CRON && botGatewayConfig(env)) {
-      ctx.waitUntil(pushBotResult(env, utcDate(new Date())));
-    }
+    if (controller?.cron === WATCHDOG_CRON) wakeNotificationAlarms(env, ctx, utcDate(new Date()));
   },
 
   async email(message, env, _ctx) {

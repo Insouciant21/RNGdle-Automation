@@ -1,5 +1,6 @@
 import { cardRarity } from "./rarity.js";
-import { workflowRetryAt } from "./schedule.js";
+import { emailConfigured } from "./mail.js";
+import { isCompletedDay, utcDate, workflowRetryAt } from "./schedule.js";
 
 export function newestDay(state, predicate = () => true) {
   const date = Object.keys(state.days)
@@ -29,37 +30,62 @@ function summarizeResult(date, result) {
   };
 }
 
-function summarizeDay(date, day) {
+function emailState(day, date, today, mail) {
+  if (day.status === "delivery_unknown" || day.deliveryState === "unknown") return "delivery_unknown";
+  if (day.deliveryState === "sending") return date === today ? "sending" : "delivery_unknown";
+  if (day.emailSentAt) return "sent";
+  if (date !== today) return "not_sent";
+  if (!mail.enabled) return "disabled";
+  if (!mail.configured) return "unconfigured";
+  if (day.nextEmailRetryAt?.slice(0, 10) === today) return "retry";
+  return "pending";
+}
+
+function summarizeEmail(day, date, today, mail) {
+  const state = emailState(day, date, today, mail);
+  return {
+    emailState: state,
+    emailSent: Boolean(day.emailSentAt),
+    emailSentAt: day.emailSentAt ?? null,
+    emailAttempts: day.emailAttempts ?? 0,
+    nextEmailRetryAt: state === "retry" ? day.nextEmailRetryAt : null,
+    deliveryUnknownAt: day.deliveryUnknownAt ?? null,
+  };
+}
+
+function summarizeDay(date, day, today, mail) {
   const result = summarizeResult(date, day.result);
   return {
     date,
-    status: day.status,
-    emailSent: Boolean(day.emailSentAt),
-    emailState: day.status === "delivery_unknown" ? "delivery_unknown" : day.emailSentAt ? "sent" : "pending",
+    status: isCompletedDay(day) ? "success" : day.status,
+    ...summarizeEmail(day, date, today, mail),
     poemModel: day.poemModel ?? null,
     result,
     achievements: result ? day.achievements ?? null : null,
   };
 }
 
-export function overviewPayload(config, status, state, social = null) {
+export function overviewPayload(config, status, state, social = null, now = new Date()) {
   const latest = newestDay(state);
   const latestResult = newestDay(state, (day) => Boolean(day.result));
+  const today = utcDate(now);
+  const mail = { from: config.mail.from, to: [...config.mail.to], enabled: config.notifications?.emailEnabled ?? true,
+    configured: emailConfigured(config) };
   const history = Object.keys(state.days)
     .sort()
     .reverse()
     .slice(0, 14)
-    .map((date) => summarizeDay(date, state.days[date]));
-  const today = new Date().toISOString().slice(0, 10);
+    .map((date) => summarizeDay(date, state.days[date], today, mail));
   const likesConfig = config.likes ?? {};
   const resultSummary = latestResult ? summarizeResult(latestResult.date, latestResult.day.result) : null;
+  if (resultSummary) Object.assign(resultSummary, summarizeEmail(latestResult.day, latestResult.date, today, mail));
   if (resultSummary && latestResult.day.poemModel) {
     resultSummary.poemModel = latestResult.day.poemModel;
   }
 
   return {
     status,
-    generatedAt: new Date().toISOString(),
+    generatedAt: now.toISOString(),
     schedule: {
       timezone: config.timezone,
       time: config.schedule.time,
@@ -72,27 +98,23 @@ export function overviewPayload(config, status, state, social = null) {
       maskedTo: maskEmail(config.inboundAuth?.to),
       allowedFrom: config.inboundAuth?.from ?? config.rngdle.email,
     },
-    mail: { from: config.mail.from, to: [...config.mail.to] },
+    mail,
     latest: latest
       ? {
           date: latest.date,
-          status: latest.day.status,
+          status: isCompletedDay(latest.day) ? "success" : latest.day.status,
           attempts: latest.day.attempts ?? 0,
-          emailAttempts: latest.day.emailAttempts ?? 0,
           poemAttempts: latest.day.poemAttempts ?? 0,
           nextPoemRetryAt: latest.day.nextPoemRetryAt ?? null,
           nextRngdleRetryAt: latest.day.nextRngdleRetryAt ?? null,
-          nextEmailRetryAt: latest.day.nextEmailRetryAt ?? null,
           nextRetryAt: workflowRetryAt(latest.day) ?? null,
           rolledAt: latest.day.rolledAt ?? null,
           poemSubmittedAt: latest.day.poemSubmittedAt ?? null,
-          emailSentAt: latest.day.emailSentAt ?? null,
           poemModel: latest.day.poemModel ?? null,
+          hasPoem: Boolean(latest.day.result?.poem),
           hasPoemDraft: Boolean(latest.day.poemDraft),
-          lastError: latest.day.lastError ?? null,
-          emailSent: Boolean(latest.day.emailSentAt),
-          emailState: latest.day.status === "delivery_unknown" ? "delivery_unknown" : latest.day.emailSentAt ? "sent" : "pending",
-          deliveryUnknownAt: latest.day.deliveryUnknownAt ?? null,
+          lastError: isCompletedDay(latest.day) ? null : latest.day.lastError ?? null,
+          ...summarizeEmail(latest.day, latest.date, today, mail),
         }
       : null,
     result: resultSummary,

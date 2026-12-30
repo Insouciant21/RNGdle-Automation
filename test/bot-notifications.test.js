@@ -159,8 +159,11 @@ test("revoke and opt-in cutoffs are checked immediately before a gateway send", 
 
 test("primary exposes today's completed roll and optional poem independently of email, pause and PITR permitting", async () => {
   let blocked = false;
-  const service = new AutomationService(new MemoryStorage(), {}, {
+  const service = new AutomationService(new MemoryStorage(), {
+    CONTROL_PUBLIC_URL: "https://control.example.com", RNGDLE_EMAIL: "player@example.invalid",
+  }, {
     now: () => new Date(now),
+    fetchAchievements: async () => null,
     pit: { snapshot: async () => ({ blocked }) },
   });
   await service.storage.put("meta", { paused: false });
@@ -177,9 +180,9 @@ test("primary exposes today's completed roll and optional poem independently of 
   };
   await service.storage.mutateDay(date, () => ({ next: { ...day, status: "poem_pending" } }));
   assert.equal(await service.rpcBotReport(date), null);
-  // Waiting for email stage's achievements check before publishing email_pending.
+  // Legacy email_pending already has a completed report.
   await service.storage.mutateDay(date, () => ({ next: { ...day, status: "email_pending" } }));
-  assert.equal(await service.rpcBotReport(date), null);
+  assert.ok(await service.rpcBotReport(date));
   await service.storage.mutateDay(date, () => ({
     next: {
       ...day,
@@ -324,4 +327,88 @@ test("publish does not fall back to plain text when QQ refuses recipient or quot
   await service.publish(config, date, async () => richReport);
   assert.equal(attempts, 1);
   assert.equal(service.bindings()[0].delivery.status, "rejected");
+});
+
+test("email and Bot channel switches independently select delivery without changing the core result", async () => {
+  for (const [emailEnabled, botEnabled, mailConfigured = true] of [
+    [false, false], [true, false], [false, true], [true, true], [true, true, false],
+  ]) {
+    let emails = 0, messages = 0, snapshots = 0;
+    const service = new AutomationService(new MemoryStorage(), {
+      CONTROL_PUBLIC_URL: "https://control.example.com", RNGDLE_EMAIL: "player@example.invalid",
+      MAIL_FROM: mailConfigured ? "sender@example.invalid" : undefined,
+      MAIL_TO: mailConfigured ? "recipient@example.invalid" : undefined,
+      EMAIL: { send: async () => { emails++; return { messageId: "ok" }; } },
+      POEM_ENABLED: "false",
+    }, {
+      now: () => new Date(now),
+      getRoll: async () => ({ number: 17, earnedEp: 1, totalEp: 10, badges: [] }),
+      fetchAchievements: async () => { snapshots++; return null; },
+    });
+    await service.storage.put("meta", { paused: false });
+    await service.updateSettings({ EMAIL_NOTIFICATIONS_ENABLED: emailEnabled, BOT_NOTIFICATIONS_ENABLED: botEnabled });
+    const settings = await service.settingsPayload();
+    assert.equal(settings.fields.EMAIL_NOTIFICATIONS_ENABLED.value, emailEnabled);
+    assert.equal(settings.fields.BOT_NOTIFICATIONS_ENABLED.value, botEnabled);
+
+    const bot = new BotNotifications(new MemoryStorage(), {
+      now: () => now - 1000,
+      fetcher: async () => { messages++; return Response.json({ ok: true }); },
+    });
+    link(bot);
+    assert.equal((await service.runWorkflowStageStep(date, "rngdle", "roll")).action, "finish");
+    assert.equal(emails + messages + snapshots, 0);
+    await Promise.all([service.rpcEmailNotifications(date), bot.publish(config, date, () => service.rpcBotReport(date))]);
+    assert.equal(emails, Number(emailEnabled && mailConfigured));
+    assert.equal(messages, Number(botEnabled));
+    assert.equal(snapshots, Number((emailEnabled && mailConfigured) || botEnabled));
+    assert.equal(bot.bindings().length, 1);
+    assert.equal((await service.day(date)).status, "success");
+  }
+});
+
+test("a pending or rejected email leaves Bot delivery and the workflow free to finish", async () => {
+  let startMail, releaseMail;
+  const started = new Promise((resolve) => { startMail = resolve; });
+  const gate = new Promise((resolve) => { releaseMail = resolve; });
+  let emailCalls = 0;
+  const service = new AutomationService(new MemoryStorage(), {
+    CONTROL_PUBLIC_URL: "https://control.example.com", RNGDLE_EMAIL: "player@example.invalid",
+    MAIL_FROM: "sender@example.invalid", MAIL_TO: "recipient@example.invalid",
+    EMAIL: { send: async () => {
+      emailCalls++;
+      startMail();
+      await gate;
+      throw new Error("Recipient address is not allowed");
+    } },
+  }, { now: () => new Date(now), fetchAchievements: async () => null });
+  await service.storage.put("meta", { paused: false });
+  await service.storage.ensureDay(date, {
+    status: "success", result: { number: 22, earnedEp: 1, totalEp: 10, badges: [] },
+    rolledAt: new Date(now).toISOString(),
+  });
+  const mail = service.rpcEmailNotifications(date);
+  try {
+    await started;
+    const bot = new BotNotifications(new MemoryStorage(), {
+      now: () => now - 1000, fetcher: async () => Response.json({ ok: true }),
+    });
+    link(bot);
+    await bot.publish(config, date, () => service.rpcBotReport(date));
+    assert.equal(bot.bindings()[0].delivery.status, "sent");
+    assert.equal((await service.readWorkflowState(date)).action, "finish");
+    assert.equal(emailCalls, 1);
+    const liveLease = await service.rpcEmailNotifications(date);
+    assert.ok(liveLease > now);
+    assert.equal(emailCalls, 1);
+    assert.equal((await service.rpcOverview()).latest.emailState, "sending");
+  } finally {
+    releaseMail();
+  }
+  assert.equal(await mail, now + 60_000);
+  assert.equal((await service.rpcOverview()).latest.emailState, "retry");
+  assert.equal((await service.day(date)).status, "success");
+  await service.updateSettings({ EMAIL_NOTIFICATIONS_ENABLED: false });
+  assert.equal(await service.rpcEmailNotifications(date), null);
+  assert.equal((await service.rpcOverview()).latest.emailState, "disabled");
 });

@@ -465,7 +465,7 @@ export class BotNotifications {
     );
     for (const { id } of candidates) {
       const report = await readReport();
-      if (!report || utcDate(new Date(this.now())) !== date) return;
+      if (!report || utcDate(new Date(this.now())) !== date) return null;
       const recipient = (this.kv.get(BINDINGS_KEY) ?? []).find((binding) => binding.id === id);
       if (!recipient || recipient.boundAt > report.rolledAt) continue;
       let daily = this.kv.get(DELIVERY_KEY);
@@ -497,7 +497,8 @@ export class BotNotifications {
       const canFallbackPlain = !usePlain && recipient.platform === "qq" && message.format === "markdown" &&
         outcome.status === "rejected" && (outcome.deliveryState === "rejected" || outcome.httpStatus === 400) &&
         !QQ_TERMINAL_RECIPIENT_CODES.has(outcome.platformCode) && Boolean(daily.text);
-      if (canFallbackPlain) {
+      if (canFallbackPlain && await readReport() && utcDate(new Date(this.now())) === date &&
+          (this.kv.get(BINDINGS_KEY) ?? []).some((binding) => binding.id === id && binding.boundAt === recipient.boundAt)) {
         log("warn", "Bot Gateway rejected QQ markdown; falling back to plain text", {
           date, httpStatus: outcome.httpStatus, platformCode: outcome.platformCode ?? null,
         });
@@ -514,5 +515,10 @@ export class BotNotifications {
         log("warn", "Bot Gateway daily result delivery was not confirmed", { date, platform: recipient.platform, ...outcome });
       }
     }
+    const daily = this.kv.get(DELIVERY_KEY);
+    if (daily?.date !== date) return null;
+    const retries = (this.kv.get(BINDINGS_KEY) ?? []).map(({ id }) => daily.entries[id])
+      .filter((entry) => entry?.status === "retry" && Number.isFinite(entry.after));
+    return retries.length ? Math.min(...retries.map(({ after }) => after)) : null;
   }
 }

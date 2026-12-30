@@ -193,7 +193,7 @@ test("Bot Gateway has one signed ingress while code issuance and revocation requ
     id: { equals(name) { return name === "bot-notifications"; } },
     storage: new MemoryStorage(),
   }, env);
-  await assert.rejects(() => notifications.rpcStatus(), /only serves notification RPCs/);
+  await assert.rejects(() => notifications.rpcStatus(), /only serve notification RPCs/);
   const send = (url, init) => worker.fetch(new Request(url, init), env, {});
   assert.equal((await send(endpoint, { method: "POST", body: "{}" })).status, 401);
   assert.equal((await send(endpoint, { method: "GET" })).status, 405);
@@ -560,4 +560,45 @@ test("scheduled() never creates daily workflow instances when PITR guard is acti
   await runWith("0 1 * * *", async () => true);
   await runWith("0 1 * * *", async () => { throw new Error("guard unavailable"); });
   assert.equal(batchCalls.length, 0, "no workflow instances may be created while PITR guard is active or unknown");
+});
+
+test("watchdog wakes independent notification alarms and email retries keep the earliest wake", async (t) => {
+  const now = Date.parse("2026-12-30T02:05:00Z");
+  const date = "2026-12-30";
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const objects = new Map();
+  const env = {
+    MAIL_FROM: "sender@example.invalid", MAIL_TO: "recipient@example.invalid", EMAIL: {},
+    BOT_GATEWAY_URL: "https://bot.example.test",
+    BOT_GATEWAY_SIGNING_SECRET: "test-signing-secret", BOT_GATEWAY_API_TOKEN: "test-api-token",
+    AUTOMATION: { idFromName: (name) => name, getByName: (name) => objects.get(name) },
+  };
+  for (const name of ["email-notifications", "bot-notifications"]) {
+    objects.set(name, new workerModule.Automation({ id: { equals: (other) => other === name }, storage: new MemoryStorage() }, env));
+  }
+  let calls = 0;
+  const email = objects.get("email-notifications");
+  objects.set("primary", {
+    rpcEmailNotifications(day) {
+      assert.equal(day, date);
+      calls++;
+      return now + 60_000;
+    },
+  });
+
+  const pending = [];
+  await worker.scheduled({ cron: "5 * * * *" }, env, { waitUntil: (promise) => pending.push(promise) });
+  await Promise.all(pending);
+  assert.equal(calls, 0);
+  assert.equal(await email.ctx.storage.getAlarm(), now + 1000);
+  assert.equal(await objects.get("bot-notifications").ctx.storage.getAlarm(), now + 1000);
+  await assert.rejects(() => email.rpcStatus(), /only serve notification RPCs/);
+
+  await email.ctx.storage.deleteAlarm(); // An alarm consumes its current scheduled timestamp.
+  await email.alarm();
+  assert.equal(calls, 1);
+  assert.equal(await email.ctx.storage.getAlarm(), now + 60_000);
+  await email.wakeNotifications(date);
+  await email.alarm();
+  assert.equal(await email.ctx.storage.getAlarm(), now + 1000);
 });

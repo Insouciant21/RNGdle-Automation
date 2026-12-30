@@ -12,6 +12,8 @@ CONTROL_PUBLIC_URL=http://localhost:4321
 # Local dev seed/default only (DO Settings overrides take precedence once set).
 # Keep POEM_ENABLED=false locally to avoid spending remote Workers AI quota.
 POEM_ENABLED=false
+# EMAIL_NOTIFICATIONS_ENABLED=true
+# BOT_NOTIFICATIONS_ENABLED=true
 # RETURN_LIKES_ENABLED=false
 # INBOUND_AUTH_TO=rngdle-auth-secret@inbox.example.com
 # INBOUND_AUTH_FROM=player@example.com

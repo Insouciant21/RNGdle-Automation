@@ -51,8 +51,6 @@ export default defineConfig(({ mode, isPreview }) => {
       exportName: "DailyWorkflow",
     }),
     RNGDLE_EMAIL: bindings.secret(),
-    MAIL_FROM: bindings.secret(),
-    MAIL_TO: bindings.secret(),
     ...Object.fromEntries(
       Object.entries(runtimeVars).map(([name, value]) => [name, bindings.text(value)]),
     ),

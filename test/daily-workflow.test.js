@@ -88,6 +88,7 @@ function serviceAt(isoNow, extraDeps = {}, envExtra = {}) {
   const service = new AutomationService(storage, {
     ...configToEnv(fixtureConfig),
     CONTROL_PUBLIC_URL: "https://control.example.com",
+    EMAIL: { send: async () => assert.fail("test sender should be used") },
     ...envExtra,
   }, {
     now: () => new Date(isoNow),
@@ -370,15 +371,17 @@ test("workflow loop: NonRetryableError from cloudflare:workflows shape is treate
   assert.equal(isWorkflowTimeoutError(makeTimeoutError()), true);
 });
 
-test("workflow loop: end-to-end over real AutomationService executes roll+email, marks day success, then finishes", async () => {
-  const { storage, service, putMeta } = serviceAt("2026-10-18T02:00:00Z", {}, { POEM_ENABLED: "false" });
+test("workflow loop: completes roll without waiting for notifications", async () => {
+  const { storage, service, putMeta } = serviceAt("2026-10-18T02:00:00Z", {
+    sendRoll: async () => assert.fail("core must not send mail"),
+  }, { POEM_ENABLED: "false" });
   await putMeta({});
   const loopResult = await runDailyWorkflowLoop({ instanceId: "daily-2026-10-18", payload: { date: "2026-10-18" } }, {
     async do(_name, _cfg, fn) { return fn(); },
     async sleep() { throw new Error("unexpected backoff in happy path"); },
     async waitForEvent() { throw new Error("unexpected wait in happy path"); },
   }, () => service);
-  assert.deepEqual(loopResult, { ok: true, date: "2026-10-18", iterations: 3 }); // rngdle -> email -> finish
+  assert.deepEqual(loopResult, { ok: true, date: "2026-10-18", iterations: 2 }); // rngdle -> finish
   const day = (await storage.get("state")).days["2026-10-18"];
   assert.equal(day.status, "success");
   assert.equal(day.result.number, 424242);
@@ -693,9 +696,9 @@ test("ensureTodayWorkflow guards terminal days (success, delivery_unknown, auth_
     workflowEnsure: async (date, reason, opts) => { calls.push({ date, reason, opts }); },
   });
   await putMeta({ paused: false, authenticated: true });
-  await storage.put("state", { version: 1, days: { "2026-10-18": { status: "email_pending", result: { number: 7 } } } });
-  await service.ensureTodayWorkflow("resend-recovery");
-  assert.deepEqual(calls, [{ date: "2026-10-18", reason: "resend-recovery", opts: { restartComplete: true } }]);
+  await storage.put("state", { version: 1, days: { "2026-10-18": { status: "poem_pending", result: { number: 7 } } } });
+  await service.ensureTodayWorkflow("resume");
+  assert.deepEqual(calls, [{ date: "2026-10-18", reason: "resume", opts: { restartComplete: true } }]);
 });
 
 // Minimal in-memory Workflow instance simulator modeling engine lifecycle:
@@ -785,6 +788,7 @@ test("P1 Path A: auth_required completes today's DailyWorkflow; re-login restart
     CONTROL_PUBLIC_URL: "https://control.example.com",
     POEM_ENABLED: "false",
     RETURN_LIKES_ENABLED: "true",
+    EMAIL: { send: async () => assert.fail("test sender should be used") },
   }, {
     now: () => new Date(clock),
     getRoll: async () => {
@@ -815,6 +819,8 @@ test("P1 Path A: auth_required completes today's DailyWorkflow; re-login restart
   assert.equal((await instance.status()).status, "complete");
 
   assert.equal((await service.day("2026-10-18")).status, "auth_required");
+  assert.equal(authAlertCalls, 0);
+  await service.rpcEmailNotifications("2026-10-18");
   assert.equal((await service.meta()).authenticated, false);
   assert.equal(await storage.getAlarm(), null, "P3: likes alarm must be cleared as soon as session is invalidated by workflow");
 
@@ -827,111 +833,69 @@ test("P1 Path A: auth_required completes today's DailyWorkflow; re-login restart
   assert.equal((await service.day("2026-10-18")).status, "success", "restarted instance drives day to success");
   assert.equal((await instance.status()).status, "complete");
   assert.equal(rollCalls, 2, "one failed roll + one successful roll");
+  assert.equal(emailCalls, 0);
+  await service.rpcEmailNotifications("2026-10-18");
   assert.equal(emailCalls, 1);
   assert.equal(authAlertCalls, 1);
 });
 
-test("P1 Path B: delivery_unknown completes today's DailyWorkflow; manual resend explicitly rejected back to email_pending restarts instance and retries to success", async () => {
-  let clock = new Date("2026-10-18T03:00:00Z");
-  let mode = "ambiguous-timeout";
+test("an email resend can retry without restarting the completed workflow", async () => {
+  const date = "2026-10-18";
+  let clock = new Date(`${date}T03:00:00Z`);
+  let failure = Object.assign(new Error("request timed out"), { code: "ETIMEDOUT" });
   let emailCalls = 0;
-  let restarts = 0;
-  let instance = null;
-
-  const storage = new MemoryStorage();
-  await storage.put("meta", { paused: false, authenticated: true });
-  await storage.put("state", {
-    version: 1,
-    days: {
-      "2026-10-18": {
-        status: "delivery_unknown",
-        deliveryState: "unknown",
-        deliveryUnknownAt: "2026-10-18T01:05:00.000Z",
-        result: { number: 55555, earnedEp: 10, totalEp: 20, badges: [], poem: null },
-        emailAttempts: 1,
-        lastAttemptAt: "2026-10-18T01:05:00.000Z",
-      },
-    },
-  });
-
-  const advanceClockWithRecovery = (ms) => {
-    clock = new Date(clock.getTime() + ms);
-    if (mode === "explicit-reject") mode = "ok";
-  };
-
-  const binding = {
-    async createBatch(opts) {
-      const alreadyExists = Boolean(instance);
-      if (!instance) {
-        instance = createSimulatedWorkflowInstance(opts.instances[0].id, "2026-10-18", () => service, { advanceClock: advanceClockWithRecovery });
-        instance.start();
-      }
-      return alreadyExists ? { created: [], errors: [{ code: 10405 }] } : { created: [{ id: opts.instances[0].id }], errors: [] };
-    },
-    get() {
-      return {
-        status: () => instance.status(),
-        sendEvent: async () => {},
-        restart: async () => { restarts++; await instance.restart(); },
-      };
-    },
-  };
-
-  const service = new AutomationService(storage, {
-    ...configToEnv(fixtureConfig),
-    CONTROL_PUBLIC_URL: "https://control.example.com",
-    POEM_ENABLED: "false",
-    RETURN_LIKES_ENABLED: "false",
-  }, {
-    now: () => new Date(clock),
+  const wakes = [];
+  const { service, storage, putMeta } = serviceAt(clock, {
+    now: () => clock,
     sendRoll: async () => {
       emailCalls++;
-      if (mode === "ambiguous-timeout") throw Object.assign(new Error("request timed out"), { code: "ETIMEDOUT" });
-      if (mode === "explicit-reject") throw Object.assign(new Error("recipient rejected"), { code: "E_RECIPIENT_REJECTED" });
+      if (failure) throw failure;
       return { messageId: "final-ok" };
     },
-    fetchAchievements: async () => { throw new Error("off"); },
-    workflowEnsure: (date, _reason, opts) => ensureDailyWorkflowForDate(binding, date, {
-      restartFailed: true,
-      restartComplete: opts?.restartComplete === true,
-    }),
-    workflowWake: async () => {},
+    workflowEnsure: () => assert.fail("email must not restart the core workflow"),
+    notificationWake: (day) => wakes.push(day),
+  });
+  await putMeta({});
+  await storage.ensureDay(date, {
+    status: "delivery_unknown", deliveryState: "unknown", result: { number: 55555 },
+    emailAttempts: 1, lastAttemptAt: `${date}T01:05:00.000Z`,
   });
 
-  // 1. DailyWorkflow runs over an already-delivery_unknown day -> finish immediately, instance completes.
-  await ensureDailyWorkflowForDate(binding, "2026-10-18", { restartFailed: true, restartComplete: true });
-  await instance.done();
-  assert.equal((await instance.status()).status, "complete");
-  assert.equal(emailCalls, 0, "automatic workflow never auto-sends a delivery_unknown day");
+  // A workflow deployed with a memoized email plan keeps its original step name
+  // and finishes without calling the email provider.
+  const step = createMemoizedStep({ onDo: (_name, _config, run) => run() });
+  step.memo.values.set("plan-0", { action: "execute", stage: "email", stepTimeout: 300_000 });
+  await runDailyWorkflowLoop({ payload: { date } }, step, () => service);
+  assert.deepEqual(step.executed, ["execute-0-email", "plan-1"]);
+  assert.equal(emailCalls, 0);
+  await service.rpcEmailNotifications(date);
+  assert.equal(emailCalls, 0);
 
   const { serviceBrowserHeaders } = await import("./helpers/access-fixture.js");
-  const headers = serviceBrowserHeaders({ method: "POST", origin: "https://control.example.com" });
-
-  // 2. Manual resend with ambiguous timeout stays delivery_unknown -> NO complete instance restart.
-  mode = "ambiguous-timeout";
-  const resAmbiguous = await service.fetch(new Request("https://control.example.com/api/email/send", {
-    method: "POST", headers, body: JSON.stringify({ type: "result", date: "2026-10-18" }),
+  const resend = () => service.fetch(new Request("https://control.example.com/api/email/send", {
+    method: "POST", headers: serviceBrowserHeaders({ method: "POST" }), body: JSON.stringify({ type: "result", date }),
   }));
-  assert.equal(resAmbiguous.status, 502);
-  assert.equal((await service.day("2026-10-18")).status, "delivery_unknown");
-  assert.equal(restarts, 0, "still-terminal delivery_unknown must NOT restart completed workflow");
-  assert.equal((await instance.status()).status, "complete");
+  assert.equal((await resend()).status, 502);
+  assert.equal((await service.day(date)).deliveryState, "unknown");
 
-  // 3. Manual resend gets explicit pre-acceptance rejection -> email_pending + retry deadline -> complete instance restarted.
-  mode = "explicit-reject";
-  const resRejected = await service.fetch(new Request("https://control.example.com/api/email/send", {
-    method: "POST", headers, body: JSON.stringify({ type: "result", date: "2026-10-18" }),
-  }));
-  await instance.done();
-  assert.equal(resRejected.status, 502);
-  assert.equal(restarts, 1, "completed workflow must be restarted once delivery_unknown becomes non-terminal email_pending");
-  assert.equal((await service.day("2026-10-18")).status, "success", "restarted workflow drove day to success without manual stage invocation");
-  assert.equal((await instance.status()).status, "complete");
-  assert.ok(emailCalls >= 3);
+  failure = Object.assign(new Error("recipient rejected"), { code: "E_RECIPIENT_REJECTED" });
+  assert.equal((await resend()).status, 502);
+  const retryAt = await service.rpcEmailNotifications(date);
+  assert.ok(retryAt > clock.getTime());
+  assert.equal(emailCalls, 2);
+  assert.equal((await service.readWorkflowState(date)).action, "finish");
+  assert.deepEqual(wakes, [date, date]);
+
+  failure = null;
+  clock = new Date(retryAt);
+  await service.rpcEmailNotifications(date);
+  assert.equal((await service.day(date)).emailMessageId, "final-ok");
+  assert.equal((await service.day(date)).status, "success");
+  assert.equal(emailCalls, 3);
 });
 
 test("P1 Watchdog recovery: runWatchdogCron restarts a complete instance when workflowWatchdogSnapshot.ensureWorkflow is true, but never for success/delivery_unknown/paused", async () => {
-  // Case 1: DO says ensureWorkflow=true (non-terminal email_pending past schedule) and instance is complete -> restart
+  // Case 1: DO says ensureWorkflow=true (non-terminal core task past schedule) and instance is complete -> restart
   let restarts = 0;
   const envTrue = {
     DAILY_WORKFLOW: {

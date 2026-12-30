@@ -8,8 +8,6 @@ const RUN_STATUS_META = {
   pending: { label: "Scheduled", tone: "neutral" },
   running: { label: "Rolling", tone: "active" },
   poem_pending: { label: "Poem pending", tone: "active" },
-  email_pending: { label: "Email pending", tone: "active" },
-  delivery_unknown: { label: "Check email delivery", tone: "warning" },
   failed: { label: "Retrying", tone: "warning" },
   auth_required: { label: "Auth required", tone: "danger" },
 };
@@ -76,6 +74,24 @@ export function runStatusInfo(status) {
   return RUN_STATUS_META[status] ?? { label: status || "No runs", tone: "neutral" };
 }
 
+const EMAIL_STATUS_META = {
+  sent: { label: "Sent", tone: "is-sent", state: "done", note: "Sent" },
+  delivery_unknown: { label: "Check", tone: "is-warning", state: "failed", note: "Unconfirmed · verify before resending" },
+  sending: { label: "Sending", tone: "is-pending", state: "active", note: "Sending…" },
+  retry: { label: "Retry", tone: "is-pending", state: "failed", note: "Retry scheduled" },
+  disabled: { label: "Off", tone: "", state: "disabled", note: "Automatic email off" },
+  unconfigured: { label: "Not set", tone: "", state: "disabled", note: "Email delivery is not configured" },
+  not_sent: { label: "Not sent", tone: "", state: "disabled", note: "Not sent" },
+  pending: { label: "Pending", tone: "is-pending", state: "pending", note: "Pending" },
+};
+
+export function emailStatusInfo(delivery, mail) {
+  const status = delivery?.emailState ?? (mail?.enabled === false ? "disabled" : mail?.configured === false ? "unconfigured" : null);
+  const entry = EMAIL_STATUS_META[status] ?? { label: "-", tone: "", state: "pending", note: "After daily run" };
+  const note = status === "sent" && delivery.emailSentAt ? formatUtcTimestamp(delivery.emailSentAt) : entry.note;
+  return { ...entry, note };
+}
+
 export function stepSymbol(state) {
   return state === "done" ? "✓" : state === "active" ? "●" : state === "failed" || state === "waiting" ? "!" : state === "disabled" ? "–" : "○";
 }
@@ -94,7 +110,7 @@ export function scheduleHint(statusState, nextRetryAt, scheduleTime, nowMs = Dat
 
 /**
  * Computes visual step state (`done` | `active` | `failed` | `waiting` | `disabled` | `pending`)
- * for each of the 3 workflow stages so SSR and client polling render identically.
+ * for the workflow so SSR and client polling render identically.
  */
 export function pipelineStages(latest, schedule) {
   const poemEnabled = Boolean(schedule?.poemEnabled);
@@ -103,13 +119,11 @@ export function pipelineStages(latest, schedule) {
     return {
       roll: { state: "pending", note: `Awaiting ${scheduleLabel}` },
       poem: { state: poemEnabled ? "pending" : "disabled", note: poemEnabled ? "Queued after roll" : "Disabled" },
-      email: { state: "pending", note: "Queued after roll" },
     };
   }
 
   const isAuth = latest.status === "auth_required";
-  const deliveryUnknown = latest.status === "delivery_unknown";
-  const rollDone = Boolean(latest.rolledAt) || ["poem_pending", "email_pending", "success", "delivery_unknown"].includes(latest.status);
+  const rollDone = Boolean(latest.rolledAt) || ["poem_pending", "success"].includes(latest.status);
   const rollState = rollDone
     ? "done"
     : isAuth
@@ -129,8 +143,8 @@ export function pipelineStages(latest, schedule) {
 
   let poemState = "disabled";
   let poemNote = "Disabled";
-  if (poemEnabled) {
-    const poemDone = Boolean(latest.poemSubmittedAt) || ["email_pending", "success", "delivery_unknown"].includes(latest.status);
+  const poemDone = Boolean(latest.hasPoem || latest.poemSubmittedAt);
+  if (poemDone || (poemEnabled && latest.status !== "success")) {
     poemState = poemDone
       ? "done"
       : !rollDone
@@ -153,27 +167,8 @@ export function pipelineStages(latest, schedule) {
             : "After roll";
   }
 
-  const emailDone = Boolean(latest.emailSent) || latest.status === "success";
-  const emailState = emailDone
-    ? "done"
-    : deliveryUnknown
-      ? "failed"
-      : latest.status === "email_pending"
-        ? latest.nextEmailRetryAt ? "failed" : "active"
-        : isAuth && rollDone
-          ? "waiting"
-          : "pending";
-  const emailNote = emailDone
-    ? latest.emailSentAt ? formatUtcTimestamp(latest.emailSentAt) : "Sent"
-    : deliveryUnknown
-      ? "Unconfirmed — verify before resending"
-      : latest.nextEmailRetryAt
-        ? `Retry ${formatUtcTimestamp(latest.nextEmailRetryAt)}`
-        : "After previous steps";
-
   return {
     roll: { state: rollState, note: rollNote },
     poem: { state: poemState, note: poemNote },
-    email: { state: emailState, note: emailNote },
   };
 }

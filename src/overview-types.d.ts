@@ -32,7 +32,16 @@ export interface AchievementSnapshot {
   } | null;
 }
 
-export interface RollResultSummary {
+interface EmailDeliverySummary {
+  emailSent?: boolean;
+  emailState?: string;
+  emailAttempts?: number;
+  emailSentAt?: string | null;
+  nextEmailRetryAt?: string | null;
+  deliveryUnknownAt?: string | null;
+}
+
+export interface RollResultSummary extends EmailDeliverySummary {
   date: string;
   number: number;
   earnedEp: number;
@@ -43,35 +52,28 @@ export interface RollResultSummary {
   poemModel?: string | null;
 }
 
-export interface HistoryDay {
+export interface HistoryDay extends EmailDeliverySummary {
   date: string;
   status?: string;
-  emailSent?: boolean;
-  emailState?: "sent" | "pending" | "delivery_unknown" | string;
   poemModel?: string | null;
   result?: RollResultSummary | null;
   achievements?: AchievementSnapshot | null;
 }
 
-export interface LatestRunSummary {
+export interface LatestRunSummary extends EmailDeliverySummary {
   date: string;
   status: string;
   attempts?: number;
-  emailAttempts?: number;
   poemAttempts?: number;
   nextPoemRetryAt?: string | null;
   nextRngdleRetryAt?: string | null;
-  nextEmailRetryAt?: string | null;
   nextRetryAt?: string | null;
   rolledAt?: string | null;
   poemSubmittedAt?: string | null;
-  emailSentAt?: string | null;
   poemModel?: string | null;
+  hasPoem?: boolean;
   hasPoemDraft?: boolean;
   lastError?: string | null;
-  emailSent?: boolean;
-  emailState?: "sent" | "pending" | "delivery_unknown" | string;
-  deliveryUnknownAt?: string | null;
 }
 
 export interface OverviewData {
@@ -79,7 +81,7 @@ export interface OverviewData {
   schedule?: { time: string; timezone: string; poemEnabled: boolean; likesEnabled?: boolean };
   rngdle?: { email: string; baseUrl: string };
   inboundAuth?: { configured: boolean; maskedTo: string | null; allowedFrom?: string };
-  mail?: { from?: string; to: string[] };
+  mail?: { from?: string | null; to: string[]; enabled: boolean; configured: boolean };
   latest?: LatestRunSummary | null;
   result?: RollResultSummary | null;
   achievements?: AchievementSnapshot | null;

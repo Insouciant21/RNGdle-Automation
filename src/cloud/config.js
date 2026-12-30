@@ -5,6 +5,8 @@ import { applyOverridesToRaw } from "../runtime-settings.js";
 const ENV_FIELDS = [
   ["RETRY_MINUTES", ["schedule", "retryMinutes"]],
   ["EMAIL_RETRY_MINUTES", ["schedule", "emailRetryMinutes"]],
+  ["EMAIL_NOTIFICATIONS_ENABLED", ["notifications", "emailEnabled"]],
+  ["BOT_NOTIFICATIONS_ENABLED", ["notifications", "botEnabled"]],
   ["RNGDLE_EMAIL", ["rngdle", "email"], true],
   ["MAIL_FROM", ["mail", "from"], true],
   ["MAIL_TO", ["mail", "to"], true],
@@ -62,7 +64,7 @@ export function splitWorkerBindings(env) {
   return { vars, secrets };
 }
 
-export async function workerConfig(env, storage, overrides = {}) {
+export function workerConfig(env, storage, overrides = {}) {
   const publicUrl = env.CONTROL_PUBLIC_URL?.trim();
   if (!publicUrl) throw new Error("CONTROL_PUBLIC_URL is required");
   let config;
@@ -100,6 +102,9 @@ export function configToEnv(config) {
     const value = valueAt(config, path);
     if (value !== undefined && value !== null) vars[name] = String(value);
   }
-  if (Array.isArray(config.mail?.to)) vars.MAIL_TO = config.mail.to.join(",");
+  if (Array.isArray(config.mail?.to)) {
+    if (config.mail.to.length) vars.MAIL_TO = config.mail.to.join(",");
+    else delete vars.MAIL_TO;
+  }
   return vars;
 }

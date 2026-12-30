@@ -12,6 +12,7 @@ async function setup() {
   const sent = [];
   const service = new AutomationService(storage, {
     ...configToEnv(fixtureConfig), CONTROL_PUBLIC_URL: "https://control.example.com",
+    EMAIL: { send: async () => assert.fail("test sender should be used") },
   }, {
     sendRoll: async (_config, date, result) => { sent.push({ type: "result", date, number: result.number }); },
     sendAuthentication: async () => { sent.push({ type: "authentication" }); },
@@ -93,6 +94,7 @@ test("Control achievements refresh validates CSRF and input and updates day snap
   const serviceSent = [];
   const service = new AutomationService(storage, {
     ...configToEnv(fixtureConfig), CONTROL_PUBLIC_URL: "https://control.example.com",
+    EMAIL: { send: async () => assert.fail("test sender should be used") },
   }, {
     fetchAchievements: async () => snapshot,
     sendRoll: async (_config, date, result, options) => { serviceSent.push({ date, number: result.number, achievements: options?.achievements ?? null }); },

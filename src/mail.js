@@ -20,6 +20,10 @@ function mailer(config) {
   return config.mail;
 }
 
+export function emailConfigured(config) {
+  return Boolean(config.mail?.from && config.mail.to?.length && typeof config.mail.send === "function");
+}
+
 export async function verifyEmailBinding(config) {
   mailer(config);
   return { email: true };

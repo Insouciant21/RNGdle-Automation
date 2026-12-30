@@ -202,8 +202,8 @@ export function summarizeAchievements(payload, { date, displayName, baseUrl }) {
   };
 }
 
-export async function fetchAchievementsSummary(config, { date, session = null, timeoutMs = 10_000 } = {}) {
-  const activeSession = session ?? await createRngdleSession(config);
+export async function fetchAchievementsSummary(config, { date, session = null, timeoutMs = 10_000, persistCookies = true } = {}) {
+  const activeSession = session ?? await createRngdleSession(config, { persistCookies });
   const signal = AbortSignal.timeout(Math.min(timeoutMs, config.http?.timeoutMs ?? timeoutMs));
   const sessionResponse = await activeSession.request("/api/auth/get-session", {
     headers: { Accept: "application/json" },

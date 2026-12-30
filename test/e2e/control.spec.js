@@ -200,6 +200,7 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   await expect(page.locator("#roll-number")).toHaveText("654322");
   await expect(page.locator("#poem-text")).toHaveText("silver water");
   await expect(page.locator("#poem-model-badge")).toHaveText("@cf/test/old-model");
+  await expect(page.locator("#email-attempts")).toHaveText("1");
   await expect(page.locator("#badge-list")).toContainText("Even Steven");
   await expect(page.locator("#achievements-equipped")).toHaveText("Old Title");
   await expect(page.locator("#achievements-unlocked-list")).toContainText("No new achievements");
@@ -263,8 +264,14 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   await expect(page).toHaveTitle("Settings · RNGdle Control");
   await expect(page.locator("#view-settings")).toHaveAttribute("data-settings-loaded", "true");
   await page.locator('input[name="POEM_ENABLED"]').uncheck();
+  const emailNotifications = page.getByRole("checkbox", { name: "Email notifications" });
+  const botReports = page.getByRole("checkbox", { name: "Bot daily reports" });
+  await emailNotifications.uncheck();
   await page.getByRole("button", { name: "Save settings", exact: true }).click();
   await expect(page.locator("#settings-feedback")).toContainText("Settings saved");
+  await page.reload();
+  await expect(emailNotifications).not.toBeChecked();
+  await expect(botReports).toBeChecked();
   await expect(page.locator('[data-setting-row="POEM_ENABLED"] .settings-meta')).toBeVisible();
   await expect(page.locator('[data-setting-row="POEM_ENABLED"] .settings-meta')).toContainText("Default: On");
   await page.locator('[data-setting-row="POEM_ENABLED"] [data-setting-reset="POEM_ENABLED"]').click();
@@ -326,7 +333,7 @@ test("Bot settings recover from load errors and update a binding on a narrow scr
   });
 
   await page.goto("/settings");
-  const panel = page.getByRole("region", { name: "Bot notifications" });
+  const panel = page.getByRole("region", { name: "Bot chat bindings" });
   const feedback = panel.getByRole("status");
   const generate = panel.getByRole("button", { name: "Generate binding code" });
   await expect(feedback).toHaveText("Bindings temporarily unavailable");
