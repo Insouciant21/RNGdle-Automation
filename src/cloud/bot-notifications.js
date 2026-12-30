@@ -1,4 +1,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { log } from "../logger.js";
+import { cardRarity, rarityLabel } from "../rarity.js";
+import { utcDate } from "../schedule.js";
 
 export const BOT_NOTIFICATIONS_NAME = "bot-notifications";
 export const BOT_GATEWAY_PATH = "/api/bot/gateway";
@@ -7,6 +10,7 @@ export const MAX_BOT_EVENT_BYTES = 128 * 1024;
 
 const LINK_KEY = "link-code";
 const BINDINGS_KEY = "bindings";
+const DELIVERY_KEY = "daily-delivery";
 const CODE_TTL_MS = 10 * 60_000;
 const MAX_RECIPIENTS = 20;
 const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
@@ -35,6 +39,7 @@ export function botGatewayConfig(env) {
 
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const json = (value, status = 200) => Response.json(value, { status, headers: NO_STORE });
+const due = (delivery, now) => !delivery || (delivery.status === "retry" && delivery.after <= now);
 
 export async function handleBotGateway(headers, rawBody, signingSecret, handleCommand, now = Date.now()) {
   const timestamp = headers.get("x-gateway-timestamp") ?? "";
@@ -92,17 +97,64 @@ function privateChatCommand({ bot, event, reply, timestamp }) {
   };
 }
 
+export function botReportText(date, result) {
+  const rarity = result.rarity && result.rarity !== "unknown" ? result.rarity : cardRarity(result.earnedEp);
+  return [
+    `RNGdle 日报 · ${date} UTC`,
+    `号码 ${result.number} · ${rarityLabel(rarity)} · +${result.earnedEp} EP`,
+    ...(result.totalEp == null ? [] : [`累计 ${result.totalEp} EP`]),
+    ...(result.poem ? ["", result.poem] : []),
+  ].join("\n").slice(0, 1800);
+}
+
+async function postResult(config, recipient, date, text, fetcher, now) {
+  try {
+    const response = await fetcher(`${config.origin}/v1/bots/${encodeURIComponent(recipient.botId)}/messages`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.apiToken}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": `rngdle:${date}:${recipient.id}`,
+      },
+      body: JSON.stringify({
+        scene: "c2c",
+        targetId: recipient.targetId,
+        threadId: recipient.threadId,
+        message: { type: "text", text },
+      }),
+      signal: AbortSignal.timeout(12_000),
+      redirect: "error",
+    });
+    const body = await response.json().catch(() => null);
+    if (response.ok && body?.ok === true) return { status: "sent" };
+    if (response.status === 503 && body?.code === "DELIVERY_RETRYABLE" &&
+      body.deliveryState === "rejected" && body.retryable === true) {
+      const seconds = Number(body.retryAfter);
+      return { status: "retry", after: now() + Math.max(60, seconds || 0) * 1000 };
+    }
+    if (body?.deliveryState === "rejected" || (response.status >= 400 && response.status < 500)) {
+      return { status: "rejected", httpStatus: response.status };
+    }
+  } catch {
+    // A disconnected request can still have reached the platform.
+  }
+  return { status: "unknown" };
+}
+
 export class BotNotifications {
-  constructor(storage, { now = Date.now } = {}) {
+  constructor(storage, { fetcher = fetch, now = Date.now } = {}) {
     this.storage = storage;
     this.kv = storage.kv;
+    this.fetcher = fetcher;
     this.now = now;
   }
 
   bindings() {
+    const daily = this.kv.get(DELIVERY_KEY);
     const bindings = this.kv.get(BINDINGS_KEY) ?? [];
     return bindings.map(({ id, platform, botId, targetId, boundAt }) => ({
       id, platform, botId, target: targetId.slice(-6), boundAt,
+      delivery: daily?.entries[id] ? { date: daily.date, status: daily.entries[id].status } : null,
     }));
   }
 
@@ -146,6 +198,36 @@ export class BotNotifications {
       ]);
       this.kv.delete(LINK_KEY);
     });
-    return "RNGdle 私聊绑定成功。发送 /rngdle unbind 可取消。";
+    return "绑定成功。从下一次 RNGdle roll 开始，日报会自动发到此私聊。发送 /rngdle unbind 可取消。";
+  }
+
+  async publish(config, date, readReport) {
+    const recent = this.kv.get(DELIVERY_KEY);
+    const candidates = (this.kv.get(BINDINGS_KEY) ?? []).filter(
+      ({ id }) => recent?.date !== date || due(recent.entries[id], this.now()),
+    );
+    for (const { id } of candidates) {
+      const report = await readReport();
+      if (!report || utcDate(new Date(this.now())) !== date) return;
+      const recipient = (this.kv.get(BINDINGS_KEY) ?? []).find((binding) => binding.id === id);
+      if (!recipient || recipient.boundAt > report.rolledAt) continue;
+      let daily = this.kv.get(DELIVERY_KEY);
+      if (daily?.date !== date) daily = { date, text: report.text, entries: {} };
+      if (!due(daily.entries[id], this.now())) continue;
+
+      // Claim before fetch. An interruption leaves an uncertain delivery that
+      // another invocation must not resend. The day key also survives primary PITR.
+      daily.entries[id] = { status: "unknown" };
+      this.kv.put(DELIVERY_KEY, daily);
+      const outcome = await postResult(config, recipient, date, daily.text, this.fetcher, this.now);
+      const latest = this.kv.get(DELIVERY_KEY);
+      if (latest?.date === date) {
+        latest.entries[id] = outcome;
+        this.kv.put(DELIVERY_KEY, latest);
+      }
+      if (outcome.status !== "sent") {
+        log("warn", "Bot Gateway daily result delivery was not confirmed", { date, platform: recipient.platform, ...outcome });
+      }
+    }
   }
 }

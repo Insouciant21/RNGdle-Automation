@@ -72,4 +72,25 @@ const groupFields = (key: string): [string, SettingsField][] =>
       </div>
     </div>
   </form>
+
+  <section class="section" id="bot-settings" hidden>
+    <div class="section-heading">
+      <h2>Bot notifications</h2>
+      <button id="bot-refresh" class="button quiet" type="button">Refresh bindings</button>
+    </div>
+    <div class="panel settings-panel">
+      <div class="settings-row">
+        <div class="settings-copy">
+          <p class="settings-desc">Receive each new RNGdle result in a private QQ or Telegram chat.</p>
+          <code id="bot-command" hidden></code>
+          <div id="bot-feedback" class="feedback" role="status" aria-live="polite"></div>
+        </div>
+        <div class="settings-control">
+          <button id="bot-generate" class="button secondary" type="button">Generate binding code</button>
+          <button id="bot-copy" class="button quiet" type="button" hidden>Copy command</button>
+        </div>
+      </div>
+      <div id="bot-bindings" aria-label="Bound private chats"></div>
+    </div>
+  </section>
 </section>
