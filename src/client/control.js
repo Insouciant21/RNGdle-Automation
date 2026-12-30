@@ -971,67 +971,205 @@ function setupBotNotifications() {
   panel.dataset.bound = "true";
   const path = "/api/bot/notifications";
   const feedback = byId("bot-feedback");
+  const pairing = byId("bot-pairing");
   const command = byId("bot-command");
+  const expiry = byId("bot-expiry");
   const copy = byId("bot-copy");
   const generate = byId("bot-generate");
   const refresh = byId("bot-refresh");
+  const list = byId("bot-bindings");
+  const empty = byId("bot-empty");
+  const controller = new AbortController();
+  const { signal } = controller;
+  const deliveryLabels = {
+    sent: ["Sent", "success"],
+    retry: ["Retry pending", "warning"],
+    rejected: ["Rejected", "danger"],
+    unknown: ["Unconfirmed", "warning"],
+  };
+  let bindings = [];
+  let ready = false;
+  let busy = false;
+  let requestRevision = 0;
+  let checking = false;
+  let expiresAt = null;
+  let expiryTimer;
+  let bindingTimer;
 
-  const perform = async (button, operation) => {
-    button.disabled = true;
-    feedback.className = "feedback";
+  const notice = (message = "", error = false) => {
+    feedback.textContent = message;
+    feedback.classList.toggle("error", error);
+  };
+
+  const clearCode = () => {
+    clearTimeout(expiryTimer);
+    clearInterval(bindingTimer);
+    expiresAt = null;
+    if (pairing.contains(document.activeElement)) generate.focus({ preventScroll: true });
+    pairing.hidden = true;
+    command.textContent = "";
+  };
+
+  const expireCode = () => {
+    clearCode();
+    notice("Binding code expired. Generate a new one to bind a chat.");
+  };
+
+  const updateButtons = () => {
+    generate.disabled = busy || !ready;
+    for (const button of [copy, refresh, ...list.querySelectorAll("button")]) button.disabled = busy;
+  };
+
+  const perform = async (button, pendingLabel, operation) => {
+    if (busy) return;
+    busy = true;
+    requestRevision++;
+    const label = button.textContent;
+    button.textContent = pendingLabel;
+    updateButtons();
+    notice();
     try {
       await operation();
     } catch (error) {
-      feedback.className = "feedback error";
-      feedback.textContent = error.message;
+      if (!signal.aborted) {
+        panel.hidden = false;
+        notice(error.message, true);
+      }
     } finally {
-      button.disabled = false;
+      busy = false;
+      button.textContent = label;
+      updateButtons();
     }
   };
 
-  const load = async () => {
-    const data = await request(path);
-    panel.hidden = !data.enabled;
-    if (!data.enabled) return;
-    const bindings = byId("bot-bindings");
-    bindings.replaceChildren();
-    for (const binding of data.bindings) {
-      const row = document.createElement("div");
-      row.className = "settings-row";
-      const label = document.createElement("span");
+  const renderBindings = (nextBindings) => {
+    empty.hidden = nextBindings.length > 0;
+    if (JSON.stringify(bindings) === JSON.stringify(nextBindings)) return;
+    bindings = nextBindings;
+    list.replaceChildren(...bindings.map((binding) => {
+      const row = document.createElement("li");
+      row.className = "bot-binding";
       const platform = binding.platform === "qq" ? "QQ" : "Telegram";
+      const identity = document.createElement("div");
+      identity.className = "bot-identity";
+      const name = document.createElement("strong");
+      name.textContent = platform;
+      const detail = document.createElement("span");
+      detail.className = "bot-detail";
+      detail.textContent = `${binding.botId} · …${binding.target}`;
+      identity.append(name, detail);
+
       const delivery = binding.delivery;
-      const statuses = { sent: "sent", retry: "retry pending", rejected: "rejected", unknown: "unconfirmed" };
-      label.textContent = `${platform} · ${binding.botId} · …${binding.target}` +
-        (delivery ? ` · ${delivery.date} ${statuses[delivery.status]}` : "");
+      const [label, tone] = delivery
+        ? deliveryLabels[delivery.status] ?? deliveryLabels.unknown
+        : ["No recent delivery", ""];
+      const status = document.createElement("div");
+      status.className = "bot-delivery";
+      const tag = document.createElement("span");
+      tag.className = `tag ${tone}`;
+      tag.textContent = label;
+      status.append(tag);
+      if (delivery) {
+        const date = document.createElement("time");
+        date.className = "bot-detail";
+        date.dateTime = delivery.date;
+        date.textContent = `${delivery.date} UTC`;
+        status.append(date);
+      }
+
       const revoke = document.createElement("button");
       revoke.type = "button";
       revoke.className = "button quiet";
       revoke.textContent = "Unbind";
-      revoke.addEventListener("click", () => perform(revoke, async () => {
-        await request(`${path}/${binding.id}`, { method: "DELETE" });
-        await load();
-        feedback.textContent = "Private chat unbound.";
-      }));
-      row.append(label, revoke);
-      bindings.append(row);
+      revoke.setAttribute("aria-label", `Unbind ${platform} ${detail.textContent}`);
+      revoke.addEventListener("click", async () => {
+        await perform(revoke, "Unbinding…", async () => {
+          await request(`${path}/${binding.id}`, { method: "DELETE", signal });
+          renderBindings(bindings.filter(({ id }) => id !== binding.id));
+          notice("Private chat unbound.");
+        });
+        if (!revoke.isConnected && panel.isConnected) refresh.focus();
+      });
+      row.append(identity, status, revoke);
+      return row;
+    }));
+  };
+
+  const renderSettings = (data) => {
+    panel.hidden = !data.enabled;
+    ready = data.enabled;
+    if (!ready) {
+      clearCode();
+      return;
+    }
+    if (expiresAt !== null && data.codeExpiresAt !== expiresAt) {
+      const linked = data.bindings.some((binding) =>
+        !bindings.some((previous) => previous.id === binding.id && previous.boundAt === binding.boundAt));
+      clearCode();
+      notice(linked ? "Private chat bound. Daily reports start with the next roll." : "Binding code is no longer active.");
+    }
+    renderBindings(data.bindings);
+  };
+
+  const load = () => request(path, { signal });
+  const checkBinding = async () => {
+    if (busy || checking || expiresAt === null) return;
+    checking = true;
+    const revision = requestRevision;
+    try {
+      const data = await load();
+      if (!signal.aborted && revision === requestRevision && expiresAt !== null) renderSettings(data);
+    } catch {
+      // Refresh is still available if a background check fails.
+    } finally {
+      checking = false;
     }
   };
 
-  generate.addEventListener("click", () => perform(generate, async () => {
-    feedback.textContent = "Generating binding code…";
-    const { code } = await request(path, { method: "POST" });
-    command.textContent = `/rngdle bind ${code}`;
-    command.hidden = false;
-    copy.hidden = false;
-    feedback.textContent = "Send this command in a private chat with the bot within 10 minutes.";
+  generate.addEventListener("click", () => perform(generate, "Generating…", async () => {
+    const data = await request(path, { method: "POST", signal });
+    clearCode();
+    expiresAt = data.expiresAt;
+    command.textContent = `/rngdle bind ${data.code}`;
+    expiry.dateTime = new Date(expiresAt).toISOString();
+    expiry.textContent = `Expires ${formatUtcTimestamp(expiresAt)}`;
+    expiry.title = formatLocalTooltip(expiresAt);
+    copy.textContent = "Copy command";
+    pairing.hidden = false;
+    command.focus({ preventScroll: true });
+    expiryTimer = setTimeout(expireCode, Math.max(0, expiresAt - Date.now()));
+    bindingTimer = setInterval(checkBinding, 4_000);
   }));
-  copy.addEventListener("click", () => perform(copy, async () => {
-    await navigator.clipboard.writeText(command.textContent);
-    feedback.textContent = "Command copied. Paste it in the bot’s private chat.";
+  copy.addEventListener("click", async () => {
+    if (expiresAt === null) return;
+    if (expiresAt <= Date.now()) {
+      expireCode();
+      return;
+    }
+    const copiedCode = command.textContent;
+    try {
+      await navigator.clipboard.writeText(copiedCode);
+      if (command.textContent === copiedCode) {
+        copy.textContent = "Copied";
+        notice("Command copied. Paste it in the bot’s private chat.");
+      }
+    } catch {
+      if (command.textContent !== copiedCode) return;
+      command.focus();
+      window.getSelection()?.selectAllChildren(command);
+      notice("Clipboard unavailable. Copy the selected command.", true);
+    }
+  });
+
+  refresh.addEventListener("click", () => perform(refresh, "Refreshing…", async () => {
+    renderSettings(await load());
+    if (!feedback.textContent) notice("Bindings refreshed.");
   }));
-  refresh.addEventListener("click", () => perform(refresh, load));
-  void perform(refresh, load);
+  document.addEventListener("astro:before-swap", () => {
+    controller.abort();
+    clearCode();
+  }, { once: true });
+  void perform(refresh, "Loading…", async () => renderSettings(await load()));
 }
 
 // Fires on the initial load and after every ClientRouter navigation.

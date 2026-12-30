@@ -207,7 +207,10 @@ test("Bot Gateway has one signed ingress while code issuance and revocation requ
   const headers = { ...auth, "x-csrf-token": csrf };
   const created = await send(settings, { method: "POST", headers });
   assert.equal(created.status, 201);
-  const { code } = await created.json();
+  const { code, expiresAt } = await created.json();
+  assert.deepEqual(await (await send(settings, { headers: auth })).json(), {
+    enabled: true, bindings: [], codeExpiresAt: expiresAt,
+  });
 
   const body = JSON.stringify({
     version: 1, deliveryId: "qq:message-1", timestamp: new Date().toISOString(),
@@ -226,11 +229,12 @@ test("Bot Gateway has one signed ingress while code issuance and revocation requ
   assert.equal((await send(endpoint + "/other", { method: "POST", headers: signed, body })).status, 401);
   assert.equal((await send(endpoint, { method: "POST", headers: signed, body })).status, 200);
 
-  const { bindings } = await (await send(settings, { headers: auth })).json();
+  const { bindings, codeExpiresAt } = await (await send(settings, { headers: auth })).json();
   assert.equal(bindings.length, 1);
   assert.equal(bindings[0].target, "openid");
+  assert.equal(codeExpiresAt, null);
   assert.equal((await send(`${settings}/${bindings[0].id}`, { method: "DELETE", headers })).status, 200);
-  assert.deepEqual(notifications.botBindings(), []);
+  assert.deepEqual(notifications.botSettings().bindings, []);
 });
 
 test("fetch() verifies Access JWTs for /api/*, enforces Origin+CSRF on writes, and strips client-spoofed internal headers", async () => {

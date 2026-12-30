@@ -73,24 +73,34 @@ const groupFields = (key: string): [string, SettingsField][] =>
     </div>
   </form>
 
-  <section class="section" id="bot-settings" hidden>
+  <section class="section bot-settings" id="bot-settings" aria-labelledby="bot-settings-title" hidden>
     <div class="section-heading">
-      <h2>Bot notifications</h2>
-      <button id="bot-refresh" class="button quiet" type="button">Refresh bindings</button>
+      <h2 id="bot-settings-title">Bot notifications</h2>
     </div>
     <div class="panel settings-panel">
-      <div class="settings-row">
-        <div class="settings-copy">
-          <p class="settings-desc">Receive each new RNGdle result in a private QQ or Telegram chat.</p>
-          <code id="bot-command" hidden></code>
-          <div id="bot-feedback" class="feedback" role="status" aria-live="polite"></div>
+      <div class="bot-toolbar bot-setup">
+        <p>Receive daily RNGdle results in a private QQ or Telegram chat.</p>
+        <button id="bot-generate" class="button secondary" type="button" disabled>Generate binding code</button>
+      </div>
+      <div class="bot-pairing" id="bot-pairing" hidden>
+        <div class="bot-toolbar">
+          <p>Send this one-time command in the bot’s private chat.</p>
+          <time id="bot-expiry" class="bot-detail"></time>
         </div>
-        <div class="settings-control">
-          <button id="bot-generate" class="button secondary" type="button">Generate binding code</button>
-          <button id="bot-copy" class="button quiet" type="button" hidden>Copy command</button>
+        <div class="bot-command-row">
+          <code id="bot-command" tabindex="0"></code>
+          <button id="bot-copy" class="button quiet" type="button">Copy command</button>
         </div>
       </div>
-      <div id="bot-bindings" aria-label="Bound private chats"></div>
+      <div class="bot-chats">
+        <div class="bot-toolbar">
+          <h3 id="bot-bindings-title">Bound chats</h3>
+          <button id="bot-refresh" class="button quiet compact" type="button">Refresh</button>
+        </div>
+        <p id="bot-feedback" class="feedback" role="status"></p>
+        <p id="bot-empty" hidden>No private chats bound yet.</p>
+        <ul id="bot-bindings" class="bot-bindings" aria-labelledby="bot-bindings-title"></ul>
+      </div>
     </div>
   </section>
 </section>

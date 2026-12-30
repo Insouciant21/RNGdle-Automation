@@ -288,6 +288,78 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   expect(errors).toEqual([]);
 });
 
+test("Bot settings recover from load errors and update a binding on a narrow screen", async ({ page }) => {
+  const path = "/api/bot/notifications";
+  const code = "sampleBindingCode12345";
+  const command = `/rngdle bind ${code}`;
+  const qq = { id: "a".repeat(64), platform: "qq", botId: `qq-${"b".repeat(125)}`, target: "abc123", boundAt: Date.now() };
+  let bindings = [];
+  let codeExpiresAt = null;
+  let failFirstLoad = true;
+  let codeLifetime = 60_000;
+
+  await loginBrowser(page);
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", { value: {
+      async writeText() { throw new Error("Clipboard blocked"); },
+    } });
+  });
+  await page.route((url) => url.pathname === path || url.pathname.startsWith(`${path}/`), async (route) => {
+    const method = route.request().method();
+    if (method === "POST") {
+      codeExpiresAt = Date.now() + codeLifetime;
+      return route.fulfill({ status: 201, json: { code, expiresAt: codeExpiresAt } });
+    }
+    if (method === "DELETE") {
+      expect(new URL(route.request().url()).pathname).toBe(`${path}/${qq.id}`);
+      bindings = [];
+      return route.fulfill({ json: { ok: true } });
+    }
+    if (failFirstLoad) {
+      failFirstLoad = false;
+      return route.fulfill({ status: 503, json: { message: "Bindings temporarily unavailable" } });
+    }
+    return route.fulfill({ json: { enabled: true, bindings, codeExpiresAt } });
+  });
+
+  await page.goto("/settings");
+  const panel = page.getByRole("region", { name: "Bot notifications" });
+  const feedback = panel.getByRole("status");
+  const generate = panel.getByRole("button", { name: "Generate binding code" });
+  await expect(feedback).toHaveText("Bindings temporarily unavailable");
+  await expect(generate).toBeDisabled();
+  await panel.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(panel.getByText("No private chats bound yet.")).toBeVisible();
+
+  await generate.click();
+  await expect(panel.getByText(command, { exact: true })).toBeVisible();
+  await expect(panel.locator("#bot-expiry")).toHaveAttribute("datetime", new Date(codeExpiresAt).toISOString());
+  await panel.getByRole("button", { name: "Copy command" }).click();
+  await expect(feedback).toContainText("Copy the selected command");
+  expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(command);
+
+  bindings = [{ ...qq, delivery: { date: "2026-12-30", status: "sent" } }];
+  codeExpiresAt = null;
+  const chat = panel.getByRole("listitem");
+  await expect(chat).toContainText("…abc123", { timeout: 8_000 });
+  await expect(chat).toContainText("Sent");
+  await expect(chat).toContainText("2026-12-30 UTC");
+  await expect(feedback).toContainText("Private chat bound");
+  await expect(panel.locator("#bot-command")).toBeEmpty();
+  expect(await panel.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+
+  await chat.getByRole("button", { name: /^Unbind QQ/ }).click();
+  await expect(feedback).toHaveText("Private chat unbound.");
+  await expect(panel.getByText("No private chats bound yet.")).toBeVisible();
+
+  codeLifetime = 2_000;
+  await generate.click();
+  await expect(panel.getByText(command, { exact: true })).toBeVisible();
+  await expect(feedback).toContainText("Binding code expired");
+  await expect(panel.locator("#bot-command")).toBeEmpty();
+});
+
 test("Workers rejects missing JWT/CSRF/Origin and retired password routes, enforcing Access separation", async ({ request }) => {
   const headers = await browserWriteHeaders();
 

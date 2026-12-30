@@ -56,7 +56,8 @@ async function botSettings(request, pathname, env) {
   const enabled = Boolean(botGatewayConfig(env));
   const atRoot = pathname === BOT_SETTINGS_PATH;
   if (atRoot && request.method === "GET") {
-    return privateJson({ enabled, bindings: enabled ? await botStub(env).botBindings() : [] });
+    const settings = enabled ? await botStub(env).botSettings() : { bindings: [], codeExpiresAt: null };
+    return privateJson({ enabled, ...settings });
   }
   if (!enabled) return privateJson({ message: "Bot notifications are not configured" }, 503);
   if (atRoot && request.method === "POST") return privateJson(await botStub(env).botIssueCode(), 201);
@@ -202,7 +203,7 @@ export class Automation extends DurableObject {
     if (!this.#notifications) throw new Error("Notification RPC requires the bot-notifications instance");
     return this.#notifications;
   }
-  botBindings() { return this.#botStore().bindings(); }
+  botSettings() { return this.#botStore().settings(); }
   botIssueCode() { return this.#botStore().issueCode(); }
   botRevoke(id) { this.#botStore().revoke(id); }
   botCommand(message) { return this.#botStore().command(message); }
