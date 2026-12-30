@@ -1,6 +1,6 @@
 # RNGdle Automation
 
-Astro 控制台与 Cloudflare Workers 每日自动化服务。每天在 UTC `01:00` 执行 RNGdle roll，可选生成并提交诗歌，再通过 Cloudflare Email Service 发送结果邮件。
+Astro 控制台与 Cloudflare Workers 每日自动化服务。每天在 UTC `01:00` 执行 RNGdle roll，可选生成并提交诗歌，完成后由后台通过邮件、QQ 或 Telegram 投递日报。
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Insouciant21/RNGdle-Automation)
 
@@ -8,12 +8,12 @@ Astro 控制台与 Cloudflare Workers 每日自动化服务。每天在 UTC `01:
 
 ## 功能
 
-- Astro SSR 控制台：Overview、Logs、Authentication，由 Cloudflare Access 统一接管登录（邮箱/Passkey/IdP 由 Access 策略决定，无自建密码）
+- Astro SSR 控制台：Overview、Settings、Logs、Authentication，由 Cloudflare Access 统一接管登录（邮箱/Passkey/IdP 由 Access 策略决定，无自建密码）
 - 同源 `/api/*` 与邮件预览接口，实际邮件与预览使用同一模板
 - 邮件通过 Workers 原生 `send_email` 绑定发送，无需 SMTP 主机或应用密码
 - SQLite Durable Object 关系表持久化 Cookie、45 天每日状态、静态脚本元数据缓存与最近 2,000 条日志（首次启动自动从旧版 KV 键平滑迁移）
-- Cloudflare Workflows（`DailyWorkflow` / 工作流名 `rngdle-daily`）驱动每日 `roll → poem → email` 阶段编排与确定性等待/唤醒，独立 DO Alarm **只负责回赞轮询**；Cron Trigger（`0 1 * * *` 创建当日实例、`5 * * * *` 每小时第 5 分钟看门狗兜底）确保实例存在并自愈异常状态；每个阶段独立持久化和重试
-- 产生外部副作用的操作（roll/诗歌/邮件阶段、magic link 登录、回赞、成就刷新、人工发信与导入）在 Durable Object 内串行执行；每次阶段执行在 `days` 行内持久化带唯一 token 与过期时间的执行权（`inFlight`），外部提交与草稿落库前校验 token，过期旧执行者不能覆盖新结果。Settings 保存与暂停/恢复使用短事务，不会被长时间模型调用阻塞；Astro SSR 页面通过同 Worker RPC 读取 DO 数据（页面身份由 Access 中间件直接校验 JWT，不走 HTTP 回环）
+- Cloudflare Workflows（`DailyWorkflow` / 工作流名 `rngdle-daily`）执行每日 roll 与可选诗歌，邮件、Bot 日报和回赞各自由独立的 DO Alarm 处理。Cron Trigger（`0 1 * * *` 创建当日实例、`5 * * * *` 每小时第 5 分钟看门狗兜底）确保实例存在并自愈异常状态。
+- roll/诗歌、magic link 登录、回赞、手动成就刷新与导入在主 Durable Object 内串行执行；每日任务的每次阶段执行在 `days` 行内持久化带唯一 token 与过期时间的执行权（`inFlight`），外部提交与草稿落库前校验 token，过期旧执行者不能覆盖新结果。Settings 保存与暂停/恢复使用短事务，不会被长时间模型调用阻塞；Astro SSR 页面通过同 Worker RPC 读取 DO 数据（页面身份由 Access 中间件直接校验 JWT，不走 HTTP 回环）
 - 登录失效时暂停任务并提示重新认证，支持控制台手动提交 magic link 或通过 Cloudflare Email Routing（Outlook 规则转发）自动解析续期（仅在当前会话确实失效时才消费链接，避免抢占本人浏览器登录）
 - 结构化 JSON 日志输出至 Workers Observability；登录认证与暴力破解防护由 Cloudflare Access 边缘策略承担
 - 回赞：轮询新的 `heart_received` 通知，为对方最近 7 天内的 roll 回点一次心；首启建立基线（内置默认开启，可通过 `RETURN_LIKES_ENABLED` 关闭）
@@ -43,32 +43,32 @@ mise run build
 
 ## 运行行为
 
-### 调度架构：DailyWorkflow 与独立回赞 Alarm 分离
-
-为避免同一任务同时被 DO Alarm 与 Workflow 两套引擎驱动导致重复执行，两条调度链完全分离：
+### 每日任务、通知与回赞调度
 
 - **每日阶段编排（Cloudflare Workflows）**：Worker 导出 `DailyWorkflow extends WorkflowEntrypoint`（绑定 `env.DAILY_WORKFLOW`，工作流名 `rngdle-daily`，`exportName: "DailyWorkflow"`，`concurrency.limit: 1`，成功/失败实例保留 3 天 / 7 天，不绑定 Workflow 自身的 schedules，纯由代码创建实例）。
   - **实例 ID 与创建**：实例 ID 固定为 `daily-YYYY-MM-DD`（UTC 日期），通过 `DAILY_WORKFLOW.createBatch` 幂等创建（错误码 `10405` 已存在、`10415` 批内重复视为正常，不报错）。
   - **Cron `0 1 * * *`**：每天到点创建当日 `daily-YYYY-MM-DD` 实例（若此前因异常处于 `errored`/`terminated` 状态则调用 `instance.restart()` 重启）。
   - **Cron `5 * * * *`（每小时第 5 分钟看门狗，即每天 `HH:05` 触发，不是每 5 分钟触发一次）**：读取主 DO（`AUTOMATION.getByName("primary")`）的 `workflowWatchdogSnapshot(date)`：仅当**未暂停、已认证、已过当日计划时间且当天未达终态**时才调用 `ensureDailyWorkflowForDate`（`restartComplete: true`）创建/重启实例；同时调用 `ensureLikesAlarm()` 校准回赞 DO Alarm（暂停、未认证或回赞关闭时删除 Alarm）。若某次恢复创建失败（如 02:05 失败），下一次看门狗要等到 03:05；而日常操作触发的唤醒/恢复由下面的即时路径负责。看门狗本身永不抛出异常。
-  - **立即唤醒（`wake` 事件）**：Control 保存 Settings、`resume`/`pause`、magic link 登录成功后，DO 会向当日实例发送 `{ type: "wake", payload: { reason } }` 事件（`sendEvent` 失败或实例不存在时静默忽略）；`resume`、登录成功，或当日 `delivery_unknown` 被人工补发遭明确拒绝后重新进入非终态 `email_pending` 时，还会立即调用 `ensureTodayWorkflow`（先由 DO 校验当天未暂停、已认证且**当天记录仍为非终态**，再以 `restartComplete: true` 调用 `ensureDailyWorkflowForDate`），把此前因 `auth_required` / `delivery_unknown` 已正常 `complete` 的实例重新 `restart()` 拉起，无需等下一个整点 `:05` 看门狗；仍处于 `success` 或未解除的 `delivery_unknown` 终态以及暂停/未认证状态绝不会重启已完成实例。
+  - **立即唤醒（`wake` 事件）**：保存 Settings、暂停/恢复和 magic link 登录成功后，主 DO 会向当日 Workflow 发送唤醒事件。恢复或登录后，系统还会检查当天的未完成任务并按需启动或重启 Workflow。
   - **Workflow 循环（`src/cloud/workflow-loop.js`）**：每轮迭代先执行 `step.do("plan-i", ...)` 通过同 Worker RPC `readWorkflowState(date)` 读取状态：
-    - `finish`（当天已达 `success` / `delivery_unknown` 等终态，或 UTC 日期已过）：立即正常结束实例。
+    - `finish`（roll 和可选诗歌完成、当天等待重新登录，或 UTC 日期已过）：结束实例。
     - `execute`（到点且当前阶段可执行）：执行 `step.do("execute-i-<stage>", ...)` 调用 `runWorkflowStageStep(date, stage, attemptKey)` RPC。DO 内部仍会校验暂停/认证/UTC 日期/重试截止时间/`inFlight` 租约和 `expectedStage`，因此即便多个实例并发或重复唤醒，也只有持有有效租约的一步能真正发起外部请求。
     - `wait`（未暂停但未到重试时间、已暂停、未认证或有活跃租约）：执行 `step.waitForEvent("wake-i", { type: "wake", timeout })` 挂起等待。`timeout` 始终夹在 `1s` 与 **15 分钟**之间（**绝不传 `0`**，workerd 对 `0` 会当作 24 小时处理）；超时抛出的 `WorkflowTimeoutError` 或普通瞬时等待错误会被捕获并进入下一轮 `plan-<i+1>` 重新读取状态（15 分钟上限保证即使错过一次 `wake` 事件也能自愈）。
   - **确定性重放约束**：`runDailyWorkflowLoop` 不在 `step.do` 外调用 `Date.now()` / `new Date()` / `Math.random()`；所有 step 名称只由 `iteration` 和已 memoize 的 `plan` 输出决定；瞬时 RPC 失败在循环内 `step.sleep("30 seconds")` 后重试，不会直接把整个实例打成 `errored`。`pause` / `terminate` / `restart` / `delete` 以及 `NonRetryableError` 等引擎控制错误会被识别（`isEngineControlError`）并**立即重新抛出**交给引擎处理；`step.sleep` 的错误一律不吞掉，避免失去延迟的空转循环。
   - **本地行为说明**：本地 Miniflare/workerd 默认**不会自动触发 Cron Trigger**。本地开发或调试 Workflow 时可通过管理 API 或脚本手动触发 scheduled 事件（如 `cf` / Miniflare 的 scheduled 测试入口），或在本地 preview 中点击 `resume` 触发 `ensureTodayWorkflow` 创实例。
-- **回赞轮询（独立 DO Alarm）**：`Automation.alarm()`（DO 闹钟）**只调用 `tickReturnLikes()`**，绝不执行 `roll`/`poem`/`email` 阶段。`nextReturnLikeAlarmAt` 按 `RETURN_LIKES_POLL_MINUTES`（下限 10 分钟）和 `social.lastCheckedAt` 计算下次回赞时间：仅当**回赞已开启（`RETURN_LIKES_ENABLED`）且未暂停、已认证**、但从未轮询或 `lastCheckedAt + interval` 已到期时设为约 1 秒后触发；若尚未到轮询间隔则设为 `lastCheckedAt + interval`。回赞关闭、暂停、未认证（含工作流或验证发现会话失效的时刻立即 `deleteAlarm()`）或配置无效时一律调用 `deleteAlarm()` 清除闹钟。
+- **回赞轮询（独立 DO Alarm）**：主 DO 的 Alarm 调用 `tickReturnLikes()`。`nextReturnLikeAlarmAt` 按 `RETURN_LIKES_POLL_MINUTES`（下限 10 分钟）和 `social.lastCheckedAt` 计算下次回赞时间：仅当**回赞已开启（`RETURN_LIKES_ENABLED`）且未暂停、已认证**、但从未轮询或 `lastCheckedAt + interval` 已到期时设为约 1 秒后触发；若尚未到轮询间隔则设为 `lastCheckedAt + interval`。回赞关闭、暂停、未认证（含工作流或验证发现会话失效的时刻立即 `deleteAlarm()`）或配置无效时一律调用 `deleteAlarm()` 清除闹钟。
+- **后台通知（独立 DO Alarm）**：roll 与可选诗歌写入 SQLite 后，任务即为 `success`。邮件和 Bot 有各自的 Alarm，两路同时开启时并行投递。保存设置、恢复自动化和每小时 `:05` 看门狗都会检查当日通知。暂停或 PITR 保护生效时停止发起新投递。
+- **通知开关**：在 Control → Settings → Notifications 分别开启或关闭 **Email notifications** 和 **Bot daily reports**。默认开启已配置的渠道。邮件开关覆盖日报、登录提醒和 Worker 发出的连续失败告警。手动发信仍可使用，QQ/Telegram 绑定可在 **Bot chat bindings** 管理。当天重新开启时会检查符合投递条件的日报。
 - **UTC 日期**：每日任务固定在 UTC `01:00`（北京时间 `09:00`）执行（`src/config.js` 中 `schedule.time`），任务日期按 UTC 计算
 - RNGdle 失败 10 分钟重试，诗歌 10 分钟，邮件 1 分钟（默认重试间隔，可在 Control `Settings` 页面实时修改）
 - 邮件发件人名称固定为 `RNGdle Today`，标题前缀固定为 `[RNGdle]`
 - 已完成日期直接跳过；已有 roll 或诗歌会复用，不重复生成或提交
-- 成就快照在工作流发邮件前只读拉取一次并写入当日 `state.days[date].achievements`，邮件重试复用同一份快照；拉取失败或超时（最多 10 秒）只记录日志、不阻塞日报发送。Control `Overview` 的成就区块可点击 `Refresh`（`POST /api/achievements/refresh`）手动刷新当天或所选日期的快照，该操作只更新本地快照、不重发邮件也不触发 roll/作诗
+- 第一路准备日报时会尝试拉取一份只读成就快照（最多 10 秒），两路报告及其重试共用。拉取失败时仍可发送日报。`Overview` 的 `Refresh` 可手动刷新所选日期的本地快照。
 - 回赞生产默认开启，每 60 分钟检查一次，每天最多 10 次；同一用户的多个通知只回赞一次，已有自己的心或 roll 过旧时跳过
-- 6 个部署普通变量（`CONTROL_PUBLIC_URL`、`ACCESS_AUD`、`ACCESS_ADMIN_AUD`、`LLM_MODEL`、`LLM_MAX_ATTEMPTS`、`AI_GATEWAY_ID`）在 `cloudflare.config.ts` 声明并随部署同步；其余 10 个运行参数存储在 Durable Object SQLite 中，直接在 Control `Settings` 页面修改并立即生效；敏感凭证由 Workers Secrets 提供
+- 6 个部署普通变量（`CONTROL_PUBLIC_URL`、`ACCESS_AUD`、`ACCESS_ADMIN_AUD`、`LLM_MODEL`、`LLM_MAX_ATTEMPTS`、`AI_GATEWAY_ID`）在 `cloudflare.config.ts` 声明并随部署同步；12 个运行参数存储在 Durable Object SQLite 中，直接在 Control `Settings` 页面修改并立即生效；敏感凭证由 Workers Secrets 提供
 - 控制台认证：浏览器通过 Cloudflare Access 登录后持有 RS256 JWT（`Cf-Access-Jwt-Assertion` 头或 `CF_Authorization` Cookie）；Worker 使用 `jose` 对每个请求独立校验签名、`iss`、`aud`（`ACCESS_AUD`）、`exp`、`iat`、`sub` 与 `type === "app"`，浏览器 API（`/api/*` 与 `/preview/*`）写操作额外要求严格同源 `Origin` 与由 JWT 派生的 `HMAC-SHA256` CSRF Token。登出指向 `/cdn-cgi/access/logout`（Access 全局会话登出）
-- 邮件结果不确定时不盲目重发：调用邮件发送绑定前先持久化 `deliveryState: "sending"`。明确被邮件服务拒绝（非超时、非连接/服务中断）的错误按邮件重试间隔正常重试；超时、连接重置、DO 实例中断，或下次执行发现上次残留的 `sending` 状态且已无活跃执行权时，状态转为 `delivery_unknown`（Overview 显示 `Check email delivery` / `Unconfirmed — verify before resending`）并**停止自动重发**，由人工核对后手动发送；系统不承诺严格一次投递
-- 失败告警双通道：平台侧 Cloudflare Observability Threshold Monitor 监听结构化日志 `event = "workflow_stage_failed"`；代码侧对同一阶段连续失败达到 **≥2 次且首次失败距今 ≥30 分钟** 时发送一次去重纯文本告警邮件到 `MAIL_TO`（`failureAlertAttemptedAt` 在调用邮件绑定前原子落库，同一连续失败段最多一封）。阶段成功/进入下一阶段、`auth_required`、`delivery_unknown`、跨 UTC 日或在 Settings 中由 `poem_pending` 切到 `email_pending` 时重置连续失败计数与去重标记；`workflow_auth_required`（走既有登录失效通知）与 `workflow_delivery_unknown`（停止自动重发）分别以 `retryable: false` 记录独立事件，不计入 `workflow_stage_failed`
+- 日报邮件在调用发送绑定前持久化 `deliveryState: "sending"`。被明确拒绝时按邮件重试间隔在当日重试；超时（30 秒）、连接重置或中断后无法确认的发送记为 `deliveryState: "unknown"`，由操作员核对后手动发送。Overview 的 Email 区域单独显示投递状态。
+- **失败告警**：Cloudflare Observability Threshold Monitor 监听 `workflow_stage_failed`。Worker 邮件开关开启时，同阶段连续失败至少 2 次且首次失败已过 30 分钟，后台会发送一次去重告警。发送前持久化告警尝试时间。滚动任务、作诗与邮件投递各自记录重试；`workflow_auth_required` 和 `workflow_delivery_unknown` 使用独立事件。
 
 
 ### Cloudflare Access 认证（浏览器与 `/__admin` 双层隔离）
@@ -221,9 +221,9 @@ pnpm exec cf durable-objects export \
 
 ### 手动部署与构建产物校验（`scripts/deploy.mjs`）
 
-`pnpm run deploy` / `mise run deploy` 先执行 `pnpm exec cf build`，以生产模式（`mode: "production", isPreview: false`）评估 `cloudflare.config.ts` 并与 `.cloudflare/output/v1/workers/default/worker.config.json` 深比较（`env` 全量键与值、`text` 变量必须严格等于 `runtimeVars`、三个必填 Secret 严格等于 `{ type: "secret" }` 且不允许其他名字使用 `{ type: "secret" }` 或任何 `secret_text` 混入、`EMAIL`/`AUTOMATION`/`DAILY_WORKFLOW`/`AI`/`ASSETS` 资源绑定属性（含 `DAILY_WORKFLOW` 的 `name: rngdle-daily`、`exportName: DailyWorkflow` 与自引用 `worker`）、`domains`、两条 Cron `triggers`（`5 * * * *` 与 `0 1 * * *`）、`compatibilityDate`/`compatibilityFlags`、`limits`、`observability`、DO `Automation` 与 Workflow `DailyWorkflow` `exports`），并拒绝 `unsafe`、顶层 `secrets` 和任何 `ACCESS_LOCAL_*`，确认无本地变量或密钥值混入后再用 `cf deploy --prebuilt` 部署刚生成的 Build Output。本地手动部署仅用于紧急热修、首次部署或无 Workers Builds 的环境；对**已接入 Workers Builds 的本仓库**，手动推送代码到 `main` 后云端仍会按 Git 提交自动部署，手动部署非 `main` 代码会被随后的自动构建覆盖。
+`pnpm run deploy` / `mise run deploy` 先执行 `pnpm exec cf build`，以生产模式（`mode: "production", isPreview: false`）评估 `cloudflare.config.ts` 并与 `.cloudflare/output/v1/workers/default/worker.config.json` 深比较（`env` 全量键与值、`text` 变量必须严格等于 `runtimeVars`、必填的 `RNGDLE_EMAIL` 严格等于 `{ type: "secret" }` 且不允许其他名字使用 `{ type: "secret" }` 或任何 `secret_text` 混入、`EMAIL`/`AUTOMATION`/`DAILY_WORKFLOW`/`AI`/`ASSETS` 资源绑定属性（含 `DAILY_WORKFLOW` 的 `name: rngdle-daily`、`exportName: DailyWorkflow` 与自引用 `worker`）、`domains`、两条 Cron `triggers`（`5 * * * *` 与 `0 1 * * *`）、`compatibilityDate`/`compatibilityFlags`、`limits`、`observability`、DO `Automation` 与 Workflow `DailyWorkflow` `exports`），并拒绝 `unsafe`、顶层 `secrets` 和任何 `ACCESS_LOCAL_*`，确认无本地变量或密钥值混入后再用 `cf deploy --prebuilt` 部署刚生成的 Build Output。本地手动部署仅用于紧急热修、首次部署或无 Workers Builds 的环境；对**已接入 Workers Builds 的本仓库**，手动推送代码到 `main` 后云端仍会按 Git 提交自动部署，手动部署非 `main` 代码会被随后的自动构建覆盖。
 
-**全新 Worker（首次部署，远端尚不存在）**：由于 `cf` 对不存在的 Worker 无法使用 `inherit` 占位，必须显式传 `--secrets-file`（支持扁平 JSON `{"RNGDLE_EMAIL":"...","MAIL_FROM":"...","MAIL_TO":"..."}` 或无歧义的简单 `KEY=value` dotenv 格式，文件名建议放 `data/` 或 `backups/` 下并保持 `0600` 权限）。脚本在调用 `cf` 前会严格校验：只接受 `RNGDLE_EMAIL`、`MAIL_FROM`、`MAIL_TO`、`INBOUND_AUTH_TO`、`INBOUND_AUTH_FROM`、`BOT_GATEWAY_SIGNING_SECRET`、`BOT_GATEWAY_API_TOKEN` 的非空字符串值。dotenv 只接受 `KEY=值`、单引号或双引号包裹的纯邮箱字符（拒绝 `KEY: value` 冒号语法、`$` 变量展开、`#` 行内注释截断等易产生解析分歧的写法）。校验通过后脚本会把解析出的确定键值写入权限 `0600` 的**临时 JSON 快照**再传给 `cf deploy --secrets-file`（`cf` 解析 JSON 不读取 shell `process.env`，因此终端里已 export 的同名环境变量绝不会覆盖你文件里的收件人地址；子进程退出后脚本无论成败都会删除该快照）：
+**全新 Worker（首次部署，远端尚不存在）**：由于 `cf` 对不存在的 Worker 无法使用 `inherit` 占位，必须显式传 `--secrets-file`（支持扁平 JSON `{"RNGDLE_EMAIL":"...","MAIL_FROM":"...","MAIL_TO":"..."}` 或无歧义的简单 `KEY=value` dotenv 格式，文件名建议放 `data/` 或 `backups/` 下并保持 `0600` 权限）。脚本在调用 `cf` 前会严格校验：`RNGDLE_EMAIL` 为必填。文件只接受 `RNGDLE_EMAIL`、`MAIL_FROM`、`MAIL_TO`、`INBOUND_AUTH_TO`、`INBOUND_AUTH_FROM`、`BOT_GATEWAY_SIGNING_SECRET`、`BOT_GATEWAY_API_TOKEN` 的非空字符串值。dotenv 只接受 `KEY=值`、单引号或双引号包裹的纯邮箱字符（拒绝 `KEY: value` 冒号语法、`$` 变量展开、`#` 行内注释截断等易产生解析分歧的写法）。校验通过后脚本会把解析出的确定键值写入权限 `0600` 的**临时 JSON 快照**再传给 `cf deploy --secrets-file`（`cf` 解析 JSON 不读取 shell `process.env`，因此终端里已 export 的同名环境变量绝不会覆盖你文件里的收件人地址；子进程退出后脚本无论成败都会删除该快照）：
 ```sh
 # 首次部署示例（secrets-first-deploy.json 权限设为 0600，切勿提交）：
 chmod 600 data/secrets-first-deploy.json
@@ -252,8 +252,8 @@ pnpm run cloudflare pitr-bookmark # 生产应返回非零真实书签（本地�
 项目仅支持 Cloudflare Workers。仓库已迁移到 Cloudflare 官方 `cf` CLI 与声明式配置 `cloudflare.config.ts`（配合 `@cloudflare/vite-plugin` 生成标准 Build Output），不再依赖 `wrangler`，并遵循 Cloudflare 官方配置最佳实践：
 
 - **普通变量与域名单一事实来源**。6 个固定部署参数留在 `cloudflare.config.ts` 的 `runtimeVars`（`CONTROL_PUBLIC_URL`、`ACCESS_AUD`、`ACCESS_ADMIN_AUD`、`LLM_MODEL`、`LLM_MAX_ATTEMPTS`、`AI_GATEWAY_ID`）。构建环境提供 `BOT_GATEWAY_URL` 时将它加入 `runtimeVars`。这些变量连同 `domains`（`rngdle.moeblue.top`）、`workersDev: false`、`previewUrls: false` 以及 `send_email`（含 `allowedSenderAddresses`）、Cron `triggers`、Durable Object 绑定与声明式 `exports`、`observability`、`limits` 全部声明在代码中并随部署同步。不使用 `keep_vars` 或 `unsafe` 元数据，下次 `cf deploy` 会把已从 `runtimeVars` 移除的旧 `plain_text` 变量从线上 Worker 删除。
-- **10 个运行参数存 DO 并支持 Control 实时修改**：`POEM_ENABLED`、`POEM_RETRY_MINUTES`、`LLM_THINKING`、`LLM_MAX_TOKENS`、`RETRY_MINUTES`、`EMAIL_RETRY_MINUTES`、`RETURN_LIKES_ENABLED`、`RETURN_LIKES_POLL_MINUTES`、`RETURN_LIKES_MAX_PER_DAY`、`RETURN_LIKES_LOOKBACK_DAYS` 不再作为 Worker `plain_text` 绑定存在，其值通过 Control 的 `Settings` 页面读写，保存在 Durable Object SQLite 的 `settings_overrides` 键中（接口为 `GET /api/settings` 与 `PATCH /api/settings`，受 Access 登录会话保护，写请求额外校验 Origin 与 CSRF Token）。优先级为 **DO `settings_overrides` 覆盖值 > `env` 变量（如本地 `.dev.vars`）> `src/config.js` 内置默认值**；DO 覆盖在每次正常部署后保持不变。保存时服务端会先完整校验（未知字段含传 `null` 的未知键一律 400、越界值、错误类型整批拒绝）再落库，并在同一事务中协调当前 UTC 日期的未完成任务阶段/重试时间后重算回赞 Alarm 并向当日 `DailyWorkflow` 实例发送 `wake` 唤醒事件（工作流重试时间通过 `readWorkflowState` 的 `timeoutMs` 反馈给 Workflow，不再写入 DO Alarm）：当天关闭诗歌会把尚未进入邮件阶段的 `poem_pending` 推进到 `email_pending` 并保证截止时间不跨 UTC 午夜；已进入 `email_pending` 的当天任务不会因重新开启诗歌而退回模型生成阶段（避免模型失败阻塞邮件投递，开关对后续阶段/次日生效）。在 Settings 页将某字段重置（传 `null`）即可删除该项覆盖。Settings 落库与当天状态协调在同一个 `transactionSync` 中完成，保存操作不进入外部副作用串行队列；已进入 `delivery_unknown` 的日期不会被 Settings 协调改回自动重发。
-- **Secrets 用 `bindings.secret()` 声明、值不入库**：三个必填 Secret `RNGDLE_EMAIL`、`MAIL_FROM`、`MAIL_TO` 在 `cloudflare.config.ts` 中以 `bindings.secret()` 声明，构建产物 `worker.config.json` 中对应为 `{"type": "secret"}` 占位（不包含任何值）。`cf deploy` 会把它们转成 `secrets.required`：对**已存在**的 Worker，未通过 `--secrets-file` 提供的必填 Secret 自动写成 `{ type: "inherit" }` 继承线上当前值（因此正常 `pnpm run deploy` 不会覆盖或删除任何线上 Secret）；可选的 `INBOUND_AUTH_TO` / `INBOUND_AUTH_FROM` 不在 `secret()` 声明中，但 `cf deploy` 默认 `keepSecrets: true` 会保留它们（也可用 `cf workers secrets update <NAME> --worker rngdle-automation` 或 `mise run cloudflare secrets` 单独管理）。**绝不使用 `keep_vars` 或 `unsafe`**。
+- **12 个运行参数存 DO**：`POEM_ENABLED`、`POEM_RETRY_MINUTES`、`LLM_THINKING`、`LLM_MAX_TOKENS`、`RETRY_MINUTES`、`EMAIL_RETRY_MINUTES`、`EMAIL_NOTIFICATIONS_ENABLED`、`BOT_NOTIFICATIONS_ENABLED`、`RETURN_LIKES_ENABLED`、`RETURN_LIKES_POLL_MINUTES`、`RETURN_LIKES_MAX_PER_DAY`、`RETURN_LIKES_LOOKBACK_DAYS`。优先级为 **DO `settings_overrides` > `env`（如本地 `.dev.vars`）> 内置默认值**。Control 的 `GET /api/settings` 与 `PATCH /api/settings` 受 Access 保护，写请求校验同源 Origin 与 CSRF Token。保存会在同一事务中协调当日阶段和重试时间，再唤醒 Workflow 和后台通知。待提交诗歌的日期在关闭诗歌后直接完成。字段设为 `null` 可恢复默认值。
+- **Worker Secrets**：必填的 `RNGDLE_EMAIL` 在 `cloudflare.config.ts` 中声明为 `bindings.secret()`，构建产物只含占位。邮件渠道使用可选的 `MAIL_FROM` 与 `MAIL_TO`。邮件地址、入站转发配置与 Bot 凭证均以 Worker Secret 管理。`cf deploy` 默认保留现有 Secret，也可用 `cf workers secrets update <NAME> --worker rngdle-automation` 单独维护。
 - **本地开发隔离**：本地开发将 `.dev.vars.example` 复制为 `.dev.vars`（不提交）。`cloudflare.config.ts` 只在 `!isPreview && mode === "development" && NODE_ENV !== "production"`（即 `astro dev`）时把 `.dev.vars` 合并为本地 `text` 绑定，方便用本地 URL 或开关调试（因此**绝不能用 `.dev.vars` 跑 `cf build` 或 `cf deploy`**）；`astro build`、`cf build`、`cf deploy` 和预览都使用 `runtimeVars` 的入库值与 `bindings.secret()` 占位，不会把本地 `.dev.vars` 烧进部署产物。`astro.config.mjs` 的 `remoteBindings` 也只在 `astro dev` 开启：构建预渲染、preview 测试与 `cf build` 完全不连接远端 Workers AI、不要求 Cloudflare 凭证。仓库根目录遗留的 `.env` 不参与 Worker 绑定加载。
 - **隔离 preview（`pnpm run preview`）**：`pnpm run preview`（`scripts/preview-isolated.mjs`）不再是默认 `astro preview`，而是先把已构建的 `.cloudflare/output` 复制到 `/tmp/rngdle-preview-isolated-*` 临时目录（需先运行过 `pnpm run build` 或 `pnpm run deploy`），在副本的 `worker.config.json` 中删除 `{ type: "secret" }` 占位并改写 Worker 名称与 `AUTOMATION` 自引用 DO 绑定、`DAILY_WORKFLOW` 自引用 Workflow 绑定（`worker` 字段）到 `rngdle-isolated-preview`（独立临时 SQLite 状态目录与本 Worker 内的本地 Workflow 实例，**绝不读写生产 `primary` DO 或生产 Workflow 实例**），移除远端 `AI` 绑定并设置 `remoteBindings: false`、`envDir: false`（不读取任何 `.env`）。本地 Secret 只允许来自显式白名单的 `.dev.vars` 键（`RNGDLE_EMAIL`/`MAIL_FROM`/`MAIL_TO`/`INBOUND_AUTH_*`/`POEM_ENABLED`/`RETURN_LIKES_ENABLED`），缺失时使用 `@example.invalid` 占位并默认关闭诗歌与回赞；`process.env` 中的密钥和 `.env` 永不注入。手动预览仅监听 IPv6 回环 `http://[::1]:<PORT>`（默认 `4321`，可用 `PORT` 覆盖），开启仅回环生效的本地开发会话便利模式；进程退出（含 Vite 自身的 SIGTERM/stdin 退出路径）时通过同步 `exit` 钩子删除整个临时目录。E2E 仍使用 `scripts/preview-test.mjs`（端口 `4322`，每次生成一次性 RS256 密钥对、注入合成 fixture 配置并要求真实 JWT）。
 - **声明式 Durable Object `exports` 单向说明**：按 Cloudflare 官方规则，从 `migrations` 迁到 `exports` 不迁移也不删除已有数据（现有 SQLite namespace 原样保留），但首次用 `exports` 部署后，后续部署就不能再退回旧式 `migrations` 配置。
@@ -268,11 +268,12 @@ pnpm run cloudflare pitr-bookmark # 生产应返回非零真实书签（本地�
 | `LLM_MAX_ATTEMPTS` | var | `3` | 每次阶段内生成+审稿轮数上限（1–5，留在 `runtimeVars`） |
 | `AI_GATEWAY_ID` | var | `rngdle-automation` | Workers AI 经由此 AI Gateway 路由（`gateway: { id, skipCache: true }`），留在 `runtimeVars` |
 | `RNGDLE_EMAIL` | `bindings.secret()` | 必填 | RNGdle 账号邮箱 |
-| `MAIL_FROM` | `bindings.secret()` | 必填 | Cloudflare Email Sending 已 onboard 域名下的发件地址 |
-| `MAIL_TO` | `bindings.secret()` | 必填 | 结果邮件收件人，可用逗号分隔多个地址 |
+| `MAIL_FROM` | Secret | 邮件渠道所需 | Cloudflare Email Sending 已 onboard 域名下的发件地址 |
+| `MAIL_TO` | Secret | 邮件渠道所需 | 结果邮件收件人，可用逗号分隔多个地址 |
 | `INBOUND_AUTH_TO`、`INBOUND_AUTH_FROM` | Secret | 可选 | Cloudflare Email Routing 自动接收转发 magic-link 的收/发件白名单地址（`FROM` 默认为 `RNGDLE_EMAIL`） |
 | `BOT_GATEWAY_URL` | 构建环境变量 → var | 可选 | Bot Gateway 的 HTTPS 源站，例如 `https://bot.example.com` |
 | `BOT_GATEWAY_SIGNING_SECRET`、`BOT_GATEWAY_API_TOKEN` | Secret | 可选 | Bot Gateway 签发的入站签名密钥和出站令牌 |
+| `EMAIL_NOTIFICATIONS_ENABLED`、`BOT_NOTIFICATIONS_ENABLED` | DO（Settings 页） | `true` / `true` | 自动邮件 / Bot 日报开关 |
 | `RETRY_MINUTES`、`EMAIL_RETRY_MINUTES` | DO（Settings 页） | `10` / `1`（分钟） | RNGdle / 邮件重试间隔（范围 1–180 / 1–60 分钟） |
 | `POEM_ENABLED`、`POEM_RETRY_MINUTES` | DO（Settings 页） | `true` / `10`（分钟） | 诗歌开关与重试间隔（重试范围 5–180 分钟） |
 | `LLM_THINKING`、`LLM_MAX_TOKENS` | DO（Settings 页） | `max` / `16384` | 推理档位（`none`/`low`/`high`/`max`）与单次最大输出 token（2048–16384） |
@@ -282,16 +283,16 @@ pnpm run cloudflare pitr-bookmark # 生产应返回非零真实书签（本地�
 
 作诗使用 `cloudflare.config.ts` 中名为 `AI` 的 Workers AI 绑定（`bindings.ai()`），直接以 Worker 身份调用 Cloudflare 托管模型，不走外部 OpenAI 兼容 HTTP 接口，因此不需要 `LLM_API_KEY` 或 `LLM_ENDPOINT`（这两类旧环境变量即使存在也会被忽略，不会进入运行配置）。模型通过流式调用（只拼接 `delta.content` 正文、忽略推理 token）并设置 **120 秒请求超时**，避免高推理档位（`max`）长思考撞 60 秒网关无响应超时。本地开发默认 `.dev.vars` 中 `POEM_ENABLED=false`；若本地开启 `POEM_ENABLED=true`，`astro dev` 会通过 `dev: { remote: true }` 调用远端 Workers AI 进行推理（受本机 `cf auth login` 凭证与账号配额约束），而构建产物和预览测试不会携带本地变量。模型输出强制使用 `json_schema`（`strict: true`），并继续使用本地词块/变体匹配与独立上下文审稿双重校验。
 
-本地使用 `mise run cloudflare init <url>` 从 `.dev.vars` 和本地默认值生成 `data/cloudflare-config.json`、`data/cloudflare-secrets.json` 以及记录 origin 的 `data/cloudflare-admin.json`；`mise run cloudflare secrets` 不传参数时读取默认的 `data/cloudflare-config.json` 并合并本地 `.dev.vars` 敏感字段（`RNGDLE_EMAIL`、`MAIL_FROM`、`MAIL_TO`、`INBOUND_AUTH_TO`、`INBOUND_AUTH_FROM`）；**显式传入配置或备份文件（如 `mise run cloudflare secrets backups/workers.json`）时严格以该文件内容为准，绝不使用本地 `.dev.vars` 覆盖收件人/发件人邮箱**（如确需合并本地覆盖，须显式传 `--merge-local-vars`）。随后通过 `cf workers secrets bulk-edit` 只上传其中的 Secret（普通变量和未包含的其他 Secret 保持不变）。日常修改单个 Secret 推荐直接用 `cf workers secrets update <NAME> --worker rngdle-automation`；修改 6 个部署变量请编辑 `cloudflare.config.ts` 后重新部署，其余 10 个运行参数直接在 Control `Settings` 页面修改。
+本地使用 `mise run cloudflare init <url>` 从 `.dev.vars` 和本地默认值生成 `data/cloudflare-config.json`、`data/cloudflare-secrets.json` 以及记录 origin 的 `data/cloudflare-admin.json`；`mise run cloudflare secrets` 不传参数时读取默认的 `data/cloudflare-config.json` 并合并本地 `.dev.vars` 敏感字段（`RNGDLE_EMAIL`、`MAIL_FROM`、`MAIL_TO`、`INBOUND_AUTH_TO`、`INBOUND_AUTH_FROM`）；**显式传入配置或备份文件（如 `mise run cloudflare secrets backups/workers.json`）时严格以该文件内容为准，绝不使用本地 `.dev.vars` 覆盖收件人/发件人邮箱**（如确需合并本地覆盖，须显式传 `--merge-local-vars`）。随后通过 `cf workers secrets bulk-edit` 只上传其中的 Secret（普通变量和未包含的其他 Secret 保持不变）。日常修改单个 Secret 推荐直接用 `cf workers secrets update <NAME> --worker rngdle-automation`；修改 6 个部署变量请编辑 `cloudflare.config.ts` 后重新部署，12 个运行参数直接在 Control `Settings` 页面修改。
 
 ### Bot 私聊日报
 
 1. 在 [Bot Gateway](https://github.com/Insouciant21/bot-gateway/blob/main/docs/protocol-v1.md) 创建 `rngdle` Worker，回调地址填写 `https://<控制台域名>/api/bot/gateway`。为该路径单独配置 Cloudflare Access Bypass。该入口仅接收通过 Protocol v1 HMAC 验签的 POST。
 2. 在 Workers Builds 设置 `BOT_GATEWAY_URL`，本地手动构建时从 shell 提供同名变量。将网关提供的 `signingSecret` 和 `apiToken` 分别存为生产 Worker 的 `BOT_GATEWAY_SIGNING_SECRET` 和 `BOT_GATEWAY_API_TOKEN`。三项齐备后显示绑定入口。
 3. 在网关点「探测 / 同步」以加载指令。为选中的 Bot 配置 Grant，使用 `commands` 模式、`/rngdle` 前缀、仅允许 `c2c`，并开启 `allowProactive`、将 `c2c` 加入 `proactiveScenes`。QQ 投递同时受好友关系与用户接收设置约束。
-4. 在 Control → Settings → Bot notifications 生成一次性绑定码，私聊 Bot 发送 `/rngdle bind <绑定码>`。绑定码 10 分钟内有效，最多可绑定 20 个私聊。需要取消时，发 `/rngdle unbind` 或在 Settings 中解除绑定。
+4. 在 Control → Settings → Bot chat bindings 生成一次性绑定码，私聊 Bot 发送 `/rngdle bind <绑定码>`。绑定码 10 分钟内有效，最多可绑定 20 个私聊。需要取消时，发 `/rngdle unbind` 或在 Settings 中解除绑定。
 
-每个私聊从绑定后的下一次 roll 开始接收当前 RNGdle 账号的日报。roll、可选诗歌与成就快照检查落库后即检查推送，邮件发送成功与否独立处理。QQ 发送原生 Markdown（含稀有度、EP、诗歌引用、前 5 枚徽章及汇总、写诗/成就进度；若平台因 Markdown 语法或策略明确拒收则自动换幂等键降级纯文本发送一次），Telegram 发送 HTML 富文本（含可折叠完整徽章明细与 RNGdle/成就墙链接）。每小时第 5 分钟的看门狗补查当日结果，只有网关明确返回尚未发送、可重试时才按原幂等键重试。订阅和发送记录存于独立的 `bot-notifications` DO 实例，主实例 PITR 不会回滚这些记录。暂停自动化或 PITR 保护生效期间跳过推送。
+每个私聊从绑定后的下一次 roll 开始接收当前 RNGdle 账号的日报。roll 和可选诗歌完成后，后台使用当日快照投递。QQ 发送原生 Markdown（含稀有度、EP、诗歌引用、前 5 枚徽章及汇总、写诗/成就进度；若平台因 Markdown 语法或策略明确拒收则自动换幂等键降级纯文本发送一次），Telegram 发送 HTML 富文本（含可折叠完整徽章明细与 RNGdle/成就墙链接）。网关明确返回尚未发送且可重试时，Bot Alarm 按原幂等键重试。每小时第 5 分钟的看门狗补查当日结果。订阅和发送记录存于独立的 `bot-notifications` DO 实例，主实例 PITR 不会回滚这些记录。暂停自动化或 PITR 保护生效期间跳过推送。
 
 ### Observability、AI Gateway 与失败告警 Monitor
 

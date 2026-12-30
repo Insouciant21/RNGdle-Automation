@@ -8,16 +8,21 @@ export function scheduledRunAt(date, scheduleTime = DAILY_RUN_TIME) {
   return Date.parse(`${date}T${scheduleTime}:00Z`);
 }
 
+export function isCompletedDay(day) {
+  return ["success", "email_pending", "delivery_unknown"].includes(day?.status);
+}
+
+export function isTerminalDay(day) {
+  return isCompletedDay(day) || day?.status === "auth_required";
+}
+
 export function workflowRetryAt(dayState) {
-  return dayState?.status === "poem_pending"
-    ? dayState.nextPoemRetryAt
-    : dayState?.status === "email_pending"
-    ? dayState.nextEmailRetryAt
-    : dayState?.nextRngdleRetryAt;
+  if (isTerminalDay(dayState)) return undefined;
+  return dayState?.status === "poem_pending" ? dayState.nextPoemRetryAt : dayState?.nextRngdleRetryAt;
 }
 
 export function isWorkflowDue({ now, dayState, scheduleTime = DAILY_RUN_TIME }) {
-  if (dayState?.status === "success" || dayState?.status === "auth_required") {
+  if (isTerminalDay(dayState)) {
     return false;
   }
   if (now.getTime() < scheduledRunAt(utcDate(now), scheduleTime)) {

@@ -1,21 +1,22 @@
 import { INTERNAL_HEADERS } from "../access-auth.js";
 import { overviewPayload, newestDay } from "../control-data.js";
-import { buildAuthenticationRequiredMessage, buildRollMessage, sendAuthenticationRequiredEmail, sendRollEmail, verifyEmailBinding } from "../mail.js";
+import { buildAuthenticationRequiredMessage, buildRollMessage, emailConfigured, hasResultEmailReceipt, sendAuthenticationRequiredEmail, sendRollEmail, verifyEmailBinding } from "../mail.js";
 import { createRngdleSession, isRngdleUrl } from "../rngdle-http.js";
 import { AuthenticationRequiredError, fetchHome, followAuthenticationLink } from "../rngdle.js";
 import { inspectPoem } from "../poem-http.js";
 import { fetchAchievementsSummary } from "../achievements.js";
 import { generatePoem } from "../poem.js";
-import { utcDate, workflowRetryAt } from "../schedule.js";
-import { errorSummary, log, withLogSink } from "../logger.js";
+import { isCompletedDay, isTerminalDay, utcDate, workflowRetryAt } from "../schedule.js";
+import { alertErrorSummary, errorSummary, log, withLogSink } from "../logger.js";
 import { workerConfig } from "./config.js";
 import { nextReturnLikeAlarmAt } from "./schedule.js";
 import { createCloudStore } from "./store.js";
-import { defaultDayRecord, determineWorkflowStage, notifyAuthenticationRequired, runWorkflowStep, isTerminalDay } from "./workflow.js";
+import { defaultDayRecord, determineWorkflowStage, runWorkflowStep } from "./workflow.js";
 import { createReturnLikeState, isReturnLikeState, processReturnLikes } from "../rngdle-likes.js";
 import { parseInboundAuthEmail } from "../inbound-auth.js";
 import { PitError, parseRestoreRequest } from "./pitr.js";
 import { buildBotReport } from "./bot-notifications.js";
+import { deliverResultEmail, sendDayAlert, withNotificationTimeout } from "./email-notifications.js";
 import {
   SETTINGS_STORAGE_KEY,
   sanitizeStoredOverrides,
@@ -39,7 +40,7 @@ function reconcileRowForSettings(day, previousConfig, nextConfig, date, now) {
   const wrapper = { version: 1, days: { [date]: structuredClone(day) } };
   if (!reconcileDayStateForSettings(wrapper, previousConfig, nextConfig, date, now)) return day;
   const next = wrapper.days[date];
-  // A stage transition (e.g. poem_pending -> email_pending when poems are
+  // A stage transition (e.g. poem_pending -> success when poems are
   // disabled) supersedes any in-flight lease for the old stage.
   if (next.status !== day.status && next.inFlight) delete next.inFlight;
   return next;
@@ -75,6 +76,7 @@ export class AutomationService {
     this.dependencies = dependencies;
     this.pending = Promise.resolve();
     this.pit = dependencies.pit ?? null;
+    this.achievementPreparation = null;
   }
 
   async guardSnapshot() {
@@ -121,10 +123,8 @@ export class AutomationService {
 
   async settingsPayload() {
     const overrides = await this.readOverrides();
-    const [baseConfig, config] = await Promise.all([
-      workerConfig(this.env, this.storage),
-      workerConfig(this.env, this.storage, overrides),
-    ]);
+    const baseConfig = workerConfig(this.env, this.storage);
+    const config = workerConfig(this.env, this.storage, overrides);
     return settingsSnapshot(config, baseConfig, overrides);
   }
 
@@ -132,18 +132,19 @@ export class AutomationService {
   // never blocked behind a multi-minute AI poem generation.
   async updateSettings(patch) {
     await this.assertGuardClear();
-    const currentOverrides = await this.readOverrides();
-    const nextOverrides = applySettingsPatch(currentOverrides, patch);
-    const previousConfig = await workerConfig(this.env, this.storage, currentOverrides);
-    const nextConfig = await workerConfig(this.env, this.storage, nextOverrides);
-    const now = this.now();
-    const date = utcDate(now);
-
-    await this.storage.transactionSync((tx) => {
-      if (Object.keys(nextOverrides).length) tx.put(SETTINGS_STORAGE_KEY, nextOverrides);
+    const { date, nextOverrides } = await this.storage.transactionSync((tx) => {
+      const currentOverrides = sanitizeStoredOverrides(tx.get(SETTINGS_STORAGE_KEY));
+      const next = applySettingsPatch(currentOverrides, patch);
+      const previousConfig = workerConfig(this.env, this.storage, currentOverrides);
+      const nextConfig = workerConfig(this.env, this.storage, next);
+      const now = this.now();
+      const date = utcDate(now);
+      if (Object.keys(next).length) tx.put(SETTINGS_STORAGE_KEY, next);
       else tx.delete(SETTINGS_STORAGE_KEY);
       tx.updateDay(date, (currentDay) => reconcileRowForSettings(currentDay, previousConfig, nextConfig, date, now));
+      return { date, nextOverrides: next };
     });
+    this.wakeNotifications(date);
     try {
       await this.schedule();
     } catch (error) {
@@ -167,7 +168,7 @@ export class AutomationService {
     return { state: "authenticated", label: "Authenticated" };
   }
 
-  // The DO alarm is exclusively a return-likes timer. Daily workflow stages are
+  // The primary DO alarm is exclusively a return-likes timer. Daily workflow stages are
   // driven by DailyWorkflow instances (readWorkflowState / runWorkflowStageStep),
   // never by DO alarms — avoiding dual-engine duplicate execution.
   async schedule() {
@@ -197,13 +198,11 @@ export class AutomationService {
   }
 
   // Best-effort ensure that today's DailyWorkflow instance exists and is running
-  // when today's DO task is actionable (on resume, re-authentication past 01:00
-  // UTC, or a `delivery_unknown` manual resend explicitly rejected back to
-  // `email_pending`) so work starts immediately rather than waiting for the next
+  // when today's DO task is actionable (on resume or re-authentication) so
+  // work starts immediately instead of waiting for the next
   // hourly cron watchdog (`5 * * * *` runs at minute 5 of each hour, HH:05).
   // Strictly refuses to restart a `complete` instance for days that are still
-  // terminal (`success`, unresolved `delivery_unknown`, `auth_required`) or
-  // paused / unauthenticated.
+  // terminal or paused / unauthenticated.
   async ensureTodayWorkflow(reason) {
     const ensure = this.dependencies.workflowEnsure;
     if (typeof ensure !== "function") return;
@@ -308,8 +307,8 @@ export class AutomationService {
     if (result.status === "auth_required") {
       await this.storage.updateMeta((current) => ({ ...current, authenticated: false }));
       await this.storage.deleteAlarm();
-      await notifyAuthenticationRequired(config, this.storage, date, deps);
     }
+    if (result.status) this.wakeNotifications(date);
     return result;
   }
 
@@ -317,7 +316,7 @@ export class AutomationService {
 
   async rpcOverview() {
     const config = await this.config();
-    return overviewPayload(config, await this.status(), await this.state(), await this.storage.get("social"));
+    return overviewPayload(config, await this.status(), await this.state(), await this.storage.get("social"), this.now());
   }
 
   async rpcSettings() {
@@ -337,21 +336,80 @@ export class AutomationService {
     return this.status();
   }
 
-  async rpcBotReport(date) {
-    if (utcDate(this.now()) !== date || (await this.guardSnapshot()).blocked || (await this.meta()).paused) return null;
+  wakeNotifications(date) {
+    this.dependencies.notificationWake?.(date);
+  }
+
+  async notificationConfig(date, channel) {
+    if ((await this.guardSnapshot()).blocked || (await this.meta()).paused || utcDate(this.now()) !== date) return null;
+    const config = await this.config();
+    if (channel === "email") return config.notifications.emailEnabled && emailConfigured(config) ? config : null;
+    return config.notifications.botEnabled ? config : null;
+  }
+
+  async prepareReport(date, config) {
     const day = await this.day(date);
-    // Wait until the email stage has checked achievements (or reached a terminal
-    // email outcome) so the report includes the achievements snapshot while
-    // remaining independent of whether sending email succeeds.
-    if (!day?.result || !["email_pending", "success", "delivery_unknown"].includes(day.status)) return null;
-    if (!day.achievementsCheckedAt && day.status === "email_pending") return null;
+    if (!day?.result || !isCompletedDay(day)) return null;
+    if (day.achievements || day.achievementsCheckedAt || hasResultEmailReceipt(day) ||
+        day.status === "delivery_unknown" || day.deliveryState === "unknown" || day.deliveryState === "sending") return day;
+    if (this.achievementPreparation?.date === date) return this.achievementPreparation.promise;
+
+    const promise = (async () => {
+      const fetchSummary = this.dependencies.fetchAchievements ?? fetchAchievementsSummary;
+      let achievements;
+      try {
+        achievements = await withNotificationTimeout(fetchSummary(config, { date, persistCookies: false }), 10_000);
+      } catch (error) {
+        log("info", "Achievement snapshot unavailable; continuing daily reports", { date, error: alertErrorSummary(error) });
+      }
+      if ((await this.guardSnapshot()).blocked) return null;
+      return this.storage.updateDay(date, (current) => {
+        if (!isCompletedDay(current) || current.result?.number !== day.result.number || current.achievementsCheckedAt) return;
+        return { ...current, ...(achievements ? { achievements } : {}), achievementsCheckedAt: this.now().toISOString() };
+      });
+    })();
+    this.achievementPreparation = { date, promise };
+    try {
+      return await promise;
+    } finally {
+      if (this.achievementPreparation?.promise === promise) this.achievementPreparation = null;
+    }
+  }
+
+  async rpcBotReport(date) {
+    const config = await this.notificationConfig(date, "bot");
+    if (!config) return null;
+    const day = await this.prepareReport(date, config);
+    if (!day || !await this.notificationConfig(date, "bot")) return null;
     const rolledAt = Date.parse(day.rolledAt);
     if (!Number.isFinite(rolledAt)) return null;
-    const baseUrl = (await this.config().catch(() => null))?.rngdle?.baseUrl;
+    const baseUrl = config.rngdle.baseUrl;
     return {
       rolledAt,
       ...buildBotReport(date, day.result, { achievements: day.achievements ?? null, baseUrl }),
     };
+  }
+
+  rpcEmailNotifications(date) {
+    return this.logged(async () => {
+      const config = await this.notificationConfig(date, "email");
+      if (!config) return null;
+      const day = await this.day(date);
+      if (!day) return null;
+      const deps = { ...this.dependencies, now: () => this.now() };
+      if (!isCompletedDay(day)) {
+        await sendDayAlert(config, this.storage, date, deps);
+        return null;
+      }
+
+      if (!await this.prepareReport(date, config)) return null;
+      const currentConfig = await this.notificationConfig(date, "email");
+      if (!currentConfig) return null;
+      const result = await deliverResultEmail(currentConfig, this.storage, date, deps);
+      const alertConfig = await this.notificationConfig(date, "email");
+      if (alertConfig) await sendDayAlert(alertConfig, this.storage, date, deps);
+      return result.retryAt ?? null;
+    });
   }
 
   async readWorkflowState(date) {
@@ -393,18 +451,21 @@ export class AutomationService {
     const modelTimeout = Number(config.llm?.timeoutMs) || 120_000;
     const stepTimeout = stage === "poem"
       ? Math.min(30 * 60_000, poemAttempts * 2 * modelTimeout + 5 * 60_000)
-      : stage === "email" ? 5 * 60_000 : 5 * 60_000;
+      : 5 * 60_000;
     return { action, stage, timeoutMs, stepTimeout };
   }
 
   async runWorkflowStageStep(date, stage, attemptKey) {
     assertDayDate(date);
-    if (!["rngdle", "poem", "email"].includes(stage)) fail("Unknown workflow stage", 400);
-    await this.executeDueWorkflow(date, { requireDue: true, attemptKey: String(attemptKey ?? ""), expectedStage: stage });
+    if (!["rngdle", "poem", "complete", "email"].includes(stage)) fail("Unknown workflow stage", 400);
+    // Legacy memoized plans can still call the old email stage. It only wakes
+    // the notification alarms and may finalize a ready core result.
+    if (stage === "email") this.wakeNotifications(date);
+    await this.executeDueWorkflow(date, { requireDue: true, attemptKey: String(attemptKey ?? ""), expectedStage: stage === "email" ? "complete" : stage });
     return this.readWorkflowState(date);
   }
 
-  // Dedicated handler for DO `alarm()` and likes RPC. Never runs roll/poem/email
+  // Dedicated handler for the primary DO alarm and likes RPC. Never runs daily
   // workflow stages.
   async tickReturnLikes() {
     return this.exclusive(async () => {
@@ -451,7 +512,7 @@ export class AutomationService {
         if (request.method === "POST" && (action === "pause" || action === "resume")) {
           return await this.handlePauseResume(action);
         }
-        if (request.method === "GET") return await this.admin(request, url, action);
+        if (request.method === "GET" || action === "verify") return await this.admin(request, url, action);
         return await this.exclusive(() => this.admin(request, url, action));
       }
       // All /api/* and /preview/* requests were authenticated as a browser user
@@ -463,6 +524,7 @@ export class AutomationService {
         return json(await this.updateSettings(await readJson(request)));
       }
       const run = () => this.api(request, url);
+      if (request.method === "POST" && url.pathname === "/api/email/send") return await this.logged(run);
       return await (request.method === "GET" || request.method === "HEAD" ? run() : this.exclusive(run));
     } catch (error) {
       return json({ message: errorSummary(error), ...(error.code ? { code: error.code } : {}) }, error.statusCode ?? 400);
@@ -476,7 +538,10 @@ export class AutomationService {
     const meta = await this.storage.updateMeta((current) => ({ ...current, paused: action === "pause" }));
     await this.schedule();
     await this.notifyWorkflowWake(action);
-    if (action === "resume") await this.ensureTodayWorkflow("resume");
+    if (action === "resume") {
+      this.wakeNotifications(utcDate(this.now()));
+      await this.ensureTodayWorkflow("resume");
+    }
     await this.logged(async () => {
       log("info", meta.paused ? "Automation paused" : "Automation enabled");
     });
@@ -504,7 +569,7 @@ export class AutomationService {
     const config = await this.config();
     switch (route) {
       case "GET /api/overview":
-        return json(overviewPayload(config, await this.status(), await this.state(), await this.storage.get("social")));
+        return json(overviewPayload(config, await this.status(), await this.state(), await this.storage.get("social"), this.now()));
       case "GET /api/settings":
         return json(await this.settingsPayload());
       case "PATCH /api/settings":
@@ -534,35 +599,29 @@ export class AutomationService {
         if (date !== null && (typeof date !== "string" || !DAY_DATE.test(date))) fail("Email date must use YYYY-MM-DD format");
         const selected = await this.selectedResult(date);
         if (type === "result" && !selected) fail("No roll result is available to send.", 404);
+        if (!emailConfigured(config)) fail("Email delivery is not configured.", 503);
+        await this.assertGuardClear();
         try {
           if (type === "authentication") {
-            await (this.dependencies.sendAuthentication ?? sendAuthenticationRequiredEmail)(config);
-          } else if (selected.day.status === "delivery_unknown") {
-            // Operator explicitly requested a resend after reviewing an
-            // uncertain delivery: route through the tracked forceEmail path so
-            // emailSentAt / messageId / status reflect the outcome atomically.
-            const result = await runWorkflowStep(config, this.storage, selected.date, {
+            await withNotificationTimeout((this.dependencies.sendAuthentication ?? sendAuthenticationRequiredEmail)(config));
+          } else {
+            const result = await deliverResultEmail(config, this.storage, selected.date, {
               ...this.dependencies,
               now: () => this.now(),
-              options: { requireDue: false, forceEmail: true },
+              manual: true,
             });
-            if (result.status !== "success") {
-              // An explicit pre-acceptance rejection moved `delivery_unknown`
-              // back to non-terminal `email_pending` with a retry deadline. The
-              // day's DailyWorkflow instance already completed when it saw
-              // `delivery_unknown`; restart it (ensureTodayWorkflow only allows
-              // non-terminal actionable days) so retries resume automatically.
-              if (!isTerminalDay(result.day)) await this.ensureTodayWorkflow("resend-recovery");
-              fail(`Email send failed: ${result.day?.lastError ?? "delivery still uncertain"}`, 502);
+            if (result.state === "busy") fail("A result email is already being sent.", 409);
+            if (result.state !== "sent") {
+              if (result.state === "retry") this.wakeNotifications(selected.date);
+              throw new Error(result.error ?? "Delivery is unconfirmed");
             }
-            log("info", "Control manually verified resend completed", { date: selected.date });
-            return json({ message: "Result email sent.", type, date: selected.date });
-          } else {
-            await (this.dependencies.sendRoll ?? sendRollEmail)(config, selected.date, selected.day.result, { achievements: selected.day.achievements ?? null });
           }
           log("info", "Control email sent", { type, date: selected?.date ?? null });
           return json({ message: `${type === "result" ? "Result" : "Login required"} email sent.`, type, date: selected?.date ?? null });
-        } catch (error) { log("error", "Control email send failed", { error: errorSummary(error) }); fail(`Email send failed: ${errorSummary(error)}`, 502); }
+        } catch (error) {
+          log("error", "Control email send failed", { error: alertErrorSummary(error) });
+          fail(`Email send failed: ${errorSummary(error)}`, error.statusCode ?? 502);
+        }
         break;
       }
       case "POST /api/auth-link": {
@@ -621,7 +680,7 @@ export class AutomationService {
           tx.updateDay(date, (current) => {
             const next = {
               ...current,
-              status: current.result ? config.poem.enabled && !current.result.poem ? "poem_pending" : "email_pending" : "pending",
+              status: current.result ? config.poem.enabled && !current.result.poem ? "poem_pending" : "success" : "pending",
               nextRngdleRetryAt: null,
               nextPoemRetryAt: null,
               nextEmailRetryAt: null,
@@ -636,6 +695,7 @@ export class AutomationService {
       }
     });
     await this.schedule();
+    this.wakeNotifications(utcDate(this.now()));
     await this.notifyWorkflowWake("authenticated");
     await this.ensureTodayWorkflow("authenticated");
     log("info", "RNGdle HTTP authentication completed", { source });
@@ -704,7 +764,8 @@ export class AutomationService {
       const pit = this.pit ? await this.pit.statusPayload() : null;
       const paused = pit?.guardActive || pit?.guardUnavailable ? true : Boolean((await this.meta()).paused);
       return json({ ...(await this.meta()), paused, days: Object.keys(state.days).length, latestDate: latest?.date ?? null,
-        latestStatus: latest?.day.status ?? null, nextAlarm: await this.storage.getAlarm(), ...(pit ? { pitr: pit } : {}) });
+        latestStatus: isCompletedDay(latest?.day) ? "success" : latest?.day.status ?? null,
+        nextAlarm: await this.storage.getAlarm(), ...(pit ? { pitr: pit } : {}) });
     }
     if (request.method === "GET" && action === "export") {
       const { storage: _storage, ...config } = await this.config();
@@ -742,7 +803,8 @@ export class AutomationService {
         await verifyEmailBinding(config);
         return json({ email: true });
       }
-      if (type === "rngdle") {
+      if (type === "rngdle") return this.exclusive(async () => {
+        await this.assertGuardClear();
         try {
           const home = await (this.dependencies.fetchHome ?? fetchHome)(await createRngdleSession(config));
           await this.storage.updateMeta((current) => ({ ...current, authenticated: true }));
@@ -754,16 +816,19 @@ export class AutomationService {
           }
           throw error;
         }
-      }
-      if (type === "poem") {
+      });
+      if (type === "poem") return this.exclusive(async () => {
+        await this.assertGuardClear();
         const bank = await inspectPoem(config);
         const generated = await generatePoem(config, bank);
         return json({ words: bank.wordBank.length, existingPoem: Boolean(bank.existingPoem), generated: Boolean(generated.text), model: generated.model });
-      }
+      });
       if (type === "email") {
         const selected = await this.selectedResult();
         if (!selected) fail("No roll result is available", 404);
-        const info = await sendRollEmail(config, selected.date, selected.day.result, { achievements: selected.day.achievements ?? null });
+        if (!emailConfigured(config)) fail("Email delivery is not configured.", 503);
+        await this.assertGuardClear();
+        const info = await withNotificationTimeout(sendRollEmail(config, selected.date, selected.day.result, { achievements: selected.day.achievements ?? null }));
         return json({ sent: true, messageId: info.messageId });
       }
       fail("Unknown verification type");

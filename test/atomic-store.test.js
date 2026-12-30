@@ -4,9 +4,10 @@ import { registerHooks } from "node:module";
 import { AutomationService } from "../src/cloud/service.js";
 import { configToEnv } from "../src/cloud/config.js";
 import { createCloudStore } from "../src/cloud/store.js";
-import { runWorkflowStep, isAmbiguousSendFailure } from "../src/cloud/workflow.js";
+import { runWorkflowStep } from "../src/cloud/workflow.js";
+import { deliverResultEmail, isAmbiguousSendFailure } from "../src/cloud/email-notifications.js";
 import { createRngdleSession } from "../src/rngdle-http.js";
-import { pipelineStages, runStatusInfo } from "../src/ui-format.js";
+import { emailStatusInfo, runStatusInfo } from "../src/ui-format.js";
 import { MemoryStorage, fixtureConfig } from "./helpers/cloud-fixture.js";
 import { serviceAdminHeaders, serviceBrowserHeaders } from "./helpers/access-fixture.js";
 
@@ -149,7 +150,7 @@ test("active inFlight lease blocks a second attempt and an expired lease takeove
     options: { requireDue: false },
     composePoem: async () => ({ text: "poem-from-B", model: "model-b" }),
   });
-  assert.equal(runB.status, "email_pending");
+  assert.equal(runB.status, "success");
   resolveOld();
   const saved = await store.getDay(date);
   assert.equal(saved.result.poem, "poem-from-B");
@@ -157,83 +158,68 @@ test("active inFlight lease blocks a second attempt and an expired lease takeove
   assert.equal(saved.poemDraft, undefined);
 });
 
-test("explicit email rejection retries normally; ambiguous timeout becomes delivery_unknown and stops auto-retry", async () => {
+test("explicit email rejection retries normally; a timeout requires a confirmed resend", async () => {
   const { raw, store, config } = storeSetup();
   const date = "2026-10-18";
-  assert.equal(isAmbiguousSendFailure(Object.assign(new Error("The operation timed out"), { name: "TimeoutError" })), true);
-  assert.equal(isAmbiguousSendFailure(new Error("Recipient address is not allowed")), false);
-
   await store.ensureDay(date, { result: { number: 7, badges: [], poem: "p" }, status: "email_pending" });
+  let clock = Date.parse(`${date}T02:00:00Z`);
+  const now = () => new Date(clock);
   let sends = 0;
-  const rejectedDeps = {
-    options: { requireDue: false },
-    fetchAchievements: async () => { throw new Error("off"); },
-    sendRoll: async () => { sends++; throw new Error("Recipient address is not allowed"); },
-  };
-  const first = await runWorkflowStep(config, store, date, rejectedDeps);
-  assert.equal(first.status, "email_pending");
-  assert.ok(first.day.nextEmailRetryAt);
+  const first = await deliverResultEmail(config, store, date, {
+    now, sendRoll: async () => { sends++; throw new Error("Recipient address is not allowed"); },
+  });
+  assert.equal(first.state, "retry");
+  assert.equal((await store.getDay(date)).status, "success");
+  assert.ok(first.retryAt > clock);
   assert.equal(sends, 1);
 
-  // Now simulate a timeout after `sending` was persisted.
-  await store.updateDay(date, (day) => {
-    const next = { ...day, nextEmailRetryAt: null };
-    delete next.nextEmailRetryAt;
-    return next;
-  });
   const timeoutDeps = {
-    options: { requireDue: false },
-    fetchAchievements: async () => { throw new Error("off"); },
-    sendRoll: async () => { sends++; throw Object.assign(new Error("Request timed out"), { name: "TimeoutError" }); },
+    now, sendRoll: async () => { sends++; throw Object.assign(new Error("Request timed out"), { name: "TimeoutError" }); },
   };
-  const second = await runWorkflowStep(config, store, date, timeoutDeps);
-  assert.equal(second.status, "delivery_unknown");
+  assert.equal((await deliverResultEmail(config, store, date, timeoutDeps)).state, "wait");
+  clock = first.retryAt;
+  assert.equal((await deliverResultEmail(config, store, date, timeoutDeps)).state, "unknown");
   assert.equal(sends, 2);
-  assert.equal(second.day.nextEmailRetryAt ?? null, null);
-  assert.equal(second.day.deliveryState, "unknown");
-
-  // Automatic reruns never resend in delivery_unknown.
-  const third = await runWorkflowStep(config, store, date, {
-    ...timeoutDeps,
-    options: { requireDue: false },
-  });
-  assert.equal(third.executed, false);
+  const day = await store.getDay(date);
+  assert.equal(day.status, "success");
+  assert.equal(day.nextEmailRetryAt, undefined);
+  assert.equal(day.deliveryState, "unknown");
+  assert.equal((await deliverResultEmail(config, store, date, timeoutDeps)).state, "skip");
   assert.equal(sends, 2);
 
-  // A settings change on the same storage must not turn delivery_unknown back into email_pending.
-  const service = new AutomationService(raw, baseEnv(), { now: () => new Date(`${date}T02:00:00Z`) });
-  await service.updateSettings({ POEM_ENABLED: false });
-  assert.equal((await store.getDay(date)).status, "delivery_unknown");
+  const service = new AutomationService(raw, baseEnv(), { now });
+  await service.updateSettings({ POEM_ENABLED: false, EMAIL_RETRY_MINUTES: 4 });
+  assert.equal((await store.getDay(date)).deliveryState, "unknown");
 
-  // Manual operator-verified resend (forceEmail) is permitted and records emailSentAt.
-  const manual = await runWorkflowStep(config, store, date, {
-    options: { requireDue: false, forceEmail: true },
-    fetchAchievements: async () => { throw new Error("off"); },
-    sendRoll: async () => { sends++; return { messageId: "manual-ok" }; },
+  const manual = await deliverResultEmail(config, store, date, {
+    now, manual: true, sendRoll: async () => { sends++; return { messageId: "manual-ok" }; },
   });
-  assert.equal(manual.status, "success");
+  assert.equal(manual.state, "sent");
   assert.equal(sends, 3);
   assert.equal((await store.getDay(date)).emailMessageId, "manual-ok");
 });
 
-test("interrupted `sending` state with no live lease converts to delivery_unknown without calling sendRoll", async () => {
+test("an active legacy email lease expires to unknown without calling the sender", async () => {
   const { store, config } = storeSetup();
   const date = "2026-10-18";
+  let clock = Date.parse(`${date}T02:00:00Z`);
+  const leaseUntil = clock + 60_000;
   await store.ensureDay(date, {
     result: { number: 9, badges: [], poem: "p" },
     status: "email_pending",
     deliveryState: "sending",
-    deliveryStartedAt: new Date().toISOString(),
+    deliveryStartedAt: new Date(clock).toISOString(),
+    inFlight: { stage: "email", leaseUntil },
   });
-  let sends = 0;
-  const res = await runWorkflowStep(config, store, date, {
-    options: { requireDue: false },
-    sendRoll: async () => { sends++; return { messageId: "dup" }; },
-  });
-  assert.equal(res.executed, false);
-  assert.equal(res.reason, "delivery-unknown-after-interrupt");
-  assert.equal(sends, 0);
-  assert.equal((await store.getDay(date)).status, "delivery_unknown");
+  const deps = { now: () => new Date(clock), sendRoll: async () => assert.fail("must not resend") };
+  assert.deepEqual(await deliverResultEmail(config, store, date, deps), { state: "busy", retryAt: leaseUntil });
+  assert.equal((await store.getDay(date)).status, "email_pending");
+  clock = leaseUntil;
+  assert.equal((await deliverResultEmail(config, store, date, deps)).state, "unknown");
+  const day = await store.getDay(date);
+  assert.equal(day.status, "success");
+  assert.equal(day.deliveryState, "unknown");
+  assert.equal(day.inFlight, undefined);
 });
 
 test("achievements refresh writes only its fields and refuses to write when roll changed", async () => {
@@ -382,13 +368,10 @@ test("Settings and pause stay responsive while a long external stage holds the e
 });
 
 test("Overview and UI helpers surface delivery_unknown clearly", () => {
-  assert.equal(runStatusInfo("delivery_unknown").tone, "warning");
-  const stages = pipelineStages(
-    { status: "delivery_unknown", emailSent: false, rolledAt: "2026-10-18T01:01:00Z", nextEmailRetryAt: null },
-    { poemEnabled: false, time: "01:00", timezone: "UTC" },
-  );
-  assert.equal(stages.email.state, "failed");
-  assert.match(stages.email.note, /Unconfirmed/);
+  assert.equal(runStatusInfo("success").tone, "success");
+  const delivery = emailStatusInfo({ emailState: "delivery_unknown" });
+  assert.equal(delivery.state, "failed");
+  assert.match(delivery.note, /Unconfirmed/);
 });
 
 test("Automation Durable Object class exposes typed RPC methods that delegate to AutomationService", async () => {
@@ -432,7 +415,7 @@ test("Automation Durable Object class exposes typed RPC methods that delegate to
 
 import { nextWake } from "../src/cloud/schedule.js";
 
-test("P1: disabling poems mid-generation invalidates the poem lease and late failure never clobbers email_pending across midnight", async () => {
+test("disabling poems mid-generation invalidates its lease and preserves the completed core result", async () => {
   const storage = new MemoryStorage();
   let clock = new Date("2026-10-18T23:57:00Z");
   let releasePoem;
@@ -469,42 +452,25 @@ test("P1: disabling poems mid-generation invalidates the poem lease and late fai
   // Old poem lease is active right now.
   assert.ok((await service.storage.getDay("2026-10-18")).inFlight);
 
-  // Operator disables poems at 23:57:00 UTC -> nextEmailRetryAt ~ 23:58:00 UTC.
-  clock = new Date("2026-10-18T23:57:00Z");
   const patch = await service.updateSettings({ POEM_ENABLED: false, EMAIL_RETRY_MINUTES: 1 });
   assert.equal(patch.fields.POEM_ENABLED.value, false);
   const afterPatch = await service.storage.getDay("2026-10-18");
-  assert.equal(afterPatch.status, "email_pending");
-  assert.equal(afterPatch.inFlight, undefined, "superseded poem lease must be invalidated on stage transition");
-  assert.equal(afterPatch.nextEmailRetryAt, "2026-10-18T23:58:00.000Z");
+  assert.equal(afterPatch.status, "success");
+  assert.equal(afterPatch.inFlight, undefined, "superseded poem lease must be invalidated");
+  assert.equal(afterPatch.nextEmailRetryAt, undefined);
+  assert.equal((await service.readWorkflowState("2026-10-18")).action, "finish");
 
-  // Late poem failure arrives at 23:57:30 UTC.
-  clock = new Date("2026-10-18T23:57:30Z");
-  // Re-arm poem lease in storage to simulate legacy row where lease was not cleared,
-  // proving ownsStage() + catch guard ALSO block stale failure writes on their own.
-  await service.storage.updateDay("2026-10-18", (d) => ({ ...d, status: "email_pending" }));
+  // The late poem cannot submit after the core has been completed.
+  clock = new Date("2026-10-19T00:00:00Z");
   releasePoem();
   await tickPromise;
-
   const afterLateFailure = await service.storage.getDay("2026-10-18");
-  assert.equal(afterLateFailure.status, "email_pending");
-  assert.equal(afterLateFailure.nextEmailRetryAt, "2026-10-18T23:58:00.000Z");
+  assert.equal(afterLateFailure.status, "success");
   assert.equal(afterLateFailure.result.poem, null);
+  assert.equal(afterLateFailure.emailSentAt, undefined);
 
-  // Workflow's next wakeup at 23:58 UTC sends today's mail before midnight.
-  clock = new Date("2026-10-18T23:58:00Z");
-  await service.runWorkflowStageStep("2026-10-18", "email", "wf-email-2358");
-  assert.equal((await service.storage.getDay("2026-10-18")).status, "success");
-  assert.equal((await service.storage.getDay("2026-10-18")).emailSentAt, "2026-10-18T23:58:00.000Z");
-
-  // Pure lease-still-attached superseded failure check (stage advanced without lease deletion).
+  // Also exercise a stage transition that leaves a stale lease attached.
   const store = createCloudStore(new MemoryStorage());
-  await store.put("state", { version: 1, days: { "2026-10-18": {
-    result: { number: 1, poem: null }, status: "email_pending", nextEmailRetryAt: "2026-10-18T23:58:00.000Z",
-  } } });
-  // Realistic supersession: attempt starts in poem_pending, then an external
-  // path advances status to email_pending WITHOUT deleting inFlight. The old
-  // poem attempt's late failure must NOT overwrite status or retry deadlines.
   await store.put("state", { version: 1, days: { "2026-10-18": {
     result: { number: 1, poem: null }, status: "poem_pending",
   } } });
@@ -512,14 +478,14 @@ test("P1: disabling poems mid-generation invalidates the poem lease and late fai
     options: { requireDue: false },
     composePoem: async (_c, _r, { onBeforeSubmit } = {}) => {
       // External stage advance while model I/O is in progress (lease left in place).
-      await store.updateDay("2026-10-18", (day) => ({ ...day, status: "email_pending", nextEmailRetryAt: "2026-10-18T23:58:00.000Z" }));
+      await store.updateDay("2026-10-18", (day) => ({ ...day, status: "success", nextEmailRetryAt: "2026-10-18T23:58:00.000Z" }));
       try { if (onBeforeSubmit) await onBeforeSubmit(); } catch { /* superseded pre-submit */ }
       throw new Error("model exploded");
     },
   });
   assert.equal(staleFailure.reason, "superseded");
   const preserved = await store.getDay("2026-10-18");
-  assert.equal(preserved.status, "email_pending");
+  assert.equal(preserved.status, "success");
   assert.equal(preserved.nextEmailRetryAt, "2026-10-18T23:58:00.000Z");
   assert.equal(preserved.inFlight, undefined);
 });
@@ -558,8 +524,7 @@ test("P1: client activeResultEntry handles null latest and null result on an emp
   const activeResultEntry = factory(null);
   const emptyOverview = { latest: null, result: null, history: [], achievements: null };
   const entry = activeResultEntry(emptyOverview);
-  assert.equal(entry.emailSent, null);
-  assert.equal(entry.status, null);
+  assert.equal(entry.delivery, null);
   assert.equal(entry.result, null);
 });
 
@@ -632,7 +597,7 @@ test("P2: pause during a workflow stage is respected and pause route rejects GET
 test("P2: authenticated POST /api/email/send on a delivery_unknown day records emailSentAt and clears status", async () => {
   const storage = new MemoryStorage();
   let sends = 0;
-  const service = new AutomationService(storage, baseEnv(), {
+  const service = new AutomationService(storage, { ...baseEnv(), EMAIL: { send: async () => assert.fail("test sender should be used") } }, {
     sendRoll: async () => { sends++; return { messageId: "verified-resend-id" }; },
   });
   await service.storage.put("state", { version: 1, days: {

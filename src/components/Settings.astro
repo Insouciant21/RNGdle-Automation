@@ -8,7 +8,8 @@ interface Props {
 const { settings } = Astro.props;
 const fields = settings?.fields ?? null;
 const groups = [
-  { key: 'workflow', title: 'Workflow', subtitle: 'Retries for daily roll and result email delivery' },
+  { key: 'workflow', title: 'Workflow', subtitle: 'Daily roll retries' },
+  { key: 'notifications', title: 'Notifications' },
   { key: 'poem', title: 'Poem & Workers AI', subtitle: 'Poem generation and model preferences' },
   { key: 'likes', title: 'Return likes', subtitle: 'Automatic heart-back behavior' },
 ];
@@ -29,7 +30,7 @@ const groupFields = (key: string): [string, SettingsField][] =>
       <section class="section" data-settings-group={group.key}>
         <div class="section-heading">
           <h2>{group.title}</h2>
-          <span class="section-meta">{group.subtitle}</span>
+          {group.subtitle && <span class="section-meta">{group.subtitle}</span>}
         </div>
         <div class="panel settings-panel">
           {groupFields(group.key).map(([name, field]) => (
@@ -75,7 +76,7 @@ const groupFields = (key: string): [string, SettingsField][] =>
 
   <section class="section bot-settings" id="bot-settings" aria-labelledby="bot-settings-title" hidden>
     <div class="section-heading">
-      <h2 id="bot-settings-title">Bot notifications</h2>
+      <h2 id="bot-settings-title">Bot chat bindings</h2>
     </div>
     <div class="panel settings-panel">
       <div class="bot-toolbar bot-setup">

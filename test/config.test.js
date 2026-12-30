@@ -49,7 +49,7 @@ test("built-in defaults cover DO-managed runtime settings when omitted from Work
     MAIL_FROM: "rngdle-automation@notify.moeblue.top",
     MAIL_TO: "receiver@example.com",
   };
-  await assert.rejects(workerConfig({ ...varsOnly, CONTROL_PUBLIC_URL: "" }), /CONTROL_PUBLIC_URL is required/);
+  assert.throws(() => workerConfig({ ...varsOnly, CONTROL_PUBLIC_URL: "" }), /CONTROL_PUBLIC_URL is required/);
   assert.equal((await workerConfig({ ...varsOnly, CONTROL_PUBLIC_URL: "https://staging.example.com/" })).control.publicUrl, "https://staging.example.com");
   const config = await workerConfig(varsOnly, new MemoryStorage());
   assert.equal(config.control.publicUrl, "https://rngdle.moeblue.top");
@@ -75,16 +75,19 @@ test("mail sender overrides and multiple recipients are normalized", async () =>
 });
 
 test("missing required Worker bindings fail before a workflow can run", async () => {
-  for (const name of Object.keys(required)) {
-    await assert.rejects(workerConfig({ ...required, [name]: "" }), /required|non-empty|at least one recipient/);
+  for (const name of ["CONTROL_PUBLIC_URL", "RNGDLE_EMAIL"]) {
+    assert.throws(() => workerConfig({ ...required, [name]: "" }), /required|non-empty/);
   }
+  const { mail } = await workerConfig({ CONTROL_PUBLIC_URL: required.CONTROL_PUBLIC_URL, RNGDLE_EMAIL: required.RNGDLE_EMAIL });
+  assert.equal(mail.from, null);
+  assert.deepEqual(mail.to, []);
 });
 
 test("deployment variables validate types and URLs", async () => {
   for (const extra of [
     { RETURN_LIKES_POLL_MINUTES: "0" }, { POEM_ENABLED: "yes" },
     { CONTROL_PUBLIC_URL: "invalid" },
-  ]) await assert.rejects(workerConfig({ ...required, ...extra }));
+  ]) assert.throws(() => workerConfig({ ...required, ...extra }));
 });
 
 test("retired bindings no longer affect Worker configuration", async () => {
@@ -163,5 +166,5 @@ test("poetry uses Workers AI model bindings and attaches AI binding without seri
   for (const extra of [
     { LLM_MODEL: "deepseek-flash" },
     { LLM_MAX_ATTEMPTS: "6" }, { LLM_THINKING: "maybe" }, { LLM_THINKING: "enabled" },
-  ]) await assert.rejects(workerConfig({ ...required, ...extra }));
+  ]) assert.throws(() => workerConfig({ ...required, ...extra }));
 });

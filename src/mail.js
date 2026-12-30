@@ -20,6 +20,15 @@ function mailer(config) {
   return config.mail;
 }
 
+export function emailConfigured(config) {
+  return Boolean(config.mail?.from && config.mail.to?.length && typeof config.mail.send === "function");
+}
+
+export function hasResultEmailReceipt(day) {
+  // Legacy receipts have no poem flag and represent a finalized report.
+  return Boolean(day.emailSentAt) && (day.emailSentWithPoem !== false || !day.result?.poem);
+}
+
 export async function verifyEmailBinding(config) {
   mailer(config);
   return { email: true };

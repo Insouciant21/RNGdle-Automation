@@ -1,4 +1,5 @@
 import {
+  emailStatusInfo,
   formatCount,
   formatLocalTooltip,
   formatUtcTimestamp,
@@ -255,8 +256,7 @@ function activeResultEntry(data) {
       return {
         date: matched.date,
         result: { ...matched.result, poemModel: matched.poemModel ?? null },
-        emailSent: matched.emailSent,
-        status: matched.status,
+        delivery: matched,
         isLatest: matched.date === data.result?.date,
         achievements: matched.achievements ?? null,
       };
@@ -266,8 +266,7 @@ function activeResultEntry(data) {
   return {
     date: data?.result?.date ?? null,
     result: data?.result ?? null,
-    emailSent: data?.latest && data?.result && data.latest.date === data.result.date ? Boolean(data.latest.emailSent) : null,
-    status: data?.latest && data?.result && data.latest.date === data.result.date ? data.latest.status : null,
+    delivery: data?.result ?? null,
     isLatest: true,
     achievements: data?.achievements ?? null,
   };
@@ -404,7 +403,7 @@ function renderOverview(data) {
   }
 
   mailRecipients = data.mail.to;
-  setText("mail-recipients", mailRecipients.join(", "));
+  setText("mail-recipients", mailRecipients.join(", ") || "Not configured");
 
   // Roll Showcase (supports selecting past day from history)
   const selected = activeResultEntry(data);
@@ -423,20 +422,9 @@ function renderOverview(data) {
   setText("total-ep", result ? formatCount(result.totalEp) : "-");
   setText("badge-count", result ? (Array.isArray(result.badges) ? result.badges.length : result.badges) : "-");
 
-  const mailStatBox = byId("mail-stat-box");
-  if (selected.status === "delivery_unknown") {
-    setText("mail-state", "Check");
-    if (mailStatBox) mailStatBox.className = "stat stat-mail is-warning";
-  } else if (selected.emailSent === true) {
-    setText("mail-state", "Sent");
-    if (mailStatBox) mailStatBox.className = "stat stat-mail is-sent";
-  } else if (selected.emailSent === false) {
-    setText("mail-state", "Pending");
-    if (mailStatBox) mailStatBox.className = "stat stat-mail is-pending";
-  } else {
-    setText("mail-state", "-");
-    if (mailStatBox) mailStatBox.className = "stat stat-mail";
-  }
+  const email = emailStatusInfo(selected.delivery, data.mail);
+  setText("mail-state", email.label);
+  setClass("mail-stat-box", `stat stat-mail ${email.tone}`);
 
   setHidden("poem-section", !result?.poem);
   setText("poem-text", result?.poem, "");
@@ -456,8 +444,11 @@ function renderOverview(data) {
   setHref("preview-open", previewHref);
   const sendBtn = byId("email-send");
   const toggleBtn = byId("preview-toggle");
-  if (sendBtn) sendBtn.disabled = !result;
+  if (sendBtn) sendBtn.disabled = !result || !data.mail.configured || selected.delivery?.emailState === "sending" || Boolean(byId("email-confirm-send")?.disabled);
   if (toggleBtn) toggleBtn.disabled = !result;
+  setText("email-attempts", selected.delivery?.emailAttempts ?? "-");
+  setText("email-attempts-unit", selected.delivery?.emailAttempts === 1 ? "try" : "tries");
+  renderStage("email", email, selected.delivery?.nextEmailRetryAt ?? null, "next-email-retry");
   syncEmailPreviewFrame(previewHref, previewKey);
 
   // Pipeline (Run State)
@@ -471,13 +462,9 @@ function renderOverview(data) {
   setText("poem-enabled", data.schedule.poemEnabled ? "Enabled" : "Disabled");
   setText("poem-attempts", latest?.poemAttempts ?? "-");
   setText("poem-attempts-unit", latest?.poemAttempts === 1 ? "try" : "tries");
-  setText("email-attempts", latest?.emailAttempts ?? "-");
-  setText("email-attempts-unit", latest?.emailAttempts === 1 ? "try" : "tries");
-
   const stages = pipelineStages(latest, data.schedule);
   renderStage("roll", stages.roll, latest?.nextRngdleRetryAt ?? null, "next-rngdle-retry");
   renderStage("poem", stages.poem, latest?.nextPoemRetryAt ?? null, "next-poem-retry");
-  renderStage("email", stages.email, latest?.nextEmailRetryAt ?? null, "next-email-retry");
 
   // Return likes card
   const likes = data.likes;
@@ -739,8 +726,10 @@ function setup() {
     } finally {
       confirmBtn.disabled = false;
       cancelBtn.disabled = false;
-      sendBtn.disabled = false;
       confirmBtn.textContent = "Confirm send";
+      const selected = activeResultEntry(latestOverview);
+      sendBtn.disabled = !selected.result || !latestOverview?.mail?.configured || selected.delivery?.emailState === "sending";
+      void refreshOverview();
     }
   });
 

@@ -1,3 +1,6 @@
+import { isTerminalDay } from "./schedule.js";
+import { hasResultEmailReceipt } from "./mail.js";
+
 // Plain-text Worker variables that live in Durable Object storage instead of
 // cloudflare.config.ts. These are the only runtime parameters editable from
 // the Control Settings page.
@@ -16,7 +19,12 @@ export const RUNTIME_SETTING_SPECS = [
 
   { name: "RETRY_MINUTES", path: ["schedule", "retryMinutes"], type: "integer", min: 1, max: 180, group: "workflow",
     label: "RNGdle retry interval", unit: "minutes", description: "Minutes between daily roll retries after a failure." },
-  { name: "EMAIL_RETRY_MINUTES", path: ["schedule", "emailRetryMinutes"], type: "integer", min: 1, max: 60, group: "workflow",
+
+  { name: "EMAIL_NOTIFICATIONS_ENABLED", path: ["notifications", "emailEnabled"], type: "boolean", group: "notifications",
+    label: "Email notifications", description: "Send daily results, login reminders, and failure alerts by email." },
+  { name: "BOT_NOTIFICATIONS_ENABLED", path: ["notifications", "botEnabled"], type: "boolean", group: "notifications",
+    label: "Bot daily reports", description: "Send daily results to bound QQ and Telegram chats." },
+  { name: "EMAIL_RETRY_MINUTES", path: ["schedule", "emailRetryMinutes"], type: "integer", min: 1, max: 60, group: "notifications",
     label: "Email retry interval", unit: "minutes", description: "Minutes between result email delivery retries." },
 
   { name: "RETURN_LIKES_ENABLED", path: ["likes", "enabled"], type: "boolean", group: "likes",
@@ -145,41 +153,40 @@ export function settingsSnapshot(effectiveConfig, baseConfig, overrides) {
   return { fields };
 }
 
-const RETRY_FIELDS = ["nextRngdleRetryAt", "nextPoemRetryAt", "nextEmailRetryAt"];
+const CORE_RETRY_FIELDS = ["nextRngdleRetryAt", "nextPoemRetryAt"];
 
 // Reconciles today's unfinished workflow state after runtime settings change
 // so that saved settings take effect on the very next alarm rather than
 // waiting on retry deadlines computed from the previous settings.
 export function reconcileDayStateForSettings(state, previousConfig, nextConfig, date, now = new Date()) {
   const day = state?.days?.[date];
-  if (!day || day.status === "success" || day.status === "auth_required" || day.status === "delivery_unknown") return false;
+  if (!day) return false;
   const prev = previousConfig ?? nextConfig;
-
-  const clearRetries = () => {
-    for (const key of RETRY_FIELDS) day[key] = null;
-  };
-  // UTC-day workflow retries never cross midnight into the next UTC day:
-  // clamp deadlines to just before 00:00 UTC so today's email/stage cannot be
-  // silently skipped by nextWorkflowWake rolling over to tomorrow.
   const dayEnd = Date.parse(date) + 24 * 60 * 60 * 1000;
   const clampToday = (timestampMs) => Math.min(timestampMs, dayEnd - 60_000);
 
-  if (!nextConfig.poem.enabled && day.status === "poem_pending") {
-    day.status = "email_pending";
-    clearRetries();
+  if (isTerminalDay(day)) {
+    const interval = nextConfig.schedule.emailRetryMinutes;
+    if (!day.nextEmailRetryAt || hasResultEmailReceipt(day) || day.status === "delivery_unknown" || day.deliveryState ||
+        interval === prev.schedule.emailRetryMinutes) return false;
+    const deadline = Date.parse(day.nextEmailRetryAt);
+    const attemptedAt = Date.parse(day.emailLastAttemptAt ?? day.lastAttemptAt);
+    if (!Number.isFinite(deadline) || !Number.isFinite(attemptedAt)) return false;
+    day.nextEmailRetryAt = new Date(Math.min(deadline, Math.max(now.getTime(), attemptedAt + interval * 60_000))).toISOString();
+    return true;
+  }
+
+  if (!nextConfig.poem.enabled && day.status === "poem_pending" && day.result) {
+    day.status = "success";
+    for (const key of CORE_RETRY_FIELDS) delete day[key];
     delete day.failureStage;
     delete day.firstFailureAt;
     delete day.consecutiveFailures;
     delete day.failureAlertAttemptedAt;
-    // Proceed to result delivery shortly after (still a separate I/O stage,
-    // never inside this storage transaction) and never past UTC midnight.
-    day.nextEmailRetryAt = new Date(clampToday(now.getTime() + nextConfig.schedule.emailRetryMinutes * 60_000)).toISOString();
+    delete day.failureAlertError;
+    day.lastError = null;
     return true;
   }
-  // Intentionally one-way for `email_pending`: once a day has reached result
-  // delivery, re-enabling poems does NOT move it back to model generation
-  // (which could fail and block pending email retries). It takes effect on
-  // subsequent days or today's stages that have not entered email delivery yet.
 
   // Recompute pending retry deadlines for the active retry stage when its
   // interval changed: keep last-attempt + new interval if earlier than before,
@@ -191,9 +198,6 @@ export function reconcileDayStateForSettings(state, previousConfig, nextConfig, 
   } else if (day.status === "poem_pending") {
     stage = "poem"; field = "nextPoemRetryAt";
     interval = nextConfig.poem.retryMinutes; prevInterval = prev.poem.retryMinutes;
-  } else if (day.status === "email_pending") {
-    stage = "email"; field = "nextEmailRetryAt";
-    interval = nextConfig.schedule.emailRetryMinutes; prevInterval = prev.schedule.emailRetryMinutes;
   }
   if (stage && interval !== prevInterval) {
     day.status = stage === "rngdle" ? "failed" : `${stage}_pending`;
@@ -205,7 +209,7 @@ export function reconcileDayStateForSettings(state, previousConfig, nextConfig, 
     const target = Number.isFinite(prevDeadline)
       ? Math.min(prevDeadline, Math.max(latestToday, recomputed))
       : Math.max(latestToday, recomputed);
-    clearRetries();
+    for (const key of CORE_RETRY_FIELDS) day[key] = null;
     day[field] = new Date(target).toISOString();
     return true;
   }

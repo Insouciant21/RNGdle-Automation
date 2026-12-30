@@ -16,7 +16,7 @@ export function isRngdleUrl(candidate, baseUrl) {
   } catch { return false; }
 }
 
-export async function createRngdleSession(config) {
+export async function createRngdleSession(config, { persistCookies = true } = {}) {
   const storage = config.storage.adapter;
   const cookies = Object.create(null);
   function applyCookieMap(target, source) {
@@ -101,7 +101,7 @@ export async function createRngdleSession(config) {
         changed = true;
       }
     }
-    if (changed) await persist(updates);
+    if (changed && persistCookies) await persist(updates);
     return response;
   }
   const assetCache = storage && typeof storage.getAssetCache === "function"

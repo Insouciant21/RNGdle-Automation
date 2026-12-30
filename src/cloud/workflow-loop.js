@@ -16,7 +16,8 @@ export function isEngineControlError(error) {
 }
 
 function normalizeStage(stage) {
-  return stage === "poem" || stage === "email" ? stage : "rngdle";
+  // Keep the old email step name when replaying a plan memoized before deploy.
+  return ["poem", "complete", "email"].includes(stage) ? stage : "rngdle";
 }
 
 function normalizeStepTimeout(stepTimeout) {

@@ -1,4 +1,4 @@
-import { DAILY_RUN_TIME, utcDate, isWorkflowDue, scheduledRunAt, workflowRetryAt } from "../schedule.js";
+import { DAILY_RUN_TIME, utcDate, isTerminalDay, isWorkflowDue, scheduledRunAt, workflowRetryAt } from "../schedule.js";
 
 function nextWorkflowWake(config, state, now) {
   const date = utcDate(now);
@@ -6,7 +6,7 @@ function nextWorkflowWake(config, state, now) {
   const day = state.days[date];
   const nowMs = now.getTime();
   const dayEnd = Date.parse(date) + 24 * 60 * 60 * 1000;
-  const finished = day?.status === "success" || day?.status === "auth_required" || day?.status === "delivery_unknown";
+  const finished = isTerminalDay(day);
   const leaseUntil = Number(day?.inFlight?.leaseUntil);
   const hasLiveLease = Number.isFinite(leaseUntil) && leaseUntil > nowMs;
 

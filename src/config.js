@@ -32,10 +32,6 @@ export function normalizeConfig(raw) {
     : typeof configuredRecipients === "string"
       ? configuredRecipients.split(",")
       : [];
-  if (recipients.length === 0) {
-    throw new Error("Configuration field mail.to must contain at least one recipient");
-  }
-
   const controlPublicUrl = requiredString(raw.control?.publicUrl, "control.publicUrl").replace(
     /\/$/,
     "",
@@ -57,11 +53,15 @@ export function normalizeConfig(raw) {
     control: {
       publicUrl: controlPublicUrl,
     },
+    notifications: {
+      emailEnabled: booleanValue(raw.notifications?.emailEnabled ?? true, "notifications.emailEnabled"),
+      botEnabled: booleanValue(raw.notifications?.botEnabled ?? true, "notifications.botEnabled"),
+    },
     mail: {
       fromName: "RNGdle Today",
-      from: requiredString(raw.mail?.from, "mail.from"),
+      from: optionalString(raw.mail?.from),
       subjectPrefix: "[RNGdle]",
-      to: recipients.map((recipient, index) => requiredString(recipient, `mail.to[${index}]`)),
+      to: recipients.map(optionalString).filter(Boolean),
     },
     poem: {
       enabled: booleanValue(raw.poem?.enabled ?? true, "poem.enabled"),

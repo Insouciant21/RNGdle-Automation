@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createCloudStore } from "../src/cloud/store.js";
+import { deliverResultEmail, sendDayAlert } from "../src/cloud/email-notifications.js";
 import { runWorkflowStep } from "../src/cloud/workflow.js";
 import { generatePoem } from "../src/poem.js";
 import { buildFailureAlertMessage, sendFailureAlertEmail } from "../src/mail.js";
@@ -38,8 +39,12 @@ function setup() {
   });
   const run = (dependencies = {}) =>
     withLogSink((entry) => logs.push(entry), () => runWorkflowStep(config, store, DATE, deps(dependencies)));
+  const checkAlert = (dependencies = {}) =>
+    withLogSink((entry) => logs.push(entry), () => sendDayAlert(config, store, DATE, deps(dependencies)));
+  const deliver = (sendRoll) =>
+    withLogSink((entry) => logs.push(entry), () => deliverResultEmail(config, store, DATE, { now, sendRoll }));
   return {
-    store, config, alerts, authAlerts, logs, now, advanceMinutes, deps, run,
+    store, config, alerts, authAlerts, logs, now, advanceMinutes, deps, run, checkAlert, deliver,
     setClock: (iso) => { clock = Date.parse(iso); },
   };
 }
@@ -57,6 +62,7 @@ test("failure streak sends one deduplicated plain-text alert after 30 min and >=
   assert.equal(first.day.consecutiveFailures, 1);
   assert.equal(first.day.failureStage, "rngdle");
   assert.equal(first.day.firstFailureAt, `${DATE}T01:00:00.000Z`);
+  await s.checkAlert();
   assert.equal(s.alerts.length, 0);
 
   // Attempt 2 at 01:20 — >=2 failures but <30 min elapsed since first failure
@@ -64,12 +70,15 @@ test("failure streak sends one deduplicated plain-text alert after 30 min and >=
   const second = await failRoll();
   assert.equal(second.day.consecutiveFailures, 2);
   assert.equal(second.day.firstFailureAt, `${DATE}T01:00:00.000Z`);
+  await s.checkAlert();
   assert.equal(s.alerts.length, 0);
 
   // Attempt 3 at 01:31 — 31 min elapsed, 3 consecutive failures: one alert
   s.advanceMinutes(11);
   const third = await failRoll();
   assert.equal(third.day.consecutiveFailures, 3);
+  assert.equal(s.alerts.length, 0);
+  await Promise.all([s.checkAlert(), s.checkAlert()]);
   assert.equal(s.alerts.length, 1);
   assert.ok((await s.store.getDay(DATE)).failureAlertAttemptedAt);
   const sent = s.alerts[0];
@@ -88,6 +97,7 @@ test("failure streak sends one deduplicated plain-text alert after 30 min and >=
   s.advanceMinutes(34);
   const fourth = await failRoll();
   assert.equal(fourth.day.consecutiveFailures, 4);
+  await s.checkAlert();
   assert.equal(s.alerts.length, 1);
 
   // Structured Monitor event is emitted on every retryable failure
@@ -106,9 +116,9 @@ test("alert failure or missing EMAIL binding never alters retry schedule or day 
   s.advanceMinutes(35);
   const result = await s.run({
     getRoll: async () => { throw new Error("RNGdle did not expose the generated roll before the timeout"); },
-    sendFailureAlert: boom,
   });
   assert.equal(result.status, "failed");
+  await s.checkAlert({ sendFailureAlert: boom });
   assert.equal(result.day.consecutiveFailures, 2);
   const persisted = await s.store.getDay(DATE);
   assert.equal(persisted.failureAlertAttemptedAt, `${DATE}T01:35:00.000Z`);
@@ -122,6 +132,7 @@ test("alert failure or missing EMAIL binding never alters retry schedule or day 
   s2.advanceMinutes(40);
   const out = await runWorkflowStep(s2.config, s2.store, DATE, { now: s2.now, getRoll: rollFail });
   assert.equal(out.status, "failed");
+  await sendDayAlert(s2.config, s2.store, DATE, { now: s2.now });
   assert.ok((await s2.store.getDay(DATE)).failureAlertAttemptedAt);
 });
 
@@ -149,8 +160,9 @@ test("stage progression, auth_required, delivery_unknown, and settings reconcili
   s.advanceMinutes(35);
   await s.run({ getRoll: rollDep });
   s.advanceMinutes(35);
-  // 70 min elapsed: a 3rd consecutive rngdle failure sends an alert; then reset for next assertion.
+  // The background alert checks the streak independently.
   await s.run({ getRoll: rollDep });
+  await s.checkAlert();
   assert.equal(s.alerts.length, 1);
 
   // Another full day seed to test stage change without prior alert:
@@ -183,7 +195,7 @@ test("stage progression, auth_required, delivery_unknown, and settings reconcili
   assert.equal(authEvents[0].fields.retryable, false);
   assert.equal(t.alerts.length, 0);
 
-  // 2) Poem disabled in Settings while poem_pending reconciles to email_pending and clears streak.
+  // 2) Poem disabled in Settings while poem_pending completes the core day and clears the poem streak.
   const u = setup();
   await u.store.updateDay(DATE, () => ({
     status: "poem_pending",
@@ -198,7 +210,7 @@ test("stage progression, auth_required, delivery_unknown, and settings reconcili
   const nextConfig = { ...fixtureConfig, poem: { ...fixtureConfig.poem, enabled: false } };
   const state = { days: { [DATE]: await u.store.getDay(DATE) } };
   assert.equal(reconcileDayStateForSettings(state, prevConfig, nextConfig, DATE, u.now()), true);
-  assert.equal(state.days[DATE].status, "email_pending");
+  assert.equal(state.days[DATE].status, "success");
   assert.equal(state.days[DATE].failureStage, undefined);
   assert.equal(state.days[DATE].consecutiveFailures, undefined);
   assert.equal(state.days[DATE].failureAlertAttemptedAt, undefined);
@@ -207,17 +219,18 @@ test("stage progression, auth_required, delivery_unknown, and settings reconcili
   //    ambiguous failure is workflow_delivery_unknown with retryable=false and clears streak.
   const v = setup();
   await v.store.updateDay(DATE, () => ({ status: "email_pending", result: { number: 12, badges: [], earnedEp: 5 } }));
-  const rejected = await v.run({ fetchAchievements: async () => null, sendRoll: async () => { throw Object.assign(new Error("E_VALIDATION_ERROR"), { code: "E_VALIDATION_ERROR" }); } });
-  assert.equal(rejected.status, "email_pending");
-  assert.equal(rejected.day.failureStage, "email");
-  assert.equal(rejected.day.consecutiveFailures, 1);
+  const rejected = await v.deliver(async () => { throw Object.assign(new Error("E_VALIDATION_ERROR"), { code: "E_VALIDATION_ERROR" }); });
+  assert.equal(rejected.state, "retry");
+  const failedEmailDay = await v.store.getDay(DATE);
+  assert.equal(failedEmailDay.status, "success");
+  assert.equal(failedEmailDay.failureStage, undefined);
+  assert.equal(failedEmailDay.emailFailure.consecutiveFailures, 1);
   assert.ok(v.logs.some((e) => e.fields?.event === "workflow_stage_failed" && e.fields.stage === "email" && e.fields.retryable === true));
 
   v.advanceMinutes(40);
-  const ambiguous = await v.run({ fetchAchievements: async () => null, sendRoll: async () => { throw Object.assign(new Error("E_INTERNAL_SERVER_ERROR"), { code: "E_INTERNAL_SERVER_ERROR" }); } });
-  assert.equal(ambiguous.status, "delivery_unknown");
-  assert.equal(ambiguous.day.failureStage, undefined);
-  assert.equal(ambiguous.day.consecutiveFailures, undefined);
+  const ambiguous = await v.deliver(async () => { throw Object.assign(new Error("E_INTERNAL_SERVER_ERROR"), { code: "E_INTERNAL_SERVER_ERROR" }); });
+  assert.equal(ambiguous.state, "unknown");
+  assert.equal((await v.store.getDay(DATE)).emailFailure, undefined);
   assert.ok(v.logs.some((e) => e.fields?.event === "workflow_delivery_unknown" && e.fields.retryable === false));
 
   // 4) Leftover `sending` interrupted attempt transitions to delivery_unknown and logs the Monitor event.
@@ -230,10 +243,12 @@ test("stage progression, auth_required, delivery_unknown, and settings reconcili
     firstFailureAt: `${DATE}T00:30:00.000Z`,
     consecutiveFailures: 3,
   }));
-  const interrupted = await w.run();
-  assert.equal(interrupted.reason, "delivery-unknown-after-interrupt");
-  assert.equal(interrupted.day.status, "delivery_unknown");
-  assert.equal(interrupted.day.failureStage, undefined);
+  const interrupted = await w.deliver(async () => assert.fail("must not resend"));
+  const interruptedDay = await w.store.getDay(DATE);
+  assert.equal(interrupted.state, "unknown");
+  assert.equal(interruptedDay.status, "success");
+  assert.equal(interruptedDay.failureStage, undefined);
+  assert.equal(interruptedDay.emailFailure, undefined);
   assert.ok(w.logs.some((e) => e.fields?.event === "workflow_delivery_unknown" && e.fields.retryable === false));
 });
 
@@ -274,6 +289,7 @@ test("poem stage end-to-end: model-generated review.problems never reach workflo
   assert.equal(first.status, "poem_pending");
   s.advanceMinutes(35);
   await runPoem();
+  await s.checkAlert();
   assert.equal(s.alerts.length, 1);
   const serializedLogs = JSON.stringify(s.logs.filter((e) => e.fields?.event === "workflow_stage_failed"));
   assert.doesNotMatch(serializedLogs, new RegExp(sentinel));

@@ -3,6 +3,7 @@ import test from "node:test";
 import { AutomationService } from "../src/cloud/service.js";
 import { configToEnv } from "../src/cloud/config.js";
 import { advanceWorkflow } from "../src/cloud/workflow.js";
+import { deliverResultEmail, sendDayAlert } from "../src/cloud/email-notifications.js";
 import { createCloudStore } from "../src/cloud/store.js";
 import { nextWake } from "../src/cloud/schedule.js";
 import { AuthenticationRequiredError } from "../src/rngdle.js";
@@ -60,7 +61,7 @@ test("cloud workflow persists each stage and restores a poem draft after a failu
   await advanceWorkflow(config, state, "2026-10-18", dependencies);
   await advanceWorkflow(config, await store.get("state"), "2026-10-18", dependencies);
   await advanceWorkflow(config, await store.get("state"), "2026-10-18", dependencies);
-  assert.deepEqual(calls, ["roll", "poem", "poem", "email"]);
+  assert.deepEqual(calls, ["roll", "poem", "poem"]);
   assert.equal((await store.get("state")).days["2026-10-18"].status, "success");
 });
 
@@ -69,27 +70,40 @@ test("cloud mail failures retry only delivery, preserving completed roll and poe
   const store = createCloudStore(storage);
   const state = { version: 1, days: { "2026-10-18": { result: { ...roll, poem: "saved" }, status: "email_pending" } } };
   await store.put("state", state);
-  const noAchievements = async () => { throw new Error("achievements disabled in unit test"); };
-  await advanceWorkflow(config, state, "2026-10-18", { fetchAchievements: noAchievements, sendRoll: async () => { throw new Error("mail offline"); } });
-  const pending = (await store.get("state")).days["2026-10-18"];
-  assert.equal(pending.status, "email_pending");
+  let now = new Date("2026-10-18T02:00:00Z");
+  const rejected = await deliverResultEmail(config, store, "2026-10-18", {
+    now: () => now, sendRoll: async () => { throw new Error("mail offline"); },
+  });
+  const pending = await store.getDay("2026-10-18");
+  assert.equal(pending.status, "success");
+  assert.equal(pending.result.poem, "saved");
   assert.ok(pending.nextEmailRetryAt);
   assert.equal("nextPoemRetryAt" in pending, false);
   assert.equal("nextRetryAt" in pending, false);
-  await advanceWorkflow(config, await store.get("state"), "2026-10-18", {
-    getRoll: () => assert.fail("must not roll"), composePoem: () => assert.fail("must not compose"), fetchAchievements: noAchievements, sendRoll: async () => ({ messageId: "retry" }),
+  now = new Date(rejected.retryAt);
+  await deliverResultEmail(config, store, "2026-10-18", {
+    now: () => now, sendRoll: async () => ({ messageId: "retry" }),
   });
-  assert.equal((await store.get("state")).days["2026-10-18"].emailAttempts, 2);
+  assert.equal((await store.getDay("2026-10-18")).emailAttempts, 2);
 });
 
 test("authentication failure pauses the stage and sends one notification", async () => {
   const { config } = setup();
   const state = empty();
   let notifications = 0;
-  const deps = { getRoll: async () => { throw new AuthenticationRequiredError(); }, sendAuthentication: async () => notifications++ };
+  const deps = {
+    now: () => new Date("2026-10-18T02:00:00Z"),
+    getRoll: async () => { throw new AuthenticationRequiredError(); },
+    sendAuthentication: async () => notifications++,
+  };
   await advanceWorkflow(config, state, "2026-10-18", deps);
   await advanceWorkflow(config, state, "2026-10-18", deps);
   assert.equal(state.days["2026-10-18"].status, "auth_required");
+  assert.equal(notifications, 0);
+  await Promise.all([
+    sendDayAlert(config, config.storage.adapter, "2026-10-18", deps),
+    sendDayAlert(config, config.storage.adapter, "2026-10-18", deps),
+  ]);
   assert.equal(notifications, 1);
   assert.equal("nextRngdleRetryAt" in state.days["2026-10-18"], false);
   assert.equal("nextRetryAt" in state.days["2026-10-18"], false);
@@ -105,7 +119,7 @@ test("alarms run at 01:00 UTC, recover unfinished work, and respect stage retry 
   assert.equal(nextWake(config, state, new Date("2026-10-18T01:01:00Z")), Date.parse("2026-10-18T01:01:01Z"));
   state.days["2026-10-18"] = { status: "success" };
   assert.equal(nextWake(config, state, new Date("2026-10-18T01:03:00Z")), Date.parse("2026-10-19T01:00:00Z"));
-  state.days["2026-10-18"] = { status: "email_pending", lastAttemptAt: "2026-10-18T01:02:00Z", nextEmailRetryAt: "2026-10-18T01:04:23Z" };
+  state.days["2026-10-18"] = { status: "poem_pending", lastAttemptAt: "2026-10-18T01:02:00Z", nextPoemRetryAt: "2026-10-18T01:04:23Z" };
   assert.equal(nextWake(config, state, new Date("2026-10-18T01:03:00Z")), Date.parse("2026-10-18T01:04:23Z"));
 });
 
@@ -215,7 +229,7 @@ test("concurrent workflow stage steps serialize and never generate a second roll
     service.runWorkflowStageStep("2026-10-18", "rngdle", "wf-3"),
   ]);
   assert.equal(rolls, 1);
-  assert.equal((await service.storage.get("state")).days["2026-10-18"].status, "email_pending");
+  assert.equal((await service.storage.get("state")).days["2026-10-18"].status, "success");
   // DO alarms only run return-likes; with likes disabled by default no alarm is armed.
   assert.equal(await storage.getAlarm(), null);
 });
@@ -354,11 +368,11 @@ test("individual environment variables round-trip through the config and missing
   assert.deepEqual(Object.keys(config.control).sort(), ["publicUrl"]);
 
   const partial = new AutomationService(storage, { CONTROL_PUBLIC_URL: "https://control.example.com" });
-  await assert.rejects(() => partial.config(), /mail\.to must contain at least one recipient/);
+  await assert.rejects(() => partial.config(), /rngdle\.email must be a non-empty string/);
   await partial.storage.put("meta", { paused: false, authenticated: true });
   await partial.schedule();
   assert.equal(await storage.getAlarm(), null);
-  await assert.rejects(() => partial.config(), /mail\.to must contain at least one recipient/);
+  await assert.rejects(() => partial.config(), /rngdle\.email must be a non-empty string/);
   await assert.rejects(() => new AutomationService(storage, configToEnv(fixtureConfig)).config(), /CONTROL_PUBLIC_URL is required/);
   await assert.rejects(() => new AutomationService(storage, { ...env, CONTROL_PUBLIC_URL: "invalid" }).config(), /Invalid URL/);
 });

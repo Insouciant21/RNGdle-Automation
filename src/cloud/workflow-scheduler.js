@@ -50,8 +50,7 @@ export async function createDailyInstanceBinding(workflowBinding, date) {
  * from callers that already verified today's DO task is non-terminal and
  * actionable, or from the watchdog's `ensureWorkflow` gate), a `complete`
  * instance is also restarted so tasks that re-enter a pending stage after
- * `auth_required` (re-login) or `delivery_unknown` (manual resend explicitly
- * rejected) resume automatically.
+ * `auth_required` (re-login) resume automatically.
  * Never throws — all failures are logged so best-effort wakeups and watchdogs
  * cannot break settings/auth/API operations.
  */

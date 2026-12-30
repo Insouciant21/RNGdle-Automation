@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isWorkflowDue, utcDate, nextRetryAt } from "../src/schedule.js";
+import { isWorkflowDue, utcDate, nextRetryAt, workflowRetryAt } from "../src/schedule.js";
 
 test("daily records use UTC dates across midnight and local timezone offsets", () => {
   assert.equal(utcDate(new Date("2026-07-28T23:59:59.999Z")), "2026-07-28");
@@ -43,45 +43,21 @@ test("successful days do not rerun and failed days respect next retry", () => {
   );
 });
 
-test("email-pending days use the email retry timestamp", () => {
-  const base = {
-    now: new Date("2026-07-29T02:00:00Z"),
-  };
-  assert.equal(
-    isWorkflowDue({
-      ...base,
-      dayState: {
-        status: "email_pending",
-        lastAttemptAt: "2026-07-29T01:45:00Z",
-        nextRngdleRetryAt: "2026-07-29T02:45:00Z",
-        nextEmailRetryAt: "2026-07-29T01:46:00Z",
-      },
-    }),
-    true,
-  );
-  assert.equal(
-    isWorkflowDue({
-      ...base,
-      dayState: {
-        status: "email_pending",
-        lastAttemptAt: "2026-07-29T01:45:00Z",
-        nextRngdleRetryAt: "2026-07-29T02:45:00Z",
-        nextEmailRetryAt: "2026-07-29T02:01:00Z",
-      },
-    }),
-    false,
-  );
+test("pending and uncertain email deliveries cannot make the core workflow due", () => {
+  const now = new Date("2026-07-29T02:00:00Z");
+  for (const status of ["success", "email_pending", "delivery_unknown"]) {
+    const dayState = { status, nextEmailRetryAt: "2026-07-29T01:46:00Z" };
+    assert.equal(isWorkflowDue({ now, dayState }), false);
+    assert.equal(workflowRetryAt(dayState), undefined);
+  }
 });
 
 test("retry deadlines never fall back to legacy or non-active stage fields", () => {
-  const base = { now: new Date("2026-07-29T02:00:00Z") };
-  assert.equal(
-    isWorkflowDue({
-      ...base,
-      dayState: { status: "email_pending", lastAttemptAt: "2026-07-29T01:45:00Z", nextRngdleRetryAt: "2026-07-29T03:00:00Z", nextRetryAt: "2026-07-29T03:00:00Z" },
-    }),
-    true,
-  );
+  const now = new Date("2026-07-29T02:00:00Z");
+  const dayState = { status: "poem_pending", lastAttemptAt: "2026-07-29T01:45:00Z",
+    nextRngdleRetryAt: "2026-07-29T03:00:00Z", nextRetryAt: "2026-07-29T03:00:00Z",
+    nextEmailRetryAt: "2026-07-29T03:00:00Z" };
+  assert.equal(isWorkflowDue({ now, dayState }), true);
 });
 
 test("nextRetryAt adds the configured interval", () => {
