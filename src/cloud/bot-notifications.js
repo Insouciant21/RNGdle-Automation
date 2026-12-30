@@ -410,6 +410,11 @@ export class BotNotifications {
     }));
   }
 
+  settings() {
+    const expiresAt = this.kv.get(LINK_KEY)?.expiresAt;
+    return { bindings: this.bindings(), codeExpiresAt: expiresAt > this.now() ? expiresAt : null };
+  }
+
   issueCode() {
     const code = randomBytes(16).toString("base64url");
     const expiresAt = this.now() + CODE_TTL_MS;
