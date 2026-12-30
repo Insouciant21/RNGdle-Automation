@@ -17,7 +17,10 @@ const byId = (id) => document.getElementById(id);
 let mailRecipients = [];
 let csrfToken = null;
 let pollTimer = null;
-let pendingSettingsSave = Promise.resolve();
+const pendingSettingsEdits = new Map();
+let pendingSettingsSave = null;
+let settingsSaveError = "";
+let settingsView = null;
 let latestOverview = null;
 let selectedDate = null;
 let cachedLogs = [];
@@ -834,7 +837,7 @@ document.addEventListener("astro:before-preparation", (event) => {
   }
   const active = document.activeElement;
   if (active?.matches('#settings-form input[type="number"]')) active.blur();
-  if (event.to.pathname === "/settings") {
+  if (event.to.pathname === "/settings" || event.to.pathname === "/settings/") {
     const loadPage = event.loader;
     event.loader = async () => {
       // A quick return to Settings should read the confirmed values in SSR.
@@ -844,9 +847,48 @@ document.addEventListener("astro:before-preparation", (event) => {
   }
 });
 
+async function sendSettingsEdits() {
+  try {
+    if (!csrfToken) throw new Error("Session token is missing; reload the page.");
+    while (pendingSettingsEdits.size) {
+      const batch = [...pendingSettingsEdits];
+      const patch = Object.fromEntries(batch.map(([name, edit]) => [name, edit.value]));
+      const snapshot = await request("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+        keepalive: true,
+      });
+      for (const [name, edit] of batch) {
+        // The response only completes the edit sent in this batch.
+        const completed = pendingSettingsEdits.get(name) === edit;
+        if (completed) pendingSettingsEdits.delete(name);
+        settingsView?.applySavedField(name, snapshot.fields[name], completed);
+      }
+    }
+  } catch (error) {
+    settingsSaveError = error.message || "Failed to save settings.";
+  }
+}
+
+function saveSettings() {
+  if (!pendingSettingsSave && pendingSettingsEdits.size) {
+    settingsSaveError = "";
+    pendingSettingsSave = sendSettingsEdits().finally(() => {
+      pendingSettingsSave = null;
+      settingsView?.renderState();
+    });
+  }
+  settingsView?.renderState();
+}
+
 function setupSettings() {
   const form = byId("settings-form");
-  if (!form || byId("view-settings").dataset.settingsLoaded !== "true" || form.dataset.bound === "true") return;
+  if (!form || byId("view-settings").dataset.settingsLoaded !== "true") {
+    settingsView = null;
+    return;
+  }
+  if (form.dataset.bound === "true") return;
   form.dataset.bound = "true";
   const tag = byId("settings-state-tag");
   const feedback = byId("settings-feedback");
@@ -856,26 +898,29 @@ function setupSettings() {
     if (input.type === "number") return input.valueAsNumber;
     return input.value;
   };
+  const writeValue = (input, value) => {
+    if (input.type === "checkbox") input.checked = value;
+    else input.value = String(value);
+  };
+  const isValid = (input) => input.validity.valid
+    && (input.type !== "number" || Number.isInteger(input.valueAsNumber));
   const fields = new Map(Array.from(form.querySelectorAll("[data-setting-input]"),
     (input) => [input.name, { input, savedValue: readValue(input), draft: false }]));
-  const pending = new Map();
-  let saving = false;
-  let saveError = "";
 
   const renderState = () => {
     const invalid = form.querySelector('[aria-invalid="true"]');
     let state = ["Saved", "success"];
-    if (saving) state = ["Saving…", "active"];
-    else if (saveError) state = ["Save failed", "error"];
+    if (pendingSettingsSave) state = ["Saving…", "active"];
+    else if (settingsSaveError) state = ["Save failed", "error"];
     else if ([...fields.values()].some((field) => field.draft)) state = ["Unsaved", "warning"];
     const [label, tone] = state;
     if (tag.textContent !== label) tag.textContent = label;
     tag.className = `tag ${tone}`;
-    const message = saveError || (invalid
+    const message = settingsSaveError || (invalid
       ? `${invalid.labels[0].textContent} must be a whole number between ${invalid.min} and ${invalid.max}.`
       : "");
     if (feedback.textContent !== message) feedback.textContent = message;
-    retry.hidden = !saveError;
+    retry.hidden = !settingsSaveError;
   };
 
   const updateRowSource = (name, field) => {
@@ -890,51 +935,24 @@ function setupSettings() {
     }
   };
 
-  const savePending = async () => {
-    try {
-      if (!csrfToken) throw new Error("Session token is missing; reload the page.");
-      while (pending.size) {
-        const batch = [...pending];
-        const patch = Object.fromEntries(batch.map(([name, edit]) => [name, edit.value]));
-        const snapshot = await request("/api/settings", {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(patch),
-          keepalive: true,
-        });
-        for (const [name, edit] of batch) {
-          const field = fields.get(name);
-          const saved = snapshot.fields[name];
-          field.savedValue = saved.value;
-          updateRowSource(name, saved);
-          // The response only completes the edit sent in this batch.
-          if (pending.get(name) !== edit) continue;
-          pending.delete(name);
-          if (field.draft) continue;
-          if (field.input.type === "checkbox") field.input.checked = saved.value;
-          else field.input.value = String(saved.value);
-        }
-      }
-    } catch (error) {
-      saveError = error.message || "Failed to save settings.";
-    } finally {
-      saving = false;
-      renderState();
-    }
+  const applySavedField = (name, saved, completed) => {
+    const field = fields.get(name);
+    if (!field) return;
+    field.savedValue = saved.value;
+    updateRowSource(name, saved);
+    if (completed && !field.draft) writeValue(field.input, saved.value);
   };
 
-  const save = () => {
-    if (!saving && pending.size) {
-      saving = true;
-      saveError = "";
-      pendingSettingsSave = pendingSettingsSave.then(savePending);
-    }
-    renderState();
-  };
+  settingsView = { applySavedField, renderState };
+  for (const [name, { value }] of pendingSettingsEdits) {
+    const field = fields.get(name);
+    if (field && value !== null) writeValue(field.input, value);
+  }
+  renderState();
 
   const commit = (field) => {
     const { input } = field;
-    field.draft = !input.validity.valid;
+    field.draft = !isValid(input);
     if (field.draft) {
       input.setAttribute("aria-invalid", "true");
       renderState();
@@ -942,10 +960,10 @@ function setupSettings() {
     }
     input.removeAttribute("aria-invalid");
     const value = readValue(input);
-    const queued = pending.get(input.name);
+    const queued = pendingSettingsEdits.get(input.name);
     if (value !== (queued ? queued.value : field.savedValue)) {
-      pending.set(input.name, { value });
-      save();
+      pendingSettingsEdits.set(input.name, { value });
+      saveSettings();
     } else {
       renderState();
     }
@@ -955,7 +973,7 @@ function setupSettings() {
     const field = fields.get(target.name);
     if (field?.input.type !== "number") return;
     field.draft = true;
-    if (target.validity.valid) target.removeAttribute("aria-invalid");
+    if (isValid(target)) target.removeAttribute("aria-invalid");
     renderState();
   });
   form.addEventListener("change", ({ target }) => {
@@ -979,15 +997,15 @@ function setupSettings() {
       const field = fields.get(name);
       field.draft = false;
       field.input.removeAttribute("aria-invalid");
-      pending.set(name, { value: null });
+      pendingSettingsEdits.set(name, { value: null });
     }
-    save();
+    saveSettings();
   };
   for (const button of form.querySelectorAll("[data-setting-reset]")) {
     button.addEventListener("click", () => reset([button.dataset.settingReset]));
   }
   byId("settings-reset-all").addEventListener("click", () => reset(fields.keys()));
-  retry.addEventListener("click", save);
+  retry.addEventListener("click", saveSettings);
 }
 
 function setupBotNotifications() {

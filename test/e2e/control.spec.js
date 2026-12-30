@@ -333,9 +333,57 @@ test("Settings save rapid edits in order and preserve newer edits while a respon
   await expect(thinking).toHaveValue(effort);
 });
 
+test("Settings preserve failed and queued saves after navigating away", async ({ page }) => {
+  await loginBrowser(page);
+  await page.goto("/settings");
+  const bot = page.getByRole("checkbox", { name: "Bot daily reports" });
+  const interval = page.getByRole("spinbutton", { name: "RNGdle retry interval" });
+  const checked = !(await bot.isChecked());
+  const nextValue = (await interval.inputValue()) === "17" ? "18" : "17";
+  const failure = Promise.withResolvers();
+  const patches = [];
+  await page.route("**/api/settings", async (route) => {
+    patches.push(route.request().postDataJSON());
+    if (patches.length === 1) {
+      await failure.promise;
+      await route.fulfill({ status: 503, json: { message: "Settings temporarily unavailable." } });
+    } else {
+      await route.continue();
+    }
+  });
+
+  try {
+    await bot.setChecked(checked);
+    await expect.poll(() => patches.length).toBe(1);
+    await interval.fill(nextValue);
+    await interval.press("Enter");
+    await page.getByRole("link", { name: "Logs", exact: true }).click();
+    await expect(page).toHaveURL(/\/logs$/);
+    await page.getByRole("link", { name: "Settings", exact: true }).click();
+  } finally {
+    failure.resolve();
+  }
+
+  const state = page.locator("#settings-state-tag");
+  await expect(page).toHaveURL(/\/settings$/);
+  await expect(state).toHaveText("Save failed");
+  await expect(page.locator("#settings-feedback")).toContainText("Settings temporarily unavailable");
+  await expect(bot).toBeChecked({ checked });
+  await expect(interval).toHaveValue(nextValue);
+  expect(patches).toEqual([{ BOT_NOTIFICATIONS_ENABLED: checked }]);
+
+  await page.getByRole("button", { name: "Retry save" }).click();
+  await expect(state).toHaveText("Saved");
+  expect(patches[1]).toEqual({ BOT_NOTIFICATIONS_ENABLED: checked, RETRY_MINUTES: Number(nextValue) });
+  await page.reload();
+  await expect(bot).toBeChecked({ checked });
+  await expect(interval).toHaveValue(nextValue);
+});
+
 test("Settings validate numeric edits, retain a failed save for retry, and reset to defaults", async ({ page }) => {
   await loginBrowser(page);
   await page.goto("/settings");
+  const bot = page.getByRole("checkbox", { name: "Bot daily reports" });
   const interval = page.getByRole("spinbutton", { name: "RNGdle retry interval" });
   const nextValue = (await interval.inputValue()) === "17" ? "18" : "17";
   const state = page.locator("#settings-state-tag");
@@ -343,7 +391,7 @@ test("Settings validate numeric edits, retain a failed save for retry, and reset
   const patches = [];
   await page.route("**/api/settings", async (route) => {
     patches.push(route.request().postDataJSON());
-    if (patches.length === 1) {
+    if (patches.length === 2) {
       await route.fulfill({ status: 503, json: { message: "Settings temporarily unavailable." } });
     } else {
       await route.continue();
@@ -355,9 +403,18 @@ test("Settings validate numeric edits, retain a failed save for retry, and reset
   await expect(interval).toHaveAttribute("aria-invalid", "true");
   await expect(feedback).toContainText("must be a whole number between 1 and 180");
 
+  await interval.fill("17.00000001");
+  await interval.press("Tab");
+  await expect(interval).toHaveAttribute("aria-invalid", "true");
+  const checked = !(await bot.isChecked());
+  await bot.setChecked(checked);
+  await expect.poll(() => patches.length).toBe(1);
+  expect(patches[0]).toEqual({ BOT_NOTIFICATIONS_ENABLED: checked });
+  await expect(state).toHaveText("Unsaved");
+
   await interval.fill(nextValue);
   await expect(state).toHaveText("Unsaved");
-  expect(patches).toEqual([]);
+  expect(patches).toHaveLength(1);
   await interval.press("Enter");
   await expect(state).toHaveText("Save failed");
   await expect(feedback).toContainText("Settings temporarily unavailable");
@@ -365,14 +422,14 @@ test("Settings validate numeric edits, retain a failed save for retry, and reset
   await page.getByRole("button", { name: "Retry save" }).click();
   await expect(state).toHaveText("Saved");
   const patch = { RETRY_MINUTES: Number(nextValue) };
-  expect(patches).toEqual([patch, patch]);
+  expect(patches.slice(1)).toEqual([patch, patch]);
 
   await page.reload();
   await expect(interval).toHaveValue(nextValue);
   await page.getByRole("button", { name: "Reset all to defaults" }).click();
   await expect(state).toHaveText("Saved");
   await expect(interval).toHaveValue(String(fixtureConfig.schedule.retryMinutes));
-  expect(patches[2].RETRY_MINUTES).toBeNull();
+  expect(patches[3].RETRY_MINUTES).toBeNull();
 });
 
 test("Bot settings recover from load errors and update a binding on a narrow screen", async ({ page }) => {
