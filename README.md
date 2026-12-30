@@ -19,6 +19,7 @@ Astro 控制台与 Cloudflare Workers 每日自动化服务。每天在 UTC `01:
 - 回赞：轮询新的 `heart_received` 通知，为对方最近 7 天内的 roll 回点一次心；首启建立基线（内置默认开启，可通过 `RETURN_LIKES_ENABLED` 关闭）
 - 使用 Cloudflare Workers AI 原生 `AI` 绑定经 AI Gateway（`rngdle-automation`）作诗（无需任何模型 API Key）：关闭响应缓存、开启 Gateway 可观测性，生成后先经词块/变体严格校验，再由独立上下文的模型审稿把关
 - 成就与称号：只读拉取 `GET /api/users/<displayName>/achievements`，在日报邮件与 Control `Overview` 卡片展示当前佩戴称号、今日新解锁成就（排除 `backfill` 历史补发）、诗歌累计与连续天数进度（零 Workers AI 消耗）
+- 可选的 Bot 私聊日报。通过 Bot Gateway 绑定 QQ 或 Telegram 私聊，发送每日号码、稀有度、EP 和已提交的诗歌。
 
 ## 本地开发
 
@@ -222,7 +223,7 @@ pnpm exec cf durable-objects export \
 
 `pnpm run deploy` / `mise run deploy` 先执行 `pnpm exec cf build`，以生产模式（`mode: "production", isPreview: false`）评估 `cloudflare.config.ts` 并与 `.cloudflare/output/v1/workers/default/worker.config.json` 深比较（`env` 全量键与值、`text` 变量必须严格等于 `runtimeVars`、三个必填 Secret 严格等于 `{ type: "secret" }` 且不允许其他名字使用 `{ type: "secret" }` 或任何 `secret_text` 混入、`EMAIL`/`AUTOMATION`/`DAILY_WORKFLOW`/`AI`/`ASSETS` 资源绑定属性（含 `DAILY_WORKFLOW` 的 `name: rngdle-daily`、`exportName: DailyWorkflow` 与自引用 `worker`）、`domains`、两条 Cron `triggers`（`5 * * * *` 与 `0 1 * * *`）、`compatibilityDate`/`compatibilityFlags`、`limits`、`observability`、DO `Automation` 与 Workflow `DailyWorkflow` `exports`），并拒绝 `unsafe`、顶层 `secrets` 和任何 `ACCESS_LOCAL_*`，确认无本地变量或密钥值混入后再用 `cf deploy --prebuilt` 部署刚生成的 Build Output。本地手动部署仅用于紧急热修、首次部署或无 Workers Builds 的环境；对**已接入 Workers Builds 的本仓库**，手动推送代码到 `main` 后云端仍会按 Git 提交自动部署，手动部署非 `main` 代码会被随后的自动构建覆盖。
 
-**全新 Worker（首次部署，远端尚不存在）**：由于 `cf` 对不存在的 Worker 无法使用 `inherit` 占位，必须显式传 `--secrets-file`（支持扁平 JSON `{"RNGDLE_EMAIL":"...","MAIL_FROM":"...","MAIL_TO":"..."}` 或无歧义的简单 `KEY=value` dotenv 格式，文件名建议放 `data/` 或 `backups/` 下并保持 `0600` 权限）。脚本在调用 `cf` 前会严格校验：只接受 `RNGDLE_EMAIL`、`MAIL_FROM`、`MAIL_TO`、`INBOUND_AUTH_TO`、`INBOUND_AUTH_FROM` 的非空字符串值；dotenv 只接受 `KEY=值`、单引号或双引号包裹的纯邮箱字符（拒绝 `KEY: value` 冒号语法、`$` 变量展开、`#` 行内注释截断等易产生解析分歧的写法）。校验通过后脚本会把解析出的确定键值写入权限 `0600` 的**临时 JSON 快照**再传给 `cf deploy --secrets-file`（`cf` 解析 JSON 不读取 shell `process.env`，因此终端里已 export 的同名环境变量绝不会覆盖你文件里的收件人地址；子进程退出后脚本无论成败都会删除该快照）：
+**全新 Worker（首次部署，远端尚不存在）**：由于 `cf` 对不存在的 Worker 无法使用 `inherit` 占位，必须显式传 `--secrets-file`（支持扁平 JSON `{"RNGDLE_EMAIL":"...","MAIL_FROM":"...","MAIL_TO":"..."}` 或无歧义的简单 `KEY=value` dotenv 格式，文件名建议放 `data/` 或 `backups/` 下并保持 `0600` 权限）。脚本在调用 `cf` 前会严格校验：只接受 `RNGDLE_EMAIL`、`MAIL_FROM`、`MAIL_TO`、`INBOUND_AUTH_TO`、`INBOUND_AUTH_FROM`、`BOT_GATEWAY_SIGNING_SECRET`、`BOT_GATEWAY_API_TOKEN` 的非空字符串值。dotenv 只接受 `KEY=值`、单引号或双引号包裹的纯邮箱字符（拒绝 `KEY: value` 冒号语法、`$` 变量展开、`#` 行内注释截断等易产生解析分歧的写法）。校验通过后脚本会把解析出的确定键值写入权限 `0600` 的**临时 JSON 快照**再传给 `cf deploy --secrets-file`（`cf` 解析 JSON 不读取 shell `process.env`，因此终端里已 export 的同名环境变量绝不会覆盖你文件里的收件人地址；子进程退出后脚本无论成败都会删除该快照）：
 ```sh
 # 首次部署示例（secrets-first-deploy.json 权限设为 0600，切勿提交）：
 chmod 600 data/secrets-first-deploy.json
@@ -250,7 +251,7 @@ pnpm run cloudflare pitr-bookmark # 生产应返回非零真实书签（本地�
 
 项目仅支持 Cloudflare Workers。仓库已迁移到 Cloudflare 官方 `cf` CLI 与声明式配置 `cloudflare.config.ts`（配合 `@cloudflare/vite-plugin` 生成标准 Build Output），不再依赖 `wrangler`，并遵循 Cloudflare 官方配置最佳实践：
 
-- **普通变量与域名单一事实来源（入库）**：只有 6 个部署参数留在 `cloudflare.config.ts` 的 `runtimeVars`（`CONTROL_PUBLIC_URL`、`ACCESS_AUD`、`ACCESS_ADMIN_AUD`、`LLM_MODEL`、`LLM_MAX_ATTEMPTS`、`AI_GATEWAY_ID`），连同 `domains`（`rngdle.moeblue.top`）、`workersDev: false`、`previewUrls: false` 以及 `send_email`（含 `allowedSenderAddresses`）、Cron `triggers`、Durable Object 绑定与声明式 `exports`、`observability`、`limits` 全部声明在代码中并随部署同步。不使用 `keep_vars` 或 `unsafe` 元数据，下次 `cf deploy` 会把已从 `runtimeVars` 移除的旧 `plain_text` 变量从线上 Worker 删除。
+- **普通变量与域名单一事实来源**。6 个固定部署参数留在 `cloudflare.config.ts` 的 `runtimeVars`（`CONTROL_PUBLIC_URL`、`ACCESS_AUD`、`ACCESS_ADMIN_AUD`、`LLM_MODEL`、`LLM_MAX_ATTEMPTS`、`AI_GATEWAY_ID`）。构建环境提供 `BOT_GATEWAY_URL` 时将它加入 `runtimeVars`。这些变量连同 `domains`（`rngdle.moeblue.top`）、`workersDev: false`、`previewUrls: false` 以及 `send_email`（含 `allowedSenderAddresses`）、Cron `triggers`、Durable Object 绑定与声明式 `exports`、`observability`、`limits` 全部声明在代码中并随部署同步。不使用 `keep_vars` 或 `unsafe` 元数据，下次 `cf deploy` 会把已从 `runtimeVars` 移除的旧 `plain_text` 变量从线上 Worker 删除。
 - **10 个运行参数存 DO 并支持 Control 实时修改**：`POEM_ENABLED`、`POEM_RETRY_MINUTES`、`LLM_THINKING`、`LLM_MAX_TOKENS`、`RETRY_MINUTES`、`EMAIL_RETRY_MINUTES`、`RETURN_LIKES_ENABLED`、`RETURN_LIKES_POLL_MINUTES`、`RETURN_LIKES_MAX_PER_DAY`、`RETURN_LIKES_LOOKBACK_DAYS` 不再作为 Worker `plain_text` 绑定存在，其值通过 Control 的 `Settings` 页面读写，保存在 Durable Object SQLite 的 `settings_overrides` 键中（接口为 `GET /api/settings` 与 `PATCH /api/settings`，受 Access 登录会话保护，写请求额外校验 Origin 与 CSRF Token）。优先级为 **DO `settings_overrides` 覆盖值 > `env` 变量（如本地 `.dev.vars`）> `src/config.js` 内置默认值**；DO 覆盖在每次正常部署后保持不变。保存时服务端会先完整校验（未知字段含传 `null` 的未知键一律 400、越界值、错误类型整批拒绝）再落库，并在同一事务中协调当前 UTC 日期的未完成任务阶段/重试时间后重算回赞 Alarm 并向当日 `DailyWorkflow` 实例发送 `wake` 唤醒事件（工作流重试时间通过 `readWorkflowState` 的 `timeoutMs` 反馈给 Workflow，不再写入 DO Alarm）：当天关闭诗歌会把尚未进入邮件阶段的 `poem_pending` 推进到 `email_pending` 并保证截止时间不跨 UTC 午夜；已进入 `email_pending` 的当天任务不会因重新开启诗歌而退回模型生成阶段（避免模型失败阻塞邮件投递，开关对后续阶段/次日生效）。在 Settings 页将某字段重置（传 `null`）即可删除该项覆盖。Settings 落库与当天状态协调在同一个 `transactionSync` 中完成，保存操作不进入外部副作用串行队列；已进入 `delivery_unknown` 的日期不会被 Settings 协调改回自动重发。
 - **Secrets 用 `bindings.secret()` 声明、值不入库**：三个必填 Secret `RNGDLE_EMAIL`、`MAIL_FROM`、`MAIL_TO` 在 `cloudflare.config.ts` 中以 `bindings.secret()` 声明，构建产物 `worker.config.json` 中对应为 `{"type": "secret"}` 占位（不包含任何值）。`cf deploy` 会把它们转成 `secrets.required`：对**已存在**的 Worker，未通过 `--secrets-file` 提供的必填 Secret 自动写成 `{ type: "inherit" }` 继承线上当前值（因此正常 `pnpm run deploy` 不会覆盖或删除任何线上 Secret）；可选的 `INBOUND_AUTH_TO` / `INBOUND_AUTH_FROM` 不在 `secret()` 声明中，但 `cf deploy` 默认 `keepSecrets: true` 会保留它们（也可用 `cf workers secrets update <NAME> --worker rngdle-automation` 或 `mise run cloudflare secrets` 单独管理）。**绝不使用 `keep_vars` 或 `unsafe`**。
 - **本地开发隔离**：本地开发将 `.dev.vars.example` 复制为 `.dev.vars`（不提交）。`cloudflare.config.ts` 只在 `!isPreview && mode === "development" && NODE_ENV !== "production"`（即 `astro dev`）时把 `.dev.vars` 合并为本地 `text` 绑定，方便用本地 URL 或开关调试（因此**绝不能用 `.dev.vars` 跑 `cf build` 或 `cf deploy`**）；`astro build`、`cf build`、`cf deploy` 和预览都使用 `runtimeVars` 的入库值与 `bindings.secret()` 占位，不会把本地 `.dev.vars` 烧进部署产物。`astro.config.mjs` 的 `remoteBindings` 也只在 `astro dev` 开启：构建预渲染、preview 测试与 `cf build` 完全不连接远端 Workers AI、不要求 Cloudflare 凭证。仓库根目录遗留的 `.env` 不参与 Worker 绑定加载。
@@ -270,6 +271,8 @@ pnpm run cloudflare pitr-bookmark # 生产应返回非零真实书签（本地�
 | `MAIL_FROM` | `bindings.secret()` | 必填 | Cloudflare Email Sending 已 onboard 域名下的发件地址 |
 | `MAIL_TO` | `bindings.secret()` | 必填 | 结果邮件收件人，可用逗号分隔多个地址 |
 | `INBOUND_AUTH_TO`、`INBOUND_AUTH_FROM` | Secret | 可选 | Cloudflare Email Routing 自动接收转发 magic-link 的收/发件白名单地址（`FROM` 默认为 `RNGDLE_EMAIL`） |
+| `BOT_GATEWAY_URL` | 构建环境变量 → var | 可选 | Bot Gateway 的 HTTPS 源站，例如 `https://bot.example.com` |
+| `BOT_GATEWAY_SIGNING_SECRET`、`BOT_GATEWAY_API_TOKEN` | Secret | 可选 | Bot Gateway 签发的入站签名密钥和出站令牌 |
 | `RETRY_MINUTES`、`EMAIL_RETRY_MINUTES` | DO（Settings 页） | `10` / `1`（分钟） | RNGdle / 邮件重试间隔（范围 1–180 / 1–60 分钟） |
 | `POEM_ENABLED`、`POEM_RETRY_MINUTES` | DO（Settings 页） | `true` / `10`（分钟） | 诗歌开关与重试间隔（重试范围 5–180 分钟） |
 | `LLM_THINKING`、`LLM_MAX_TOKENS` | DO（Settings 页） | `max` / `16384` | 推理档位（`none`/`low`/`high`/`max`）与单次最大输出 token（2048–16384） |
@@ -280,6 +283,15 @@ pnpm run cloudflare pitr-bookmark # 生产应返回非零真实书签（本地�
 作诗使用 `cloudflare.config.ts` 中名为 `AI` 的 Workers AI 绑定（`bindings.ai()`），直接以 Worker 身份调用 Cloudflare 托管模型，不走外部 OpenAI 兼容 HTTP 接口，因此不需要 `LLM_API_KEY` 或 `LLM_ENDPOINT`（这两类旧环境变量即使存在也会被忽略，不会进入运行配置）。模型通过流式调用（只拼接 `delta.content` 正文、忽略推理 token）并设置 **120 秒请求超时**，避免高推理档位（`max`）长思考撞 60 秒网关无响应超时。本地开发默认 `.dev.vars` 中 `POEM_ENABLED=false`；若本地开启 `POEM_ENABLED=true`，`astro dev` 会通过 `dev: { remote: true }` 调用远端 Workers AI 进行推理（受本机 `cf auth login` 凭证与账号配额约束），而构建产物和预览测试不会携带本地变量。模型输出强制使用 `json_schema`（`strict: true`），并继续使用本地词块/变体匹配与独立上下文审稿双重校验。
 
 本地使用 `mise run cloudflare init <url>` 从 `.dev.vars` 和本地默认值生成 `data/cloudflare-config.json`、`data/cloudflare-secrets.json` 以及记录 origin 的 `data/cloudflare-admin.json`；`mise run cloudflare secrets` 不传参数时读取默认的 `data/cloudflare-config.json` 并合并本地 `.dev.vars` 敏感字段（`RNGDLE_EMAIL`、`MAIL_FROM`、`MAIL_TO`、`INBOUND_AUTH_TO`、`INBOUND_AUTH_FROM`）；**显式传入配置或备份文件（如 `mise run cloudflare secrets backups/workers.json`）时严格以该文件内容为准，绝不使用本地 `.dev.vars` 覆盖收件人/发件人邮箱**（如确需合并本地覆盖，须显式传 `--merge-local-vars`）。随后通过 `cf workers secrets bulk-edit` 只上传其中的 Secret（普通变量和未包含的其他 Secret 保持不变）。日常修改单个 Secret 推荐直接用 `cf workers secrets update <NAME> --worker rngdle-automation`；修改 6 个部署变量请编辑 `cloudflare.config.ts` 后重新部署，其余 10 个运行参数直接在 Control `Settings` 页面修改。
+
+### Bot 私聊日报
+
+1. 在 [Bot Gateway](https://github.com/Insouciant21/bot-gateway/blob/main/docs/protocol-v1.md) 创建 `rngdle` Worker，回调地址填写 `https://<控制台域名>/api/bot/gateway`。为该路径单独配置 Cloudflare Access Bypass。该入口仅接收通过 Protocol v1 HMAC 验签的 POST。
+2. 在 Workers Builds 设置 `BOT_GATEWAY_URL`，本地手动构建时从 shell 提供同名变量。将网关提供的 `signingSecret` 和 `apiToken` 分别存为生产 Worker 的 `BOT_GATEWAY_SIGNING_SECRET` 和 `BOT_GATEWAY_API_TOKEN`。三项齐备后显示绑定入口。
+3. 在网关点「探测 / 同步」以加载指令。为选中的 Bot 配置 Grant，使用 `commands` 模式、`/rngdle` 前缀、仅允许 `c2c`，并开启 `allowProactive`、将 `c2c` 加入 `proactiveScenes`。QQ 投递同时受好友关系与用户接收设置约束。
+4. 在 Control → Settings → Bot notifications 生成一次性绑定码，私聊 Bot 发送 `/rngdle bind <绑定码>`。绑定码 10 分钟内有效，最多可绑定 20 个私聊。需要取消时，发 `/rngdle unbind` 或在 Settings 中解除绑定。
+
+每个私聊从绑定后的下一次 roll 开始接收当前 RNGdle 账号的日报。roll 与可选诗歌落库后即检查推送，邮件发送成功与否独立处理。每小时第 5 分钟的看门狗补查当日结果，只有网关明确返回尚未发送、可重试时才按原幂等键重试。订阅和发送记录存于独立的 `bot-notifications` DO 实例，主实例 PITR 不会回滚这些记录。暂停自动化或 PITR 保护生效期间跳过推送。
 
 ### Observability、AI Gateway 与失败告警 Monitor
 

@@ -3,12 +3,14 @@ import { handle } from "@astrojs/cloudflare/handler";
 import { AutomationService } from "./cloud/service.js";
 import { AccessAuthError, assertBrowserCsrf, buildInternalRequest, verifyAccessRequest } from "./access-auth.js";
 import { runDailyWorkflowLoop } from "./cloud/workflow-loop.js";
-import { ensureDailyWorkflowForDate, handleScheduledCron, wakeDailyWorkflow } from "./cloud/workflow-scheduler.js";
+import { ensureDailyWorkflowForDate, handleScheduledCron, wakeDailyWorkflow, WATCHDOG_CRON } from "./cloud/workflow-scheduler.js";
 import { PITR_GUARD_DO_KEY, PITR_GUARD_NAME, PitCoordinator, createGuardDoBackend } from "./cloud/pitr.js";
 import {
   BOT_GATEWAY_PATH, BOT_NOTIFICATIONS_NAME, BOT_SETTINGS_PATH, MAX_BOT_EVENT_BYTES,
   BotNotifications, botGatewayConfig, handleBotGateway,
 } from "./cloud/bot-notifications.js";
+import { log } from "./logger.js";
+import { utcDate } from "./schedule.js";
 
 const MAX_EMAIL_BYTES = 2 * 1024 * 1024;
 const privateJson = (value, status = 200) => Response.json(value, {
@@ -39,6 +41,15 @@ function authErrorResponse(error) {
 
 function botStub(env) {
   return env.AUTOMATION.getByName(BOT_NOTIFICATIONS_NAME);
+}
+
+async function pushBotResult(env, date) {
+  if (!botGatewayConfig(env)) return;
+  try {
+    await botStub(env).botPublish(date);
+  } catch {
+    log("error", "Bot notification check failed", { date });
+  }
 }
 
 async function botSettings(request, pathname, env) {
@@ -172,11 +183,20 @@ export class Automation extends DurableObject {
   rpcSettings() { return this.#forPrimary((s) => s.rpcSettings()); }
   rpcLogs(options) { return this.#forPrimary((s) => s.rpcLogs(options)); }
   readWorkflowState(date) { return this.#forPrimary((s) => s.readWorkflowState(date)); }
-  runWorkflowStageStep(date, stage, attemptKey) { return this.#forPrimary((s) => s.runWorkflowStageStep(date, stage, attemptKey)); }
+  runWorkflowStageStep(date, stage, attemptKey) {
+    return this.#forPrimary(async (s) => {
+      const plan = await s.runWorkflowStageStep(date, stage, attemptKey);
+      if (plan.stage === "email" && botGatewayConfig(this.env)) {
+        this.ctx.waitUntil(pushBotResult(this.env, date));
+      }
+      return plan;
+    });
+  }
   tickReturnLikes() { return this.#forPrimary((s) => s.tickReturnLikes()); }
   workflowWatchdogSnapshot(date) { return this.#forPrimary((s) => s.workflowWatchdogSnapshot(date)); }
   ensureLikesAlarm() { return this.#forPrimary((s) => s.ensureLikesAlarm()); }
   pitrGuardActive() { return this.#forPrimary((s) => s.pitrGuardActive()); }
+  rpcBotReport(date) { return this.#forPrimary((s) => s.rpcBotReport(date)); }
 
   #botStore() {
     if (!this.#notifications) throw new Error("Notification RPC requires the bot-notifications instance");
@@ -186,6 +206,12 @@ export class Automation extends DurableObject {
   botIssueCode() { return this.#botStore().issueCode(); }
   botRevoke(id) { this.#botStore().revoke(id); }
   botCommand(message) { return this.#botStore().command(message); }
+  botPublish(date) {
+    const store = this.#botStore();
+    const config = botGatewayConfig(this.env);
+    if (!config) return;
+    return store.publish(config, date, () => this.env.AUTOMATION.getByName("primary").rpcBotReport(date));
+  }
 }
 
 export default {
@@ -249,6 +275,9 @@ export default {
 
   async scheduled(controller, env, ctx) {
     ctx.waitUntil(handleScheduledCron(controller?.cron, env, new Date()));
+    if (controller?.cron === WATCHDOG_CRON && botGatewayConfig(env)) {
+      ctx.waitUntil(pushBotResult(env, utcDate(new Date())));
+    }
   },
 
   async email(message, env, _ctx) {

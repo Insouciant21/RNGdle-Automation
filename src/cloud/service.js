@@ -15,6 +15,7 @@ import { defaultDayRecord, determineWorkflowStage, notifyAuthenticationRequired,
 import { createReturnLikeState, isReturnLikeState, processReturnLikes } from "../rngdle-likes.js";
 import { parseInboundAuthEmail } from "../inbound-auth.js";
 import { PitError, parseRestoreRequest } from "./pitr.js";
+import { botReportText } from "./bot-notifications.js";
 import {
   SETTINGS_STORAGE_KEY,
   sanitizeStoredOverrides,
@@ -334,6 +335,17 @@ export class AutomationService {
 
   async rpcStatus() {
     return this.status();
+  }
+
+  async rpcBotReport(date) {
+    if (utcDate(this.now()) !== date || (await this.guardSnapshot()).blocked || (await this.meta()).paused) return null;
+    const day = await this.day(date);
+    // The roll and optional poem are persisted when the email stage becomes
+    // eligible. Bot delivery is independent of the result of sending email.
+    if (!day?.result || !["email_pending", "success", "delivery_unknown"].includes(day.status)) return null;
+    const rolledAt = Date.parse(day.rolledAt);
+    if (!Number.isFinite(rolledAt)) return null;
+    return { rolledAt, text: botReportText(date, day.result) };
   }
 
   async readWorkflowState(date) {

@@ -815,6 +815,7 @@ function setup() {
   }
 
   setupSettings();
+  setupBotNotifications();
 
   // Overview owns the full 3s overview poller. Logs only polls logs when auto-refresh is enabled.
   if (byId("view-overview")) {
@@ -962,6 +963,75 @@ function setupSettings() {
     }
     await savePatch(patch);
   });
+}
+
+function setupBotNotifications() {
+  const panel = byId("bot-settings");
+  if (!panel || panel.dataset.bound === "true") return;
+  panel.dataset.bound = "true";
+  const path = "/api/bot/notifications";
+  const feedback = byId("bot-feedback");
+  const command = byId("bot-command");
+  const copy = byId("bot-copy");
+  const generate = byId("bot-generate");
+  const refresh = byId("bot-refresh");
+
+  const perform = async (button, operation) => {
+    button.disabled = true;
+    feedback.className = "feedback";
+    try {
+      await operation();
+    } catch (error) {
+      feedback.className = "feedback error";
+      feedback.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
+
+  const load = async () => {
+    const data = await request(path);
+    panel.hidden = !data.enabled;
+    if (!data.enabled) return;
+    const bindings = byId("bot-bindings");
+    bindings.replaceChildren();
+    for (const binding of data.bindings) {
+      const row = document.createElement("div");
+      row.className = "settings-row";
+      const label = document.createElement("span");
+      const platform = binding.platform === "qq" ? "QQ" : "Telegram";
+      const delivery = binding.delivery;
+      const statuses = { sent: "sent", retry: "retry pending", rejected: "rejected", unknown: "unconfirmed" };
+      label.textContent = `${platform} · ${binding.botId} · …${binding.target}` +
+        (delivery ? ` · ${delivery.date} ${statuses[delivery.status]}` : "");
+      const revoke = document.createElement("button");
+      revoke.type = "button";
+      revoke.className = "button quiet";
+      revoke.textContent = "Unbind";
+      revoke.addEventListener("click", () => perform(revoke, async () => {
+        await request(`${path}/${binding.id}`, { method: "DELETE" });
+        await load();
+        feedback.textContent = "Private chat unbound.";
+      }));
+      row.append(label, revoke);
+      bindings.append(row);
+    }
+  };
+
+  generate.addEventListener("click", () => perform(generate, async () => {
+    feedback.textContent = "Generating binding code…";
+    const { code } = await request(path, { method: "POST" });
+    command.textContent = `/rngdle bind ${code}`;
+    command.hidden = false;
+    copy.hidden = false;
+    feedback.textContent = "Send this command in a private chat with the bot within 10 minutes.";
+  }));
+  copy.addEventListener("click", () => perform(copy, async () => {
+    await navigator.clipboard.writeText(command.textContent);
+    feedback.textContent = "Command copied. Paste it in the bot’s private chat.";
+  }));
+  refresh.addEventListener("click", () => perform(refresh, load));
+  void perform(refresh, load);
 }
 
 // Fires on the initial load and after every ClientRouter navigation.
