@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import test from "node:test";
-import { BotNotifications, botGatewayConfig, handleBotGateway } from "../src/cloud/bot-notifications.js";
+import { BotNotifications, botGatewayConfig, buildBotReport, handleBotGateway } from "../src/cloud/bot-notifications.js";
 import { AutomationService } from "../src/cloud/service.js";
 import { MemoryStorage } from "./helpers/cloud-fixture.js";
 
@@ -164,15 +164,164 @@ test("primary exposes today's completed roll and optional poem independently of 
     pit: { snapshot: async () => ({ blocked }) },
   });
   await service.storage.put("meta", { paused: false });
-  const day = { result: { number: 42, rarity: "epic", earnedEp: 34_567, totalEp: 45_678, poem: "a poem" }, rolledAt: new Date(now).toISOString() };
+  const day = {
+    result: {
+      number: 42,
+      rarity: "epic",
+      earnedEp: 34_567,
+      totalEp: 45_678,
+      poem: "a poem",
+      badges: [{ label: "Prime", emoji: "✨", score: 1_000, isNew: true, isScoring: true }],
+    },
+    rolledAt: new Date(now).toISOString(),
+  };
   await service.storage.mutateDay(date, () => ({ next: { ...day, status: "poem_pending" } }));
   assert.equal(await service.rpcBotReport(date), null);
+  // Waiting for email stage's achievements check before publishing email_pending.
   await service.storage.mutateDay(date, () => ({ next: { ...day, status: "email_pending" } }));
-  assert.match((await service.rpcBotReport(date)).text, /42 · Epic · \+34567 EP[\s\S]*a poem/);
+  assert.equal(await service.rpcBotReport(date), null);
+  await service.storage.mutateDay(date, () => ({
+    next: {
+      ...day,
+      status: "email_pending",
+      achievementsCheckedAt: new Date(now).toISOString(),
+      achievements: {
+        profileUrl: "https://www.rngdle.com/u/player#achievements",
+        newlyUnlocked: [{ name: "First Epic" }],
+        poetry: { total: 10, currentRun: 3, bestRun: 7 },
+      },
+    },
+  }));
+  const reportPayload = await service.rpcBotReport(date);
+  assert.match(reportPayload.text, /42 · Epic · \+34,567 EP[\s\S]*a poem/);
+  assert.equal(reportPayload.messages.qq.format, "markdown");
+  assert.match(reportPayload.messages.qq.text, /\*\*42\*\* · 🟣 \*\*Epic\*\*[\s\S]*First Epic/);
+  assert.equal(reportPayload.messages.telegram.extraBody.parse_mode, "HTML");
+  assert.match(reportPayload.messages.telegram.text, /<code>42<\/code>[\s\S]*成就墙/);
+  // Terminal status still publishes even if achievementsCheckedAt is absent.
+  await service.storage.mutateDay(date, () => ({ next: { ...day, status: "success" } }));
+  assert.ok(await service.rpcBotReport(date));
   assert.equal(await service.rpcBotReport("2026-12-29"), null);
   blocked = true;
   assert.equal(await service.rpcBotReport(date), null);
   blocked = false;
   await service.storage.put("meta", { paused: true });
   assert.equal(await service.rpcBotReport(date), null);
+});
+
+test("buildBotReport formats QQ Markdown and Telegram HTML safely with escaping and badge limits", () => {
+  const badges = Array.from({ length: 7 }, (_, index) => ({
+    label: index === 0 ? "Badge <A> & *B* [x]" : `Badge ${index + 1}`,
+    emoji: "✨",
+    score: (7 - index) * 1000,
+    isNew: index === 0,
+    isScoring: index !== 6,
+  }));
+  const built = buildBotReport(date, {
+    number: 988730,
+    rarity: "rare",
+    earnedEp: 15_871,
+    totalEp: 3_124_674,
+    poem: "line *one* <tag>\nline _two_ & more",
+    badges,
+  }, {
+    achievements: {
+      profileUrl: "https://evil.example/phish",
+      newlyUnlocked: [{ name: "Star <1> *x*" }],
+      poetry: { total: 104, currentRun: 4, bestRun: 98 },
+    },
+  });
+
+  // QQ native Markdown: top 5 badges + rest summary (excluding non-scoring badge from EP sum), no URLs, escaped syntax.
+  assert.equal(built.messages.qq.format, "markdown");
+  assert.match(built.messages.qq.text, /^### 🎲 RNGdle 日报 · 2026-12-30 UTC/m);
+  assert.match(built.messages.qq.text, /\*\*Badge \\<A\\> & \\\*B\\\* \\\[x\\\]\*\* `NEW` · \+7,000 EP/);
+  assert.match(built.messages.qq.text, /其余 2 枚徽章（计分 \+2,000 EP）/);
+  assert.match(built.messages.qq.text, /> \*line \\\*one\\\* \\<tag\\>\*\n> \*line \\_two\\_ & more\*/);
+  assert.match(built.messages.qq.text, /写诗 \*\*104\*\* 篇 · 连续 \*\*4\*\* 天（最高 98 天）/);
+  assert.doesNotMatch(built.messages.qq.text, /https?:\/\//);
+
+  // Telegram HTML: expandable blockquote for >3 badges, escaped HTML, rejects untrusted profileUrl.
+  assert.deepEqual(built.messages.telegram.extraBody, {
+    parse_mode: "HTML",
+    link_preview_options: { is_disabled: true },
+  });
+  assert.match(built.messages.telegram.text, /<blockquote expandable>[\s\S]*Badge &lt;A&gt; &amp; \*B\* \[x\][\s\S]*Badge 7[\s\S]*\(不计分\)[\s\S]*<\/blockquote>/);
+  assert.match(built.messages.telegram.text, /<blockquote><i>line \*one\* &lt;tag&gt;\nline _two_ &amp; more<\/i><\/blockquote>/);
+  assert.match(built.messages.telegram.text, /<a href="https:\/\/www\.rngdle\.com">打开 RNGdle<\/a>/);
+  assert.doesNotMatch(built.messages.telegram.text, /evil\.example/);
+});
+
+test("publish sends platform-specific rich messages and falls back to plain text on QQ Markdown rejection", async () => {
+  let clock = now;
+  const qqRecipient = { id: "b".repeat(64), platform: "qq", botId: "qq-main", targetId: "openid-1", senderId: "openid-1" };
+  const richReport = {
+    rolledAt: now + 1000,
+    ...buildBotReport(date, { number: 123456, rarity: "rare", earnedEp: 10_000, totalEp: 50_000, poem: "hello" }),
+  };
+  const calls = [];
+  const service = new BotNotifications(new MemoryStorage(), {
+    now: () => clock,
+    fetcher: async (url, request) => {
+      calls.push({ url, headers: request.headers, body: JSON.parse(request.body) });
+      // 1st call: QQ markdown rejected -> triggers plain fallback (2nd call) which asks for retry -> 3rd call succeeds on retry.
+      if (url.includes("/qq-main/")) {
+        if (calls.filter((c) => c.url.includes("/qq-main/")).length === 1) {
+          return Response.json({ ok: false, code: "DELIVERY_REJECTED", deliveryState: "rejected", retryable: false }, { status: 422 });
+        }
+        if (calls.filter((c) => c.url.includes("/qq-main/")).length === 2) {
+          return Response.json({ code: "DELIVERY_RETRYABLE", deliveryState: "rejected", retryable: true, retryAfter: 60 }, { status: 503 });
+        }
+      }
+      return Response.json({ ok: true, messageId: "ok" });
+    },
+  });
+  link(service, recipient);
+  link(service, qqRecipient);
+  await service.publish(config, date, async () => richReport);
+
+  // Telegram received HTML rich text once.
+  const tgCalls = calls.filter((c) => c.url.includes("/tg/"));
+  assert.equal(tgCalls.length, 1);
+  assert.equal(tgCalls[0].body.message.extraBody.parse_mode, "HTML");
+
+  // QQ tried markdown first, fell back to plain text with :plain key, got retryable 503.
+  const qqCalls = calls.filter((c) => c.url.includes("/qq-main/"));
+  assert.equal(qqCalls.length, 2);
+  assert.equal(qqCalls[0].body.message.format, "markdown");
+  assert.equal(qqCalls[0].headers["Idempotency-Key"], `rngdle:${date}:${qqRecipient.id}`);
+  assert.equal(qqCalls[1].body.message.format, undefined);
+  assert.equal(qqCalls[1].body.message.text, richReport.text);
+  assert.equal(qqCalls[1].headers["Idempotency-Key"], `rngdle:${date}:${qqRecipient.id}:plain`);
+
+  // Retry after 60s stays on plain text with the exact same :plain Idempotency-Key.
+  clock += 60_000;
+  await service.publish(config, date, async () => richReport);
+  const qqRetry = calls.filter((c) => c.url.includes("/qq-main/"));
+  assert.equal(qqRetry.length, 3);
+  assert.equal(qqRetry[2].headers["Idempotency-Key"], qqRetry[1].headers["Idempotency-Key"]);
+  assert.deepEqual(qqRetry[2].body, qqRetry[1].body);
+  assert.equal(service.bindings().find((b) => b.id === qqRecipient.id).delivery.status, "sent");
+});
+
+test("publish does not fall back to plain text when QQ refuses recipient or quota", async () => {
+  const qqRecipient = { id: "c".repeat(64), platform: "qq", botId: "qq-main", targetId: "openid-2", senderId: "openid-2" };
+  const richReport = {
+    rolledAt: now + 1000,
+    ...buildBotReport(date, { number: 777, rarity: "common", earnedEp: 2000, totalEp: 9000 }),
+  };
+  let attempts = 0;
+  const service = new BotNotifications(new MemoryStorage(), {
+    now: () => now,
+    fetcher: async () => {
+      attempts++;
+      return Response.json({
+        ok: false, code: "DELIVERY_REJECTED", deliveryState: "rejected", retryable: false, platformCode: 40054013,
+      }, { status: 422 });
+    },
+  });
+  link(service, qqRecipient);
+  await service.publish(config, date, async () => richReport);
+  assert.equal(attempts, 1);
+  assert.equal(service.bindings()[0].delivery.status, "rejected");
 });

@@ -291,7 +291,7 @@ pnpm run cloudflare pitr-bookmark # 生产应返回非零真实书签（本地�
 3. 在网关点「探测 / 同步」以加载指令。为选中的 Bot 配置 Grant，使用 `commands` 模式、`/rngdle` 前缀、仅允许 `c2c`，并开启 `allowProactive`、将 `c2c` 加入 `proactiveScenes`。QQ 投递同时受好友关系与用户接收设置约束。
 4. 在 Control → Settings → Bot notifications 生成一次性绑定码，私聊 Bot 发送 `/rngdle bind <绑定码>`。绑定码 10 分钟内有效，最多可绑定 20 个私聊。需要取消时，发 `/rngdle unbind` 或在 Settings 中解除绑定。
 
-每个私聊从绑定后的下一次 roll 开始接收当前 RNGdle 账号的日报。roll 与可选诗歌落库后即检查推送，邮件发送成功与否独立处理。每小时第 5 分钟的看门狗补查当日结果，只有网关明确返回尚未发送、可重试时才按原幂等键重试。订阅和发送记录存于独立的 `bot-notifications` DO 实例，主实例 PITR 不会回滚这些记录。暂停自动化或 PITR 保护生效期间跳过推送。
+每个私聊从绑定后的下一次 roll 开始接收当前 RNGdle 账号的日报。roll、可选诗歌与成就快照检查落库后即检查推送，邮件发送成功与否独立处理。QQ 发送原生 Markdown（含稀有度、EP、诗歌引用、前 5 枚徽章及汇总、写诗/成就进度；若平台因 Markdown 语法或策略明确拒收则自动换幂等键降级纯文本发送一次），Telegram 发送 HTML 富文本（含可折叠完整徽章明细与 RNGdle/成就墙链接）。每小时第 5 分钟的看门狗补查当日结果，只有网关明确返回尚未发送、可重试时才按原幂等键重试。订阅和发送记录存于独立的 `bot-notifications` DO 实例，主实例 PITR 不会回滚这些记录。暂停自动化或 PITR 保护生效期间跳过推送。
 
 ### Observability、AI Gateway 与失败告警 Monitor
 
