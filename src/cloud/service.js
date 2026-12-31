@@ -337,12 +337,21 @@ export class AutomationService {
   async rpcAppendLogs(entries) {
     if (!Array.isArray(entries) || entries.length === 0) return { saved: 0 };
     if ((await this.guardSnapshot()).blocked) return { saved: 0 };
-    const clean = entries.slice(0, 100).filter((entry) => entry && typeof entry === "object").map((entry) => ({
-      timestamp: typeof entry.timestamp === "string" ? entry.timestamp.slice(0, 40) : new Date(this.now()).toISOString(),
-      level: ["info", "warn", "error"].includes(entry.level) ? entry.level : "info",
-      message: String(entry.message ?? "").slice(0, 300),
-      fields: entry.fields && typeof entry.fields === "object" && !Array.isArray(entry.fields) ? entry.fields : {},
-    }));
+    const clean = entries.slice(0, 100).filter((entry) => entry && typeof entry === "object").map((entry) => {
+      const fields = {};
+      if (entry.fields && typeof entry.fields === "object" && !Array.isArray(entry.fields)) {
+        for (const [key, value] of Object.entries(entry.fields).slice(0, 20)) {
+          if (typeof value === "string") fields[key] = value.slice(0, 200);
+          else if (value === null || typeof value === "number" || typeof value === "boolean") fields[key] = value;
+        }
+      }
+      return {
+        timestamp: typeof entry.timestamp === "string" ? entry.timestamp.slice(0, 40) : new Date(this.now()).toISOString(),
+        level: ["info", "warn", "error"].includes(entry.level) ? entry.level : "info",
+        message: String(entry.message ?? "").slice(0, 300),
+        fields,
+      };
+    });
     if (!clean.length) return { saved: 0 };
     await this.storage.appendLogs(clean);
     return { saved: clean.length };

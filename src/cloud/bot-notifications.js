@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { errorSummary, log } from "../logger.js";
+import { alertErrorSummary, log } from "../logger.js";
 import { cardRarity, normalizeRarity, rarityLabel } from "../rarity.js";
 import { isRngdleUrl } from "../rngdle-http.js";
 import { utcDate } from "../schedule.js";
@@ -370,7 +370,9 @@ async function postResult(config, recipient, date, message, keySuffix, fetcher, 
     };
     new Request(url, init);
   } catch (error) {
-    return { status: "failed", error: errorSummary(error, 200) };
+    // Header-validation errors can quote the full Authorization value (including
+    // apiToken). Never persist raw error.message here — use safe classification only.
+    return { status: "failed", error: `Local request preparation failed (${alertErrorSummary(error)})` };
   }
 
   const controller = new AbortController();
@@ -400,7 +402,7 @@ async function postResult(config, recipient, date, message, keySuffix, fetcher, 
     return { status: "rejected", httpStatus: response.status };
   } catch (error) {
     // Once dispatched, a disconnected request can still have reached the platform.
-    return { status: "unknown", error: errorSummary(error, 200) };
+    return { status: "unknown", error: alertErrorSummary(error) };
   } finally {
     clearTimeout(timer);
   }
@@ -505,7 +507,7 @@ export class BotNotifications {
       try {
         report = await readReport();
       } catch (error) {
-        await emit("error", "Bot Gateway report preparation failed", { date, error: errorSummary(error, 200) });
+        await emit("error", "Bot Gateway report preparation failed", { date, error: alertErrorSummary(error) });
         break;
       }
       if (!report || utcDate(new Date(this.now())) !== date) return null;

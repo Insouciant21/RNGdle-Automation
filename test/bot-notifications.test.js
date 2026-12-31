@@ -486,7 +486,7 @@ test("bot delivery distinguishes pre-send failures, unknown transport failures, 
   await netFail.publish(config, date, readReport);
   assert.equal(netFail.bindings()[0].delivery.status, "unknown");
   const unknownLog = warnSpy.mock.calls.find((c) => c.arguments[0]?.message === "Bot Gateway daily result delivery was not confirmed");
-  assert.equal(unknownLog.arguments[0].fields.error, "fetch failed");
+  assert.equal(unknownLog.arguments[0].fields.error, "TypeError: unclassified error");
 
   // 3. Success logs an info entry so operators can see confirmed deliveries in Control Logs.
   const okBot = new BotNotifications(new MemoryStorage(), {
@@ -499,6 +499,30 @@ test("bot delivery distinguishes pre-send failures, unknown transport failures, 
   assert.ok(progressCalls >= 1);
   const sentLog = infoSpy.mock.calls.find((c) => c.arguments[0]?.message === "Bot Gateway daily report sent");
   assert.equal(sentLog.arguments[0].fields.platform, "telegram");
+});
+
+test("credential-bearing request errors never leak token fragments into KV or persisted logs", async (t) => {
+  const errSpy = t.mock.method(console, "error");
+  t.mock.method(console, "warn");
+  const secretPrefix = "SENTINEL_BOT_API_TOKEN_9f8e7d6c";
+  const storage = new MemoryStorage();
+  const service = new BotNotifications(storage, {
+    now: () => now,
+    fetcher: async () => { throw new Error("fetcher must not be called"); },
+  });
+  link(service);
+  // NUL byte in token triggers undici Header validation which quotes full value.
+  for (const badToken of [`${secretPrefix}\u0000suffix`, `${secretPrefix}\nsuffix`]) {
+    storage.kv.delete("daily-delivery");
+    await service.publish({ ...config, apiToken: badToken }, date, readReport);
+  }
+  const persistedKv = JSON.stringify([...storage.data.entries()]);
+  assert.ok(!persistedKv.includes(secretPrefix), "raw KV storage must not contain token fragment");
+  assert.ok(!persistedKv.includes("Bearer "));
+  const consoleArgs = JSON.stringify(errSpy.mock.calls.map((c) => c.arguments));
+  assert.ok(!consoleArgs.includes(secretPrefix), "console.error arguments must not contain token fragment");
+  assert.ok(!consoleArgs.includes("Bearer "));
+  assert.equal(service.bindings()[0].delivery.status, "failed");
 });
 
 test("Bot notification DO mirrors botPublish logs into primary logs and filters level=warn", async () => {
@@ -554,12 +578,15 @@ test("Bot notification DO mirrors botPublish logs into primary logs and filters 
       { level: "info", message: "info line", fields: {} },
       { level: "warn", message: "Bot Gateway warning", fields: { platform: "qq" } },
       { level: "error", message: "err line", fields: {} },
-      { level: "bogus", message: "coerced info", fields: "not-object" },
+      { level: "bogus", message: "coerced info", fields: { ok: "yes", nested: { secret: "drop-me" }, long: "x".repeat(500) } },
     ]);
     assert.deepEqual((await primaryService.rpcLogs({ level: "warn" })).logs.map((l) => l.message), ["Bot Gateway warning"]);
     const allBefore = (await primaryService.rpcLogs({ level: "all" })).logs;
     assert.equal(allBefore.length, 4);
-    assert.equal(allBefore.find((l) => l.message === "coerced info").level, "info");
+    const coerced = allBefore.find((l) => l.message === "coerced info");
+    assert.equal(coerced.level, "info");
+    assert.deepEqual(Object.keys(coerced.fields), ["ok", "long"]);
+    assert.equal(coerced.fields.long.length, 200);
     await assert.rejects(() => primaryService.rpcLogs({ level: "trace" }), /Invalid log level/);
     const { serviceBrowserHeaders } = await import("./helpers/access-fixture.js");
     const warnRes = await primaryService.fetch(new Request("https://control.example.com/api/logs?level=warn", {

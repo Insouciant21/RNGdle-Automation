@@ -10,7 +10,7 @@ import {
   BotNotifications, botGatewayConfig, handleBotGateway,
 } from "./cloud/bot-notifications.js";
 import { EMAIL_NOTIFICATIONS_NAME } from "./cloud/email-notifications.js";
-import { captureLog, log } from "./logger.js";
+import { alertErrorSummary, captureLog, log } from "./logger.js";
 import { utcDate } from "./schedule.js";
 
 const MAX_EMAIL_BYTES = 2 * 1024 * 1024;
@@ -256,7 +256,7 @@ export class Automation extends DurableObject {
         await this.env.AUTOMATION.getByName("primary").rpcAppendLogs(pending);
       } catch (error) {
         flushed -= pending.length;
-        log("warn", "Unable to persist Bot notification logs to primary store", { error: String(error?.message ?? error).slice(0, 200) });
+        log("warn", "Unable to persist Bot notification logs to primary store", { error: alertErrorSummary(error) });
       }
     };
     try {
