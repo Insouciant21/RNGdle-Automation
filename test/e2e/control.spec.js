@@ -580,7 +580,8 @@ test("Overview shows Bot delivery status next to Email and sends a manual Bot re
   await expect(page.locator("#bot-message")).toContainText("Bot reports sent (2 sent)");
   await expect(page.locator("#bot-stat-box")).toContainText("Sent");
   await expect(page.locator("#bot-platform-qq")).toContainText("Sent (1/1)");
-  expect(manualDate).toBe("latest");
+  const shownDate = await page.locator("#result-date").textContent();
+  expect(manualDate).toBe(shownDate);
   await page.screenshot({ path: "test-results/control-bot-overview-desktop.png", fullPage: true });
   await page.setViewportSize({ width: 375, height: 812 });
   await expect(page.locator("#bot-stat-box")).toBeVisible();

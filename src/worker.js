@@ -63,12 +63,14 @@ async function botSettings(request, pathname, env) {
     let payload = {};
     try { payload = await request.json(); } catch { return privateJson({ message: "Invalid JSON body" }, 400); }
     const date = payload?.date;
-    if (date !== undefined && (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date))) {
+    if (date !== undefined && date !== null && (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date))) {
       return privateJson({ message: "Bot date must use YYYY-MM-DD format" }, 400);
     }
-    return botStub(env).botSendNow(date ?? utcDate(new Date())).then((result) => {
+    const targetDate = date || await env.AUTOMATION.getByName("primary").rpcLatestResultDate();
+    if (!targetDate) return privateJson({ message: "No roll result is available to send." }, 404);
+    return botStub(env).botSendNow(targetDate).then((result) => {
       const status = result.state === "busy" ? 409 : result.state === "invalid_date" ? 400 : result.state === "unavailable" ? 409 : 200;
-      return privateJson(result, status);
+      return privateJson({ ...result, date: targetDate }, status);
     });
   }
   const atRoot = pathname === BOT_SETTINGS_PATH;
@@ -222,6 +224,7 @@ export class Automation extends DurableObject {
   ensureLikesAlarm() { return this.#forPrimary((s) => s.ensureLikesAlarm()); }
   pitrGuardActive() { return this.#forPrimary((s) => s.pitrGuardActive()); }
   rpcBotReport(date, options) { return this.#forPrimary((s) => s.rpcBotReport(date, options)); }
+  rpcLatestResultDate() { return this.#forPrimary((s) => s.rpcLatestResultDate()); }
   rpcEmailNotifications(date) { return this.#forPrimary((s) => s.rpcEmailNotifications(date)); }
 
   wakeNotifications(date) {

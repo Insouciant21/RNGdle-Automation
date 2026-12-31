@@ -62,25 +62,25 @@ function botStateFromEntries(entries, { enabled, today, date }) {
   if (statuses.includes("retry")) return "retry";
   if (statuses.includes("failed") || statuses.includes("rejected")) return "failed";
   const sentCount = statuses.filter((status) => status === "sent").length;
-  const noneYet = statuses.every((status) => status === null);
   if (sentCount === statuses.length && statuses.length > 0) return "sent";
   if (sentCount > 0) return "partial";
   if (date !== today) return "not_sent";
   if (!enabled) return "disabled";
-  return noneYet ? "pending" : "pending";
+  return "pending";
 }
 
 function summarizeBotPlatform(entries, platform, context) {
   const list = entries.filter((entry) => entry.platform === platform);
   if (!list.length) return null;
-  const nextAfter = Math.min(
-    ...list.filter((item) => item.entry?.status === "retry" && Number.isFinite(item.entry.after)).map((item) => item.entry.after),
-  );
+  const times = list
+    .map((item) => (item.entry?.status === "retry" ? item.entry.after : null))
+    .filter((t) => Number.isFinite(t) || (typeof t === "string" && Number.isFinite(Date.parse(t))))
+    .map((t) => (typeof t === "number" ? t : Date.parse(t)));
   return {
     state: botStateFromEntries(list, context),
     count: list.length,
     sentCount: list.filter((item) => item.entry?.status === "sent").length,
-    nextRetryAt: Number.isFinite(nextAfter) ? new Date(nextAfter).toISOString() : null,
+    nextRetryAt: times.length ? new Date(Math.min(...times)).toISOString() : null,
   };
 }
 
@@ -90,16 +90,14 @@ function summarizeBotDelivery(date, day, bot, now) {
   if (!day.result || !isCompletedDay(day)) return { state: "no_result", sentCount: 0, totalCount: bot.boundCount, nextRetryAt: null, platforms: {} };
   if (bot.boundCount === 0) return { state: "no_bindings", sentCount: 0, totalCount: 0, nextRetryAt: null, platforms: {} };
   const rolledAt = Date.parse(day.rolledAt ?? "") || 0;
-  const snapshotDateMatch = bot.deliveryDate === date;
-  const recipients = bot.bindings.map((binding) => {
-    const entry = snapshotDateMatch ? binding.delivery : null;
+  const dayEntries = Array.isArray(bot.days[date]) ? bot.days[date] : [];
+  const recipients = bot.bindings.map((binding, idx) => {
+    const rawEntry = dayEntries[idx] ?? null;
+    // Ignore stale entries for chats re-bound after roll without a matching send.
+    const entry = rawEntry && rawEntry.status ? rawEntry : null;
     const boundAfterRoll = rolledAt > 0 && binding.boundAt > rolledAt;
     return { platform: binding.platform, entry, inFlight: Boolean(binding.inFlight), skippedRebound: !entry && boundAfterRoll };
   }).filter((item) => !item.skippedRebound);
-  if (!recipients.length) {
-    const context = { enabled: bot.enabled, today: utcDate(now), date };
-    return { state: botStateFromEntries([], context), sentCount: 0, totalCount: 0, nextRetryAt: null, platforms: {} };
-  }
   const context = { enabled: bot.enabled, today: utcDate(now), date };
   const platforms = {};
   for (const platform of ["qq", "telegram"]) {
@@ -141,8 +139,8 @@ export function overviewPayload(config, status, state, social = null, now = new 
     unavailable: Boolean(snap?.unavailable),
     boundCount: snap?.boundCount ?? 0,
     byPlatform: snap?.byPlatform ?? { qq: 0, telegram: 0 },
-    deliveryDate: snap?.date ?? null,
     bindings: Array.isArray(snap?.bindings) ? snap.bindings : [],
+    days: snap?.days && typeof snap.days === "object" ? snap.days : {},
   };
   const history = Object.keys(state.days)
     .sort()

@@ -332,10 +332,10 @@ export class AutomationService {
         }
         if (botSnapshot) {
           botSnapshot = {
-            date: botSnapshot.date ?? null,
             boundCount: botSnapshot.boundCount ?? 0,
             byPlatform: botSnapshot.byPlatform ?? {},
-            bindings: (botSnapshot.bindings ?? []).map(({ platform, boundAt, inFlight, delivery }) => ({ platform, boundAt, inFlight: Boolean(inFlight), delivery })),
+            bindings: (botSnapshot.bindings ?? []).map(({ platform, boundAt, inFlight }) => ({ platform, boundAt, inFlight: Boolean(inFlight) })),
+            days: botSnapshot.days && typeof botSnapshot.days === "object" ? botSnapshot.days : {},
           };
         }
       } catch {
@@ -812,6 +812,10 @@ export class AutomationService {
       log("error", "Inbound auth email verification failed", { error: lastError ?? "Unknown error" });
       return { accepted: false, reason: lastError ?? "Inbound auth verification failed" };
     });
+  }
+
+  async rpcLatestResultDate() {
+    return (await this.selectedResult(null))?.date ?? null;
   }
 
   async selectedResult(date) {

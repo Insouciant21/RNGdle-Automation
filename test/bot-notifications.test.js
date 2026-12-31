@@ -731,3 +731,46 @@ test("rpcBotReport manual mode works for non-today dates and independent of paus
   assert.ok(manualReport && manualReport.text.includes(pastDate));
 
 });
+
+
+test("P1 regression: manual resend of a historical date preserves today's receipts and never re-triggers automatic sends", async () => {
+  const yesterday = "2026-12-29";
+  const calls = [];
+  const fetcher = async (url, request) => {
+    calls.push(JSON.parse(request.body).scene + ":" + JSON.parse(request.body).message.text.slice(0, 20));
+    return Response.json({ ok: true, messageId: "m" });
+  };
+  const storage = new MemoryStorage();
+  const bot = new BotNotifications(storage, { now: () => now, fetcher });
+  link(bot);
+
+  // Today (2026-12-30) was already automatically delivered and marked `sent`.
+  const todayReport = { rolledAt: now + 1000, text: "today-report" };
+  await bot.publish(config, "2026-12-30", async () => todayReport);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(bot.bindings().map((b) => b.delivery), [{ date: "2026-12-30", status: "sent" }]);
+
+  // Operator manually resends yesterday's report.
+  const yesterdayReport = { rolledAt: Date.parse("2026-12-29T01:00:00Z"), text: "yesterday-report" };
+  const manual = await bot.publishManual(config, yesterday, async () => yesterdayReport);
+  assert.equal(manual.state, "sent");
+  assert.equal(calls.length, 2);
+
+  // Today's automatic delivery receipts were NOT overwritten: rerunning today's publish does NOT resend.
+  const next = await bot.publish(config, "2026-12-30", async () => todayReport);
+  assert.equal(calls.length, 2, "today's auto delivery must not be re-triggered after a historical manual send");
+  assert.equal(next, null);
+  assert.deepEqual(bot.bindings().map((b) => b.delivery), [{ date: "2026-12-30", status: "sent" }]);
+
+  // Legacy single-day record in old format is migrated and preserved alongside a new day's record.
+  const legacyStorage = new MemoryStorage();
+  legacyStorage.kv.put("daily-delivery", {
+    date: "2026-12-30", rolledAt: todayReport.rolledAt, text: "today-report",
+    entries: { [recipient.id]: { status: "sent" } },
+  });
+  const legacyBot = new BotNotifications(legacyStorage, { now: () => now, fetcher });
+  link(legacyBot);
+  await legacyBot.publishManual(config, yesterday, async () => yesterdayReport);
+  await legacyBot.publish(config, "2026-12-30", async () => todayReport);
+  assert.equal(legacyBot.bindings().find((b) => b.id === recipient.id).delivery.status, "sent");
+});

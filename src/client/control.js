@@ -774,7 +774,8 @@ function setup() {
   });
 
   byId("bot-send")?.addEventListener("click", () => {
-    const target = selectedDate ? `${selectedDate} result` : "latest result";
+    const shownDate = activeResultEntry(latestOverview)?.date ?? selectedDate;
+    const target = shownDate ? `${shownDate} result` : "latest result";
     const bound = latestOverview?.bot?.boundCount ?? 0;
     setText("bot-confirm-copy", `Send ${target} to ${bound} bound chat${bound === 1 ? "" : "s"}? This sends a fresh message to every bound private chat.`);
     setHidden("bot-confirm", false);
@@ -799,7 +800,8 @@ function setup() {
     message.textContent = "";
 
     try {
-      const payload = selectedDate ? { date: selectedDate } : {};
+      const shownDate = activeResultEntry(latestOverview)?.date ?? selectedDate;
+      const payload = shownDate ? { date: shownDate } : {};
       const data = await request("/api/bot/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
