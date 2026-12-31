@@ -774,3 +774,76 @@ test("P1 regression: manual resend of a historical date preserves today's receip
   await legacyBot.publish(config, "2026-12-30", async () => todayReport);
   assert.equal(legacyBot.bindings().find((b) => b.id === recipient.id).delivery.status, "sent");
 });
+
+test("manual resend to multiple bound recipients persists every recipient's outcome (no stale snapshot overwrite)", async () => {
+  const qqRecipient = {
+    id: "b".repeat(64), platform: "qq", botId: "qqbot", targetId: "qq-openid-99",
+    senderId: "qq-openid-99", threadId: null,
+  };
+  let sentCount = 0;
+  const fetcher = async () => {
+    sentCount++;
+    return Response.json({ ok: true, messageId: "m-multi" });
+  };
+
+  for (const preseed of [
+    null, // fresh day with no prior receipts
+    { legacy: true }, // legacy single-day {date, entries} record from morning's failed send
+    { legacy: false }, // already-migrated per-date map with unknown receipts
+  ]) {
+    sentCount = 0;
+    const storage = new MemoryStorage();
+    const bot = new BotNotifications(storage, { now: () => now, fetcher });
+    link(bot, recipient);
+    link(bot, qqRecipient);
+
+    if (preseed) {
+      const entries = {
+        [recipient.id]: { status: "unknown" },
+        [qqRecipient.id]: { status: "unknown" },
+      };
+      storage.kv.put("daily-delivery", preseed.legacy
+        ? { date, rolledAt: now - 1000, text: report.text, entries }
+        : { [date]: { date, rolledAt: now - 1000, text: report.text, entries } });
+    }
+
+    const result = await bot.publishManual(config, date, readReport);
+    assert.equal(result.state, "sent");
+    assert.equal(result.sent, 2);
+    assert.deepEqual(
+      bot.bindings().map((b) => ({ platform: b.platform, status: b.delivery?.status })),
+      [
+        { platform: "telegram", status: "sent" },
+        { platform: "qq", status: "sent" },
+      ],
+      `preseed=${JSON.stringify(preseed)}: all recipients must retain their final sent status`,
+    );
+    assert.equal(sentCount, 2);
+  }
+});
+
+test("mixed outcomes across multiple recipients in manual resend are all persisted", async () => {
+  const qqRecipient = {
+    id: "c".repeat(64), platform: "qq", botId: "qqbot2", targetId: "qq-openid-100",
+    senderId: "qq-openid-100", threadId: null,
+  };
+  const seenTargets = [];
+  const fetcher = async (_url, request) => {
+    const body = JSON.parse(request.body);
+    seenTargets.push(body);
+    // Reject the first recipient (telegram or qq depending on binding order) with a terminal 403 non-markdown fallback.
+    const isFirst = seenTargets.length === 1;
+    return isFirst
+      ? Response.json({ ok: false, code: "FORBIDDEN", deliveryState: "rejected" }, { status: 403 })
+      : Response.json({ ok: true, messageId: "m-ok" });
+  };
+  const bot = new BotNotifications(new MemoryStorage(), { now: () => now, fetcher });
+  link(bot, recipient);
+  link(bot, qqRecipient);
+
+  const result = await bot.publishManual(config, date, readReport);
+  assert.equal(result.sent, 1);
+  assert.equal(result.rejected, 1);
+  const statuses = bot.bindings().map((b) => b.delivery?.status).sort();
+  assert.deepEqual(statuses, ["rejected", "sent"]);
+});
