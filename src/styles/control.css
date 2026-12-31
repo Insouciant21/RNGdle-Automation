@@ -1179,6 +1179,7 @@ a { color: inherit; }
 }
 .log-row:last-child { border-bottom: 0; }
 .log-row.is-error { background: color-mix(in srgb, var(--danger-surface) 55%, transparent); }
+.log-row.is-warn { background: color-mix(in srgb, var(--warning-surface) 55%, transparent); }
 .log-time { color: var(--prose-3); white-space: nowrap; }
 .log-level {
   display: inline-block;
@@ -1194,6 +1195,10 @@ a { color: inherit; }
 .log-level.error {
   background: var(--danger-surface);
   color: var(--danger);
+}
+.log-level.warn {
+  background: var(--warning-surface);
+  color: var(--warning);
 }
 .log-body { min-width: 0; }
 .log-message {

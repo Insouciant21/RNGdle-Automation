@@ -37,6 +37,7 @@ function fieldSummary(fields: Record<string, unknown> | null | undefined) {
       <select id="log-level" class="select" aria-label="Log level">
         <option value="all">All levels</option>
         <option value="info">Info</option>
+        <option value="warn">Warnings</option>
         <option value="error">Errors</option>
       </select>
       <div class="log-search-wrap">
@@ -54,7 +55,7 @@ function fieldSummary(fields: Record<string, unknown> | null | undefined) {
     {logs?.length ? logs.map((entry) => {
       const hasFields = Boolean(entry.fields && Object.keys(entry.fields).length > 0);
       return (
-        <div class={`log-row ${entry.level === 'error' ? 'is-error' : ''}`}>
+        <div class={`log-row ${entry.level === 'error' ? 'is-error' : entry.level === 'warn' ? 'is-warn' : ''}`}>
           <time class="log-time" title={formatLocalTooltip(entry.timestamp)}>
             {formatUtcTimestamp(entry.timestamp, { seconds: true })}
           </time>
