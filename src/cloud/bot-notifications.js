@@ -7,6 +7,7 @@ import { utcDate } from "../schedule.js";
 export const BOT_NOTIFICATIONS_NAME = "bot-notifications";
 export const BOT_GATEWAY_PATH = "/api/bot/gateway";
 export const BOT_SETTINGS_PATH = "/api/bot/notifications";
+export const BOT_SEND_PATH = "/api/bot/send";
 export const MAX_BOT_EVENT_BYTES = 128 * 1024;
 
 const LINK_KEY = "link-code";
@@ -15,6 +16,7 @@ const DELIVERY_KEY = "daily-delivery";
 const CODE_TTL_MS = 10 * 60_000;
 const POST_TIMEOUT_MS = 12_000;
 const MAX_RECIPIENTS = 20;
+const MAX_DELIVERY_DAYS = 8;
 const DEFAULT_RNGDLE_BASE_URL = "https://www.rngdle.com";
 const MAX_QQ_BADGES = 5;
 const MAX_TG_BADGES = 25;
@@ -56,6 +58,26 @@ export function botGatewayConfig(env) {
     // An invalid origin disables the integration.
   }
   return null;
+}
+
+
+function normalizeDeliveryMap(raw) {
+  if (!raw || typeof raw !== "object") return {};
+  if (raw.date && typeof raw.entries === "object") return { [raw.date]: raw }; // legacy single-day record
+  return raw;
+}
+
+function pruneDeliveryMap(map) {
+  const dates = Object.keys(map).sort();
+  while (dates.length > MAX_DELIVERY_DAYS) {
+    const oldest = dates.shift();
+    delete map[oldest];
+  }
+  return map;
+}
+
+export function isDayDeliveryMap(raw) {
+  return !raw || typeof raw !== "object" || !(raw.date && typeof raw.entries === "object");
 }
 
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
@@ -347,7 +369,7 @@ function outboundMessage(daily, platform, forcePlain = false) {
   return { type: "text", text: daily.text };
 }
 
-async function postResult(config, recipient, date, message, keySuffix, fetcher, now) {
+async function postResult(config, recipient, date, message, keySuffix, fetcher, now, idempotencySuffix = "") {
   const url = `${config.origin}/v1/bots/${encodeURIComponent(recipient.botId)}/messages`;
   let init;
   // Serialize and construct the Request before dispatching so local parameter
@@ -358,7 +380,7 @@ async function postResult(config, recipient, date, message, keySuffix, fetcher, 
       headers: {
         Authorization: `Bearer ${config.apiToken}`,
         "Content-Type": "application/json",
-        "Idempotency-Key": `rngdle:${date}:${recipient.id}${keySuffix}`,
+        "Idempotency-Key": `rngdle:${date}:${recipient.id}${keySuffix}${idempotencySuffix}`.slice(0, 120),
       },
       body: JSON.stringify({
         scene: "c2c",
@@ -381,6 +403,9 @@ async function postResult(config, recipient, date, message, keySuffix, fetcher, 
     const response = await fetcher(url, { ...init, signal: controller.signal });
     const body = await response.json().catch(() => null);
     if (response.ok && body?.ok === true) return { status: "sent" };
+    if (response.status === 409 && body?.code === "IDEMPOTENCY_CONFLICT") {
+      return { status: "rejected", httpStatus: response.status, conflict: true };
+    }
     if (response.status === 503 && body?.code === "DELIVERY_RETRYABLE" &&
       body.deliveryState === "rejected" && body.retryable === true) {
       const seconds = Number(body.retryAfter);
@@ -424,6 +449,8 @@ function persistableOutcome(outcome, plain) {
 }
 
 export class BotNotifications {
+  #sending = new Set();
+
   constructor(storage, { fetcher = fetch, now = Date.now } = {}) {
     this.storage = storage;
     this.kv = storage.kv;
@@ -431,17 +458,55 @@ export class BotNotifications {
     this.now = now;
   }
 
-  bindings() {
-    const daily = this.kv.get(DELIVERY_KEY);
+  bindings(date = utcDate(new Date(this.now()))) {
+    const daily = this.#dayDelivery(date);
     const bindings = this.kv.get(BINDINGS_KEY) ?? [];
     return bindings.map(({ id, platform, botId, targetId, boundAt }) => ({
       id, platform, botId, target: targetId.slice(-6), boundAt,
+      inFlight: this.#sending.has(id),
       delivery: daily?.entries[id] ? {
         date: daily.date,
         status: daily.entries[id].status,
         ...(daily.entries[id].httpStatus ? { httpStatus: daily.entries[id].httpStatus } : {}),
       } : null,
     }));
+  }
+
+  #dayDelivery(date) {
+    return normalizeDeliveryMap(this.kv.get(DELIVERY_KEY))[date] ?? null;
+  }
+
+  #saveDayDelivery(daily) {
+    const map = normalizeDeliveryMap(this.kv.get(DELIVERY_KEY));
+    map[daily.date] = daily;
+    this.kv.put(DELIVERY_KEY, pruneDeliveryMap({ ...map }));
+  }
+
+  // Read-only snapshot for the Control Overview card. Never exposes credentials
+  // or target identifiers. `days[date]` aligns index-for-index with `bindings`.
+  overviewSnapshot() {
+    const list = this.bindings();
+    const map = normalizeDeliveryMap(this.kv.get(DELIVERY_KEY));
+    const byPlatform = { qq: 0, telegram: 0 };
+    for (const b of list) byPlatform[b.platform] = (byPlatform[b.platform] ?? 0) + 1;
+    const days = {};
+    for (const [date, daily] of Object.entries(map)) {
+      days[date] = list.map(({ id }) => {
+        const entry = daily?.entries?.[id];
+        if (!entry) return null;
+        return {
+          status: entry.status,
+          ...(Number.isFinite(entry.after) ? { after: entry.after } : {}),
+          ...(entry.httpStatus ? { httpStatus: entry.httpStatus } : {}),
+        };
+      });
+    }
+    return {
+      boundCount: list.length,
+      byPlatform,
+      bindings: list.map(({ platform, boundAt, inFlight }) => ({ platform, boundAt, inFlight })),
+      days,
+    };
   }
 
   settings() {
@@ -492,50 +557,24 @@ export class BotNotifications {
     return "绑定成功。从下一次 RNGdle roll 开始，日报会自动发到此私聊。发送 /rngdle unbind 可取消。";
   }
 
-  async publish(config, date, readReport, { onProgress } = {}) {
-    const emit = async (level, message, fields) => {
-      log(level, message, fields);
-      if (onProgress) await onProgress();
-    };
-    const recent = this.kv.get(DELIVERY_KEY);
-    let rolledAt = recent?.date === date ? recent.rolledAt : undefined;
-    const candidates = (this.kv.get(BINDINGS_KEY) ?? []).filter(
-      ({ id }) => recent?.date !== date || due(recent.entries[id], this.now()),
-    );
-    for (const { id } of candidates) {
-      let report;
-      try {
-        report = await readReport();
-      } catch (error) {
-        await emit("error", "Bot Gateway report preparation failed", { date, error: alertErrorSummary(error) });
-        break;
-      }
-      if (!report || utcDate(new Date(this.now())) !== date) return null;
-      rolledAt = report.rolledAt;
-      const recipient = (this.kv.get(BINDINGS_KEY) ?? []).find((binding) => binding.id === id);
-      if (!recipient || recipient.boundAt > rolledAt) continue;
-      let daily = this.kv.get(DELIVERY_KEY);
-      if (daily?.date !== date) {
-        daily = {
-          date,
-          rolledAt,
-          text: report.text,
-          ...(report.messages ? { messages: report.messages } : {}),
-          entries: {},
-        };
-      }
-      const existing = daily.entries[id];
-      if (!due(existing, this.now())) continue;
+  async #deliverOne(config, date, recipient, daily, report, readReport, existing, emit, idempotencySuffix = "") {
+    const usePlain = existing?.plain === true;
+    const message = outboundMessage(daily, recipient.platform, usePlain);
+    const keySuffix = usePlain ? ":plain" : "";
 
-      const usePlain = existing?.plain === true;
-      const message = outboundMessage(daily, recipient.platform, usePlain);
-      const keySuffix = usePlain ? ":plain" : "";
-
-      // Claim before fetch. An interruption leaves an uncertain delivery that
-      // another invocation must not resend. The day key also survives primary PITR.
-      daily.entries[id] = { status: "unknown" };
-      this.kv.put(DELIVERY_KEY, daily);
-      let outcome = await postResult(config, recipient, date, message, keySuffix, this.fetcher, this.now);
+    // Claim before fetch and track in-flight per instance so overlapping alarm
+    // and manual resend calls never dispatch concurrently to the same chat.
+    daily.entries[recipient.id] = { status: "unknown" };
+    this.#saveDayDelivery(daily);
+    this.#sending.add(recipient.id);
+    try {
+      let outcome = await postResult(config, recipient, date, message, keySuffix, this.fetcher, this.now, idempotencySuffix);
+      // A changed payload on a previously used key conflicts at the gateway;
+      // retry once with a fresh manual key (only in manual mode).
+      if (outcome.conflict && idempotencySuffix) {
+        idempotencySuffix = `:m${this.now().toString(36)}${Math.floor(Math.random() * 1e4).toString(36)}`;
+        outcome = await postResult(config, recipient, date, message, keySuffix, this.fetcher, this.now, idempotencySuffix);
+      }
       let finalPlain = usePlain;
 
       // If QQ explicitly rejected native Markdown before delivery (syntax or
@@ -544,19 +583,19 @@ export class BotNotifications {
       const canFallbackPlain = !usePlain && recipient.platform === "qq" && message.format === "markdown" &&
         outcome.status === "rejected" && (outcome.deliveryState === "rejected" || outcome.httpStatus === 400) &&
         !QQ_TERMINAL_RECIPIENT_CODES.has(outcome.platformCode) && Boolean(daily.text);
-      if (canFallbackPlain && await readReport() && utcDate(new Date(this.now())) === date &&
-          (this.kv.get(BINDINGS_KEY) ?? []).some((binding) => binding.id === id && binding.boundAt === recipient.boundAt)) {
+      if (canFallbackPlain && await readReport() && (usePlain === false) &&
+          (this.kv.get(BINDINGS_KEY) ?? []).some((binding) => binding.id === recipient.id && binding.boundAt === recipient.boundAt)) {
         await emit("warn", "Bot Gateway rejected QQ markdown; falling back to plain text", {
           date, platform: recipient.platform, httpStatus: outcome.httpStatus, platformCode: outcome.platformCode ?? null,
         });
         finalPlain = true;
-        outcome = await postResult(config, recipient, date, { type: "text", text: daily.text }, ":plain", this.fetcher, this.now);
+        outcome = await postResult(config, recipient, date, { type: "text", text: daily.text }, ":plain", this.fetcher, this.now, idempotencySuffix);
       }
 
-      const latest = this.kv.get(DELIVERY_KEY);
-      if (latest?.date === date) {
-        latest.entries[id] = persistableOutcome(outcome, finalPlain);
-        this.kv.put(DELIVERY_KEY, latest);
+      const latest = this.#dayDelivery(date);
+      if (latest) {
+        latest.entries[recipient.id] = persistableOutcome(outcome, finalPlain);
+        this.#saveDayDelivery(latest);
       }
       if (outcome.status === "sent") {
         await emit("info", "Bot Gateway daily report sent", {
@@ -579,13 +618,111 @@ export class BotNotifications {
           date, platform: recipient.platform, httpStatus: outcome.httpStatus ?? null, error: outcome.error ?? null,
         });
       }
+      return outcome;
+    } finally {
+      this.#sending.delete(recipient.id);
     }
-    const daily = this.kv.get(DELIVERY_KEY);
-    if (daily?.date !== date) return null;
+  }
+
+  async publish(config, date, readReport, { onProgress } = {}) {
+    const emit = async (level, message, fields) => {
+      log(level, message, fields);
+      if (onProgress) await onProgress();
+    };
+    const recent = this.#dayDelivery(date);
+    let rolledAt = recent?.rolledAt;
+    const candidates = (this.kv.get(BINDINGS_KEY) ?? []).filter(
+      ({ id }) => due(recent?.entries?.[id], this.now()),
+    );
+    for (const { id } of candidates) {
+      if (this.#sending.has(id)) continue;
+      let report;
+      try {
+        report = await readReport();
+      } catch (error) {
+        await emit("error", "Bot Gateway report preparation failed", { date, error: alertErrorSummary(error) });
+        break;
+      }
+      if (!report || utcDate(new Date(this.now())) !== date) return null;
+      rolledAt = report.rolledAt;
+      const recipient = (this.kv.get(BINDINGS_KEY) ?? []).find((binding) => binding.id === id);
+      if (!recipient || recipient.boundAt > rolledAt || this.#sending.has(id)) continue;
+      let daily = this.#dayDelivery(date);
+      if (!daily) {
+        daily = {
+          date,
+          rolledAt,
+          text: report.text,
+          ...(report.messages ? { messages: report.messages } : {}),
+          entries: {},
+        };
+      }
+      const existing = daily.entries[id];
+      if (!due(existing, this.now()) || this.#sending.has(id)) continue;
+      await this.#deliverOne(config, date, recipient, daily, report, readReport, existing, emit);
+    }
+    const daily = this.#dayDelivery(date);
+    if (!daily) return null;
     const retries = (this.kv.get(BINDINGS_KEY) ?? [])
       .filter(({ boundAt }) => rolledAt === undefined || boundAt <= rolledAt)
       .map(({ id }) => daily.entries[id])
       .filter((entry) => entry?.status === "retry" && Number.isFinite(entry.after));
     return retries.length ? Math.min(...retries.map(({ after }) => after)) : null;
+  }
+
+  // Operator-triggered resend from Control Overview. Sends to all currently
+  // bound chats for `date` (even if bound after roll, paused, or in `unknown`).
+  // Always uses a fresh `:m...` idempotency key: the gateway caches 502/unknown
+  // responses too, so reusing an old key would return the cached failure without
+  // sending. Concurrent clicks are serialized by the in-flight #sending set.
+  async publishManual(config, date, readReport, { onProgress } = {}) {
+    if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return { state: "invalid_date" };
+    const emit = async (level, message, fields) => {
+      log(level, message, { ...fields, manual: true });
+      if (onProgress) await onProgress();
+    };
+    const bound = this.kv.get(BINDINGS_KEY) ?? [];
+    if (!bound.length) return { state: "no_bindings", sent: 0, failed: 0 };
+
+    let report;
+    try {
+      report = await readReport();
+    } catch (error) {
+      await emit("error", "Bot Gateway report preparation failed", { date, error: alertErrorSummary(error) });
+      return { state: "unavailable", sent: 0, failed: 0 };
+    }
+    if (!report) return { state: "unavailable", sent: 0, failed: 0 };
+
+    const cached = this.#dayDelivery(date);
+    // Keep the day's original report payload when one exists so manual resends
+    // match automatic receipts (and reuse the same content shape).
+    const daily = cached?.text
+      ? cached
+      : {
+          date,
+          rolledAt: report.rolledAt ?? this.now(),
+          text: report.text,
+          ...(report.messages ? { messages: report.messages } : {}),
+          entries: {},
+        };
+    const outcomes = [];
+    let attempted = 0;
+    let skippedBusy = 0;
+    for (const { id } of bound) {
+      if (this.#sending.has(id)) { skippedBusy++; continue; }
+      const recipient = (this.kv.get(BINDINGS_KEY) ?? []).find((b) => b.id === id);
+      if (!recipient) continue;
+      const existing = daily.entries[id];
+      const suffix = `:m${this.now().toString(36)}${attempted}${Math.floor(Math.random() * 1e6).toString(36)}`;
+      attempted++;
+      outcomes.push(await this.#deliverOne(config, date, recipient, daily, report, readReport, existing, emit, suffix));
+    }
+    if (attempted === 0 && skippedBusy > 0) return { state: "busy", sent: 0, failed: 0 };
+    const counts = { sent: 0, retry: 0, rejected: 0, failed: 0, unknown: 0 };
+    for (const o of outcomes) counts[o.status] = (counts[o.status] ?? 0) + 1;
+    const state = counts.sent > 0 && counts.failed + counts.unknown + counts.rejected + counts.retry === 0
+      ? "sent"
+      : counts.sent > 0 ? "partial" : "failed";
+    return { state, ...counts, skippedBusy };
   }
 }

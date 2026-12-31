@@ -39,6 +39,30 @@ interface EmailDeliverySummary {
   emailSentAt?: string | null;
   nextEmailRetryAt?: string | null;
   deliveryUnknownAt?: string | null;
+  botDelivery?: BotDeliverySummary;
+}
+
+export interface BotPlatformDeliverySummary {
+  state: string;
+  count: number;
+  sentCount: number;
+  nextRetryAt: string | null;
+}
+
+export interface BotDeliverySummary {
+  state: string;
+  sentCount: number;
+  totalCount: number;
+  nextRetryAt?: string | null;
+  platforms?: Record<string, BotPlatformDeliverySummary>;
+}
+
+export interface BotOverviewInfo {
+  enabled: boolean;
+  configured: boolean;
+  unavailable?: boolean;
+  boundCount: number;
+  byPlatform?: Record<string, number>;
 }
 
 export interface RollResultSummary extends EmailDeliverySummary {
@@ -82,6 +106,7 @@ export interface OverviewData {
   rngdle?: { email: string; baseUrl: string };
   inboundAuth?: { configured: boolean; maskedTo: string | null; allowedFrom?: string };
   mail?: { from?: string | null; to: string[]; enabled: boolean; configured: boolean };
+  bot?: BotOverviewInfo;
   latest?: LatestRunSummary | null;
   result?: RollResultSummary | null;
   achievements?: AchievementSnapshot | null;

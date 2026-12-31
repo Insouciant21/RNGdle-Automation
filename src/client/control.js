@@ -1,4 +1,5 @@
 import {
+  botStatusInfo,
   emailStatusInfo,
   formatCount,
   formatLocalTooltip,
@@ -429,6 +430,14 @@ function renderOverview(data) {
   const email = emailStatusInfo(selected.delivery, data.mail);
   setText("mail-state", email.label);
   setClass("mail-stat-box", `stat stat-mail ${email.tone}`);
+  const bot = data.bot ?? null;
+  const botConfigured = Boolean(bot?.configured);
+  setHidden("bot-stat-box", !botConfigured);
+  setHidden("bot-overview-section", !botConfigured);
+  const botDelivery = selected.delivery?.botDelivery ?? null;
+  const botInfo = botStatusInfo(botDelivery, bot);
+  setText("bot-state", botInfo.label);
+  setClass("bot-stat-box", `stat stat-mail ${botInfo.tone}`);
 
   setHidden("poem-section", !result?.poem);
   setText("poem-text", result?.poem, "");
@@ -454,6 +463,33 @@ function renderOverview(data) {
   setText("email-attempts-unit", selected.delivery?.emailAttempts === 1 ? "try" : "tries");
   renderStage("email", email, selected.delivery?.nextEmailRetryAt ?? null, "next-email-retry");
   syncEmailPreviewFrame(previewHref, previewKey);
+
+  // Bot reports delivery card
+  setText("bot-target-label", selected.date ?? "Result delivery");
+  setText("bot-sent-count", botDelivery?.totalCount ? `${botDelivery.sentCount}/${botDelivery.totalCount}` : "-");
+  renderStage("bot", botInfo, botDelivery?.nextRetryAt ?? null, "next-bot-retry");
+  setText("bot-bound-chats", !bot?.configured
+    ? "Not configured"
+    : bot.boundCount > 0
+      ? `${bot.boundCount} chat${bot.boundCount === 1 ? "" : "s"}${bot.byPlatform?.qq ? ` (QQ ${bot.byPlatform.qq})` : ""}${bot.byPlatform?.telegram ? ` · TG ${bot.byPlatform.telegram}` : ""}`
+      : "None bound");
+  for (const [key] of [["qq"], ["telegram"]]) {
+    const row = byId(`bot-platform-${key}`);
+    const summary = botDelivery?.platforms?.[key] ?? null;
+    const count = summary?.count ?? (selected.isLatest ? bot?.byPlatform?.[key] ?? 0 : 0);
+    if (row) row.hidden = !bot?.configured || count === 0;
+    if (summary) {
+      const info = botStatusInfo(summary, bot);
+      setText(`bot-platform-${key}-value`, `${info.label} (${summary.sentCount}/${summary.count})`);
+    } else {
+      setText(`bot-platform-${key}-value`, `${count} chat${count === 1 ? "" : "s"}`);
+    }
+  }
+  const botSendBtn = byId("bot-send");
+  if (botSendBtn) {
+    botSendBtn.disabled = !result || !bot?.configured || !bot?.boundCount ||
+      botDelivery?.state === "sending" || Boolean(byId("bot-confirm-send")?.disabled);
+  }
 
   // Pipeline (Run State)
   const latest = data.latest;
@@ -733,6 +769,60 @@ function setup() {
       confirmBtn.textContent = "Confirm send";
       const selected = activeResultEntry(latestOverview);
       sendBtn.disabled = !selected.result || !latestOverview?.mail?.configured || selected.delivery?.emailState === "sending";
+      void refreshOverview();
+    }
+  });
+
+  byId("bot-send")?.addEventListener("click", () => {
+    const shownDate = activeResultEntry(latestOverview)?.date ?? selectedDate;
+    const target = shownDate ? `${shownDate} result` : "latest result";
+    const bound = latestOverview?.bot?.boundCount ?? 0;
+    setText("bot-confirm-copy", `Send ${target} to ${bound} bound chat${bound === 1 ? "" : "s"}? This sends a fresh message to every bound private chat.`);
+    setHidden("bot-confirm", false);
+  });
+
+  byId("bot-confirm-cancel")?.addEventListener("click", () => {
+    setHidden("bot-confirm", true);
+  });
+
+  byId("bot-confirm-send")?.addEventListener("click", async () => {
+    const confirmBox = byId("bot-confirm");
+    const confirmBtn = byId("bot-confirm-send");
+    const cancelBtn = byId("bot-confirm-cancel");
+    const sendBtn = byId("bot-send");
+    const message = byId("bot-message");
+
+    confirmBtn.disabled = true;
+    cancelBtn.disabled = true;
+    sendBtn.disabled = true;
+    confirmBtn.textContent = "Sending…";
+    message.className = "feedback email-feedback";
+    message.textContent = "";
+
+    try {
+      const shownDate = activeResultEntry(latestOverview)?.date ?? selectedDate;
+      const payload = shownDate ? { date: shownDate } : {};
+      const data = await request("/api/bot/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const parts = [`${data.sent ?? 0} sent`];
+      if (data.unknown) parts.push(`${data.unknown} unconfirmed`);
+      if (data.failed || data.rejected) parts.push(`${(data.failed ?? 0) + (data.rejected ?? 0)} failed`);
+      if (data.retry) parts.push(`${data.retry} retrying`);
+      message.className = `feedback email-feedback ${data.state === "sent" ? "" : "error"}`;
+      message.textContent = data.state === "no_bindings" ? "No private chats are bound yet."
+        : data.state === "sent" ? `Bot reports sent (${parts.join(", ")}).`
+          : `Bot report delivery: ${parts.join(", ")}. Check Logs for details.`;
+      confirmBox.hidden = true;
+    } catch (error) {
+      message.className = "feedback email-feedback error";
+      message.textContent = error.message;
+    } finally {
+      confirmBtn.disabled = false;
+      cancelBtn.disabled = false;
+      confirmBtn.textContent = "Confirm send";
       void refreshOverview();
     }
   });

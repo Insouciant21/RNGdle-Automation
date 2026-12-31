@@ -92,6 +92,38 @@ export function emailStatusInfo(delivery, mail) {
   return { ...entry, note };
 }
 
+const BOT_STATUS_META = {
+  sent: { label: "Sent", tone: "is-sent", state: "done", note: "Sent" },
+  unknown: { label: "Check", tone: "is-warning", state: "failed", note: "Unconfirmed · verify before resending" },
+  sending: { label: "Sending", tone: "is-pending", state: "active", note: "Sending…" },
+  retry: { label: "Retry", tone: "is-pending", state: "failed", note: "Retry scheduled" },
+  failed: { label: "Failed", tone: "is-warning", state: "failed", note: "Rejected or failed · can resend" },
+  partial: { label: "Partial", tone: "is-warning", state: "failed", note: "Some chats sent · some pending" },
+  disabled: { label: "Off", tone: "", state: "disabled", note: "Automatic bot reports off" },
+  unconfigured: { label: "Not set", tone: "", state: "disabled", note: "Bot Gateway is not configured" },
+  unknown_store: { label: "Check", tone: "is-warning", state: "failed", note: "Delivery status unavailable" },
+  no_bindings: { label: "No chats", tone: "", state: "disabled", note: "No private chats bound" },
+  no_result: { label: "Waiting", tone: "", state: "disabled", note: "No completed roll on this day" },
+  not_sent: { label: "Not sent", tone: "", state: "disabled", note: "Not sent" },
+  pending: { label: "Pending", tone: "is-pending", state: "pending", note: "Pending" },
+};
+
+export function botStatusInfo(botDelivery, bot) {
+  const status = botDelivery?.state ?? (!bot?.configured ? "unconfigured" : bot?.enabled === false ? "disabled" : "pending");
+  const entry = BOT_STATUS_META[status] ?? { label: "-", tone: "", state: "pending", note: "After daily run" };
+  let note = entry.note;
+  if (status === "sent") {
+    note = botDelivery?.platforms
+      ? Object.entries(botDelivery.platforms).map(([key, p]) => `${key === "qq" ? "QQ" : "Telegram"} ${p.sentCount}/${p.count}`).join(" · ") || "Sent"
+      : "Sent";
+  } else if (["partial", "failed", "unknown", "sending"].includes(status) && Number.isFinite(botDelivery?.totalCount)) {
+    note = `${entry.note} (${botDelivery.sentCount ?? 0}/${botDelivery.totalCount})`;
+  } else if (status === "pending" && botDelivery?.totalCount) {
+    note = `Queued for ${botDelivery.totalCount} chat${botDelivery.totalCount === 1 ? "" : "s"}`;
+  }
+  return { ...entry, note, label: botDelivery?.totalCount > 1 && status === "sent" ? `Sent ${botDelivery.sentCount}/${botDelivery.totalCount}` : entry.label };
+}
+
 export function stepSymbol(state) {
   return state === "done" ? "✓" : state === "active" ? "●" : state === "failed" || state === "waiting" ? "!" : state === "disabled" ? "–" : "○";
 }

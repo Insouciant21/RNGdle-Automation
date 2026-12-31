@@ -1,5 +1,6 @@
 ---
 import {
+  botStatusInfo,
   emailStatusInfo,
   formatCount,
   formatLocalTooltip,
@@ -13,7 +14,7 @@ import {
   stepSymbol,
 } from '../ui-format.js';
 
-import type { OverviewData } from '../overview-types';
+import type { BotPlatformDeliverySummary, OverviewData } from '../overview-types';
 
 interface Props {
   overview?: OverviewData | null;
@@ -41,6 +42,13 @@ const badges = Array.isArray(result?.badges) ? result.badges : null;
 const statusMeta = runStatusInfo(latest?.status);
 const stages = pipelineStages(latest, schedule);
 const email = emailStatusInfo(result, mail);
+const bot = overview?.bot ?? null;
+const botDelivery = result?.botDelivery ?? null;
+const botInfo = botStatusInfo(botDelivery, bot);
+const botPlatformList: Array<{ key: string; label: string; count: number; summary: BotPlatformDeliverySummary | null }> = [
+  { key: 'qq', label: 'QQ', count: bot?.byPlatform?.qq ?? 0, summary: botDelivery?.platforms?.qq ?? null },
+  { key: 'telegram', label: 'Telegram', count: bot?.byPlatform?.telegram ?? 0, summary: botDelivery?.platforms?.telegram ?? null },
+];
 const tryUnit = (count: number | undefined) => (count === 1 ? 'try' : 'tries');
 const nextScheduleHint = scheduleHint(status?.state, latest?.nextRetryAt, schedule?.time);
 const likesPct = likes?.maxPerDay ? Math.min(100, Math.round(((likes.todayCount ?? 0) / likes.maxPerDay) * 100)) : 0;
@@ -114,6 +122,10 @@ const likesPct = likes?.maxPerDay ? Math.min(100, Math.round(((likes.todayCount 
             <div id="mail-stat-box" class={`stat stat-mail ${email.tone}`}>
               <span id="mail-state" class="stat-value">{email.label}</span>
               <span class="stat-label">Email</span>
+            </div>
+            <div id="bot-stat-box" class={`stat stat-mail ${botInfo.tone}`} hidden={!bot?.configured}>
+              <span id="bot-state" class="stat-value">{botInfo.label}</span>
+              <span class="stat-label">Bot</span>
             </div>
           </div>
 
@@ -346,6 +358,61 @@ const likesPct = likes?.maxPerDay ? Math.min(100, Math.round(((likes.todayCount 
             <div id="preview-drawer" class="preview-drawer" hidden>
               <iframe id="preview-frame" class="preview-frame" title="Result email preview" sandbox="allow-same-origin"></iframe>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="bot-overview-section" hidden={!bot?.configured}>
+        <div class="section-heading">
+          <h2>Bot reports</h2>
+          <span id="bot-target-label" class="section-meta">{result ? result.date : 'Result delivery'}</span>
+        </div>
+        <div class="panel">
+          <div class="pipeline">
+            <div id="pipe-bot" class="pipe-step" data-state={botInfo.state}>
+              <span id="pipe-bot-icon" class="pipe-icon" aria-hidden="true">{stepSymbol(botInfo.state)}</span>
+              <div class="pipe-body">
+                <div class="pipe-head">
+                  <span class="pipe-title">Bot daily report</span>
+                  <span id="bot-sent-count" class="pipe-badge">{botDelivery?.totalCount ? `${botDelivery.sentCount}/${botDelivery.totalCount}` : '-'}</span>
+                </div>
+                <div class="pipe-sub">
+                  <span id="pipe-bot-note" class="pipe-note">{botInfo.note}</span>
+                  <span class="pipe-retry" data-empty={botDelivery?.nextRetryAt ? 'false' : 'true'}>
+                    Next: <span id="next-bot-retry" title={formatLocalTooltip(botDelivery?.nextRetryAt)}>{formatUtcTimestamp(botDelivery?.nextRetryAt)}</span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="detail-row">
+            <span class="detail-label">Bound chats</span>
+            <strong id="bot-bound-chats" class="detail-value">{bot ? (bot.boundCount > 0 ? `${bot.boundCount} chat${bot.boundCount === 1 ? '' : 's'}${bot.byPlatform?.qq ? ` (QQ ${bot.byPlatform.qq})` : ''}${bot.byPlatform?.telegram ? ` · TG ${bot.byPlatform.telegram}` : ''})` : 'None bound') : 'Not configured'}</strong>
+          </div>
+          <div id="bot-platform-rows">
+            {botPlatformList.map(({ key, label, count, summary }) => {
+              const info = botStatusInfo(summary, bot);
+              return (
+                <div id={`bot-platform-${key}`} class="detail-row" hidden={!bot?.configured || count === 0}>
+                  <span class="detail-label">{label}</span>
+                  <strong id={`bot-platform-${key}-value`} class="detail-value">{summary ? `${info.label} (${summary.sentCount}/${summary.count})` : `${count} chat${count === 1 ? '' : 's'}`}</strong>
+                </div>
+              );
+            })}
+          </div>
+          <div class="sidebar-actions">
+            <div class="action-row bot-action-row">
+              <button id="bot-send" class="button secondary" type="button" disabled={!result || !bot?.configured || !bot?.boundCount}>Send bot reports</button>
+              <a class="button quiet" href="/settings#bot-settings">Manage bindings</a>
+            </div>
+            <div id="bot-confirm" class="email-confirm" hidden>
+              <p id="bot-confirm-copy" class="email-confirm-copy">Send bot report to bound chats now?</p>
+              <div class="email-confirm-actions">
+                <button id="bot-confirm-send" class="button" type="button">Confirm send</button>
+                <button id="bot-confirm-cancel" class="button quiet" type="button">Cancel</button>
+              </div>
+            </div>
+            <div id="bot-message" class="feedback email-feedback" role="status"></div>
           </div>
         </div>
       </section>
