@@ -325,11 +325,36 @@ export class AutomationService {
 
   async rpcLogs(options = {}) {
     const level = options?.level ?? "all";
-    if (!["all", "info", "error"].includes(level)) fail("Invalid log level", 400);
+    if (!["all", "info", "warn", "error"].includes(level)) fail("Invalid log level", 400);
     const limit = Math.max(1, Math.min(500, Number(options?.limit) || 100));
     const after = Math.max(0, Number(options?.after) || 0);
     const query = typeof options?.query === "string" ? options.query.slice(0, 200) : "";
     return { logs: await this.storage.queryLogs({ level, after, limit, query }) };
+  }
+
+  // Notification DO instances run outside `logged()` and use this narrow RPC to
+  // mirror their entries into the primary `logs` table shown in Control.
+  async rpcAppendLogs(entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return { saved: 0 };
+    if ((await this.guardSnapshot()).blocked) return { saved: 0 };
+    const clean = entries.slice(0, 100).filter((entry) => entry && typeof entry === "object").map((entry) => {
+      const fields = {};
+      if (entry.fields && typeof entry.fields === "object" && !Array.isArray(entry.fields)) {
+        for (const [key, value] of Object.entries(entry.fields).slice(0, 20)) {
+          if (typeof value === "string") fields[key] = value.slice(0, 200);
+          else if (value === null || typeof value === "number" || typeof value === "boolean") fields[key] = value;
+        }
+      }
+      return {
+        timestamp: typeof entry.timestamp === "string" ? entry.timestamp.slice(0, 40) : new Date(this.now()).toISOString(),
+        level: ["info", "warn", "error"].includes(entry.level) ? entry.level : "info",
+        message: String(entry.message ?? "").slice(0, 300),
+        fields,
+      };
+    });
+    if (!clean.length) return { saved: 0 };
+    await this.storage.appendLogs(clean);
+    return { saved: clean.length };
   }
 
   async rpcStatus() {
@@ -576,7 +601,7 @@ export class AutomationService {
         return json(await this.updateSettings(await readJson(request)));
       case "GET /api/logs": {
         const level = url.searchParams.get("level") ?? "all";
-        if (!["all", "info", "error"].includes(level)) fail("Invalid log level");
+        if (!["all", "info", "warn", "error"].includes(level)) fail("Invalid log level");
         const limit = Math.max(1, Math.min(500, Number(url.searchParams.get("limit")) || 100));
         const after = Math.max(0, Number(url.searchParams.get("after")) || 0);
         const query = url.searchParams.get("q") ?? "";

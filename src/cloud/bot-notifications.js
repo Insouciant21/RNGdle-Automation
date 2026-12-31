@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { log } from "../logger.js";
+import { alertErrorSummary, log } from "../logger.js";
 import { cardRarity, normalizeRarity, rarityLabel } from "../rarity.js";
 import { isRngdleUrl } from "../rngdle-http.js";
 import { utcDate } from "../schedule.js";
@@ -13,6 +13,7 @@ const LINK_KEY = "link-code";
 const BINDINGS_KEY = "bindings";
 const DELIVERY_KEY = "daily-delivery";
 const CODE_TTL_MS = 10 * 60_000;
+const POST_TIMEOUT_MS = 12_000;
 const MAX_RECIPIENTS = 20;
 const DEFAULT_RNGDLE_BASE_URL = "https://www.rngdle.com";
 const MAX_QQ_BADGES = 5;
@@ -347,8 +348,12 @@ function outboundMessage(daily, platform, forcePlain = false) {
 }
 
 async function postResult(config, recipient, date, message, keySuffix, fetcher, now) {
+  const url = `${config.origin}/v1/bots/${encodeURIComponent(recipient.botId)}/messages`;
+  let init;
+  // Serialize and construct the Request before dispatching so local parameter
+  // bugs never leave a dangling timer and are never mislabeled as ambiguous.
   try {
-    const response = await fetcher(`${config.origin}/v1/bots/${encodeURIComponent(recipient.botId)}/messages`, {
+    init = {
       method: "POST",
       headers: {
         Authorization: `Bearer ${config.apiToken}`,
@@ -361,9 +366,19 @@ async function postResult(config, recipient, date, message, keySuffix, fetcher, 
         threadId: recipient.threadId,
         message,
       }),
-      signal: AbortSignal.timeout(12_000),
-      redirect: "error",
-    });
+      redirect: "manual",
+    };
+    new Request(url, init);
+  } catch (error) {
+    // Header-validation errors can quote the full Authorization value (including
+    // apiToken). Never persist raw error.message here — use safe classification only.
+    return { status: "failed", error: `Local request preparation failed (${alertErrorSummary(error)})` };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), POST_TIMEOUT_MS);
+  try {
+    const response = await fetcher(url, { ...init, signal: controller.signal });
     const body = await response.json().catch(() => null);
     if (response.ok && body?.ok === true) return { status: "sent" };
     if (response.status === 503 && body?.code === "DELIVERY_RETRYABLE" &&
@@ -380,17 +395,32 @@ async function postResult(config, recipient, date, message, keySuffix, fetcher, 
         ...(typeof body?.deliveryState === "string" ? { deliveryState: body.deliveryState } : {}),
       };
     }
-  } catch {
-    // A disconnected request can still have reached the platform.
+    if (response.status >= 500) {
+      const code = typeof body?.code === "string" && /^[A-Z0-9_]{1,50}$/.test(body.code) ? body.code : null;
+      return { status: "unknown", httpStatus: response.status, error: code ? `HTTP ${response.status} (${code})` : `HTTP ${response.status}` };
+    }
+    return { status: "rejected", httpStatus: response.status };
+  } catch (error) {
+    // Once dispatched, a disconnected request can still have reached the platform.
+    return { status: "unknown", error: alertErrorSummary(error) };
+  } finally {
+    clearTimeout(timer);
   }
-  return { status: "unknown" };
 }
 
 function persistableOutcome(outcome, plain) {
   if (outcome.status === "sent") return { status: "sent" };
-  if (outcome.status === "retry") return plain ? { status: "retry", after: outcome.after, plain: true } : { status: "retry", after: outcome.after };
+  if (outcome.status === "retry") {
+    return {
+      status: "retry",
+      after: outcome.after,
+      ...(plain ? { plain: true } : {}),
+      ...(outcome.error ? { error: outcome.error } : {}),
+    };
+  }
   if (outcome.status === "rejected") return { status: "rejected", httpStatus: outcome.httpStatus };
-  return { status: "unknown" };
+  if (outcome.status === "failed") return { status: "failed", ...(outcome.error ? { error: outcome.error } : {}) };
+  return { status: "unknown", ...(outcome.httpStatus ? { httpStatus: outcome.httpStatus } : {}), ...(outcome.error ? { error: outcome.error } : {}) };
 }
 
 export class BotNotifications {
@@ -406,7 +436,11 @@ export class BotNotifications {
     const bindings = this.kv.get(BINDINGS_KEY) ?? [];
     return bindings.map(({ id, platform, botId, targetId, boundAt }) => ({
       id, platform, botId, target: targetId.slice(-6), boundAt,
-      delivery: daily?.entries[id] ? { date: daily.date, status: daily.entries[id].status } : null,
+      delivery: daily?.entries[id] ? {
+        date: daily.date,
+        status: daily.entries[id].status,
+        ...(daily.entries[id].httpStatus ? { httpStatus: daily.entries[id].httpStatus } : {}),
+      } : null,
     }));
   }
 
@@ -458,14 +492,24 @@ export class BotNotifications {
     return "绑定成功。从下一次 RNGdle roll 开始，日报会自动发到此私聊。发送 /rngdle unbind 可取消。";
   }
 
-  async publish(config, date, readReport) {
+  async publish(config, date, readReport, { onProgress } = {}) {
+    const emit = async (level, message, fields) => {
+      log(level, message, fields);
+      if (onProgress) await onProgress();
+    };
     const recent = this.kv.get(DELIVERY_KEY);
     let rolledAt = recent?.date === date ? recent.rolledAt : undefined;
     const candidates = (this.kv.get(BINDINGS_KEY) ?? []).filter(
       ({ id }) => recent?.date !== date || due(recent.entries[id], this.now()),
     );
     for (const { id } of candidates) {
-      const report = await readReport();
+      let report;
+      try {
+        report = await readReport();
+      } catch (error) {
+        await emit("error", "Bot Gateway report preparation failed", { date, error: alertErrorSummary(error) });
+        break;
+      }
       if (!report || utcDate(new Date(this.now())) !== date) return null;
       rolledAt = report.rolledAt;
       const recipient = (this.kv.get(BINDINGS_KEY) ?? []).find((binding) => binding.id === id);
@@ -502,8 +546,8 @@ export class BotNotifications {
         !QQ_TERMINAL_RECIPIENT_CODES.has(outcome.platformCode) && Boolean(daily.text);
       if (canFallbackPlain && await readReport() && utcDate(new Date(this.now())) === date &&
           (this.kv.get(BINDINGS_KEY) ?? []).some((binding) => binding.id === id && binding.boundAt === recipient.boundAt)) {
-        log("warn", "Bot Gateway rejected QQ markdown; falling back to plain text", {
-          date, httpStatus: outcome.httpStatus, platformCode: outcome.platformCode ?? null,
+        await emit("warn", "Bot Gateway rejected QQ markdown; falling back to plain text", {
+          date, platform: recipient.platform, httpStatus: outcome.httpStatus, platformCode: outcome.platformCode ?? null,
         });
         finalPlain = true;
         outcome = await postResult(config, recipient, date, { type: "text", text: daily.text }, ":plain", this.fetcher, this.now);
@@ -514,8 +558,26 @@ export class BotNotifications {
         latest.entries[id] = persistableOutcome(outcome, finalPlain);
         this.kv.put(DELIVERY_KEY, latest);
       }
-      if (outcome.status !== "sent") {
-        log("warn", "Bot Gateway daily result delivery was not confirmed", { date, platform: recipient.platform, ...outcome });
+      if (outcome.status === "sent") {
+        await emit("info", "Bot Gateway daily report sent", {
+          date, platform: recipient.platform, format: finalPlain ? "plain" : recipient.platform === "qq" ? "markdown" : "html",
+        });
+      } else if (outcome.status === "retry") {
+        await emit("warn", "Bot Gateway daily result delivery will retry", {
+          date, platform: recipient.platform, nextRetryAt: new Date(outcome.after).toISOString(),
+        });
+      } else if (outcome.status === "rejected") {
+        await emit("warn", "Bot Gateway daily result delivery was rejected", {
+          date, platform: recipient.platform, httpStatus: outcome.httpStatus,
+        });
+      } else if (outcome.status === "failed") {
+        await emit("error", "Bot Gateway daily result delivery failed", {
+          date, platform: recipient.platform, ...(outcome.httpStatus ? { httpStatus: outcome.httpStatus } : {}), error: outcome.error ?? null,
+        });
+      } else {
+        await emit("warn", "Bot Gateway daily result delivery was not confirmed", {
+          date, platform: recipient.platform, httpStatus: outcome.httpStatus ?? null, error: outcome.error ?? null,
+        });
       }
     }
     const daily = this.kv.get(DELIVERY_KEY);

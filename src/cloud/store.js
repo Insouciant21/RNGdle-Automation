@@ -153,7 +153,7 @@ export function createCloudStore(storage) {
     const safeAfter = Math.max(0, Number(after) || 0);
     const conditions = ["id > ?"];
     const params = [safeAfter];
-    if (level === "info" || level === "error") {
+    if (level === "info" || level === "warn" || level === "error") {
       conditions.push("level = ?");
       params.push(level);
     }

@@ -107,7 +107,8 @@ test("watchdog and workflow invocations share one delivery claim per day and rec
   const { url, request } = calls[0];
   assert.equal(url, "https://bot.example.test/v1/bots/tg/messages");
   assert.equal(request.headers.Authorization, "Bearer test-api-token");
-  assert.equal(request.redirect, "error");
+  assert.equal(request.redirect, "manual");
+  assert.ok(request.signal instanceof AbortSignal);
   assert.deepEqual(JSON.parse(request.body), { scene: "c2c", targetId: "54321", threadId: 21, message: { type: "text", text: report.text } });
   assert.deepEqual(reopened.bindings()[0].delivery, { date, status: "sent" });
 });
@@ -433,4 +434,179 @@ test("a pending or rejected email leaves Bot delivery and the workflow free to f
   await service.updateSettings({ EMAIL_NOTIFICATIONS_ENABLED: false });
   assert.equal(await service.rpcEmailNotifications(date), null);
   assert.equal((await service.rpcOverview()).latest.emailState, "disabled");
+});
+
+test("postResult uses a Workers-compatible redirect policy and clears its timeout timer", async (t) => {
+  const clearTimeoutSpy = t.mock.method(globalThis, "clearTimeout");
+  const calls = [];
+  const service = new BotNotifications(new MemoryStorage(), {
+    now: () => now,
+    fetcher: async (url, request) => {
+      calls.push(request);
+      // Mirror the Workers runtime guard that rejected `redirect: "error"`.
+      if (request.redirect === "error") {
+        throw new TypeError('Invalid redirect value. Use "follow" or "manual".');
+      }
+      return Response.json({ ok: true, messageId: "m1" });
+    },
+  });
+  link(service);
+  await service.publish(config, date, readReport);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].redirect, "manual");
+  assert.equal(service.bindings()[0].delivery.status, "sent");
+  assert.ok(clearTimeoutSpy.mock.callCount() >= 1, "timeout timer must be cleared after fetch settles");
+});
+
+test("bot delivery distinguishes pre-send failures, unknown transport failures, and records console logs", async (t) => {
+  const warnSpy = t.mock.method(console, "warn");
+  const errorSpy = t.mock.method(console, "error");
+  const infoSpy = t.mock.method(console, "log");
+
+  // 1. Pre-flight request construction failure (invalid header newline): marks
+  //    `failed`, never calls fetcher, and still processes remaining recipients.
+  let dispatched = 0;
+  const localFail = new BotNotifications(new MemoryStorage(), {
+    now: () => now,
+    fetcher: async () => { dispatched++; return Response.json({ ok: true }); },
+  });
+  link(localFail);
+  await localFail.publish({ ...config, apiToken: "broken\ntoken" }, date, readReport);
+  assert.equal(dispatched, 0, "pre-flight Request() validation failure must never call fetcher");
+  assert.equal(localFail.bindings()[0].delivery.status, "failed");
+  assert.ok(errorSpy.mock.calls.some((c) => c.arguments[0]?.message === "Bot Gateway daily result delivery failed" &&
+    c.arguments[0]?.fields?.platform === "telegram" && Boolean(c.arguments[0]?.fields?.error)));
+
+  // 2. Post-dispatch network error (request may have reached gateway): stays unknown and records error text.
+  const netFail = new BotNotifications(new MemoryStorage(), {
+    now: () => now,
+    fetcher: async () => { throw new TypeError("fetch failed"); },
+  });
+  link(netFail);
+  await netFail.publish(config, date, readReport);
+  assert.equal(netFail.bindings()[0].delivery.status, "unknown");
+  const unknownLog = warnSpy.mock.calls.find((c) => c.arguments[0]?.message === "Bot Gateway daily result delivery was not confirmed");
+  assert.equal(unknownLog.arguments[0].fields.error, "TypeError: unclassified error");
+
+  // 3. Success logs an info entry so operators can see confirmed deliveries in Control Logs.
+  const okBot = new BotNotifications(new MemoryStorage(), {
+    now: () => now,
+    fetcher: async () => Response.json({ ok: true, messageId: "m1" }),
+  });
+  link(okBot);
+  let progressCalls = 0;
+  await okBot.publish(config, date, readReport, { onProgress: async () => { progressCalls++; } });
+  assert.ok(progressCalls >= 1);
+  const sentLog = infoSpy.mock.calls.find((c) => c.arguments[0]?.message === "Bot Gateway daily report sent");
+  assert.equal(sentLog.arguments[0].fields.platform, "telegram");
+});
+
+test("credential-bearing request errors never leak token fragments into KV or persisted logs", async (t) => {
+  const errSpy = t.mock.method(console, "error");
+  t.mock.method(console, "warn");
+  const secretPrefix = "SENTINEL_BOT_API_TOKEN_9f8e7d6c";
+  const storage = new MemoryStorage();
+  const service = new BotNotifications(storage, {
+    now: () => now,
+    fetcher: async () => { throw new Error("fetcher must not be called"); },
+  });
+  link(service);
+  // NUL byte in token triggers undici Header validation which quotes full value.
+  for (const badToken of [`${secretPrefix}\u0000suffix`, `${secretPrefix}\nsuffix`]) {
+    storage.kv.delete("daily-delivery");
+    await service.publish({ ...config, apiToken: badToken }, date, readReport);
+  }
+  const persistedKv = JSON.stringify([...storage.data.entries()]);
+  assert.ok(!persistedKv.includes(secretPrefix), "raw KV storage must not contain token fragment");
+  assert.ok(!persistedKv.includes("Bearer "));
+  const consoleArgs = JSON.stringify(errSpy.mock.calls.map((c) => c.arguments));
+  assert.ok(!consoleArgs.includes(secretPrefix), "console.error arguments must not contain token fragment");
+  assert.ok(!consoleArgs.includes("Bearer "));
+  assert.equal(service.bindings()[0].delivery.status, "failed");
+});
+
+test("Bot notification DO mirrors botPublish logs into primary logs and filters level=warn", async () => {
+  const { registerHooks } = await import("node:module");
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "cloudflare:workers") return { url: "virtual:cf-workers-log-test", shortCircuit: true };
+      if (specifier === "@astrojs/cloudflare/handler") return { url: "virtual:astro-handler-log-test", shortCircuit: true };
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === "virtual:cf-workers-log-test") {
+        return {
+          format: "module",
+          source: "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } } export class WorkflowEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } } export const env = {};",
+          shortCircuit: true,
+        };
+      }
+      if (url === "virtual:astro-handler-log-test") {
+        return { format: "module", source: "export async function handle() { return new Response('astro'); }", shortCircuit: true };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const origFetch = globalThis.fetch;
+  try {
+    const { Automation } = await import("../src/worker.js");
+    const primaryService = new AutomationService(new MemoryStorage(), { CONTROL_PUBLIC_URL: "https://control.example.com", RNGDLE_EMAIL: "player@example.invalid" });
+    const objects = new Map();
+    const envWithBot = { ...env, CONTROL_PUBLIC_URL: "https://control.example.com" };
+    envWithBot.AUTOMATION = {
+      idFromName: (name) => name,
+      getByName: (name) => objects.get(name),
+    };
+    objects.set("primary", {
+      async rpcBotReport() {
+        return { rolledAt: Date.now(), text: "日报", messages: { telegram: { type: "text", text: "日报" } } };
+      },
+      async rpcAppendLogs(entries) {
+        return primaryService.rpcAppendLogs(entries);
+      },
+    });
+    const botStorage = new MemoryStorage();
+    globalThis.fetch = async () => Response.json({ ok: true, messageId: "ok" });
+    const botDo = new Automation({ id: { equals: (other) => other === "bot-notifications" }, storage: botStorage }, envWithBot);
+    objects.set("bot-notifications", botDo);
+    const { code } = botDo.botIssueCode();
+    botDo.botCommand({ name: "bind", code, recipient, eventAt: Date.now() - 10_000 });
+    assert.equal(botDo.botSettings().bindings.length, 1);
+
+    // Verify level=warn filtering and input sanitization in rpcAppendLogs / rpcLogs.
+    await primaryService.rpcAppendLogs([
+      { level: "info", message: "info line", fields: {} },
+      { level: "warn", message: "Bot Gateway warning", fields: { platform: "qq" } },
+      { level: "error", message: "err line", fields: {} },
+      { level: "bogus", message: "coerced info", fields: { ok: "yes", nested: { secret: "drop-me" }, long: "x".repeat(500) } },
+    ]);
+    assert.deepEqual((await primaryService.rpcLogs({ level: "warn" })).logs.map((l) => l.message), ["Bot Gateway warning"]);
+    const allBefore = (await primaryService.rpcLogs({ level: "all" })).logs;
+    assert.equal(allBefore.length, 4);
+    const coerced = allBefore.find((l) => l.message === "coerced info");
+    assert.equal(coerced.level, "info");
+    assert.deepEqual(Object.keys(coerced.fields), ["ok", "long"]);
+    assert.equal(coerced.fields.long.length, 200);
+    await assert.rejects(() => primaryService.rpcLogs({ level: "trace" }), /Invalid log level/);
+    const { serviceBrowserHeaders } = await import("./helpers/access-fixture.js");
+    const warnRes = await primaryService.fetch(new Request("https://control.example.com/api/logs?level=warn", {
+      headers: serviceBrowserHeaders(),
+    }));
+    assert.equal(warnRes.status, 200);
+    assert.deepEqual((await warnRes.json()).logs.map((l) => l.message), ["Bot Gateway warning"]);
+    const badRes = await primaryService.fetch(new Request("https://control.example.com/api/logs?level=verbose", {
+      headers: serviceBrowserHeaders(),
+    }));
+    assert.equal(badRes.status, 400);
+
+    // End-to-end botPublish log forwarding into primary logs.
+    globalThis.fetch = async () => Response.json({ ok: true, messageId: "ok" });
+    const todayUtc = new Date().toISOString().slice(0, 10);
+    await botDo.botPublish(todayUtc);
+    const mirrored = (await primaryService.rpcLogs({ level: "all" })).logs;
+    assert.ok(mirrored.some((l) => l.message === "Bot Gateway daily report sent" && l.fields.platform === "telegram"));
+  } finally {
+    globalThis.fetch = origFetch;
+    hooks.deregister();
+  }
 });

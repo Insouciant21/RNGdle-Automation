@@ -248,6 +248,12 @@ test("Astro serves SSR data on routed views with transitions and editable DO set
   await expect(page.locator("#log-panel")).toContainText("No logs match");
   await page.locator("#log-search-clear").click();
   await expect(page.locator("#log-panel")).toContainText("Backup imported");
+  const warnQuery = page.waitForResponse((res) => new URL(res.url()).pathname === "/api/logs" && new URL(res.url()).searchParams.get("level") === "warn");
+  await page.locator("#log-level").selectOption("warn");
+  await warnQuery;
+  await expect(page.locator("#log-panel")).not.toContainText("Backup imported");
+  await page.locator("#log-level").selectOption("all");
+  await expect(page.locator("#log-panel")).toContainText("Backup imported");
   await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished)));
   await page.screenshot({ path: "test-results/control-logs.png" });
   const logsHtml = await (await page.context().request.get("/logs")).text();

@@ -10,7 +10,7 @@ import {
   BotNotifications, botGatewayConfig, handleBotGateway,
 } from "./cloud/bot-notifications.js";
 import { EMAIL_NOTIFICATIONS_NAME } from "./cloud/email-notifications.js";
-import { log } from "./logger.js";
+import { alertErrorSummary, captureLog, log } from "./logger.js";
 import { utcDate } from "./schedule.js";
 
 const MAX_EMAIL_BYTES = 2 * 1024 * 1024;
@@ -200,6 +200,7 @@ export class Automation extends DurableObject {
   rpcOverview() { return this.#forPrimary((s) => s.rpcOverview()); }
   rpcSettings() { return this.#forPrimary((s) => s.rpcSettings()); }
   rpcLogs(options) { return this.#forPrimary((s) => s.rpcLogs(options)); }
+  rpcAppendLogs(entries) { return this.#forPrimary((s) => s.rpcAppendLogs(entries)); }
   readWorkflowState(date) { return this.#forPrimary((s) => s.readWorkflowState(date)); }
   runWorkflowStageStep(date, stage, attemptKey) { return this.#forPrimary((s) => s.runWorkflowStageStep(date, stage, attemptKey)); }
   tickReturnLikes() { return this.#forPrimary((s) => s.tickReturnLikes()); }
@@ -241,11 +242,33 @@ export class Automation extends DurableObject {
     return store.settings();
   }
   botCommand(message) { return this.#botStore().command(message); }
-  botPublish(date) {
+  async botPublish(date) {
     const store = this.#botStore();
     const config = botGatewayConfig(this.env);
     if (!config) return;
-    return store.publish(config, date, () => this.env.AUTOMATION.getByName("primary").rpcBotReport(date));
+    const entries = [];
+    let flushed = 0;
+    const flushLogs = async () => {
+      if (entries.length === flushed) return;
+      const pending = entries.slice(flushed);
+      flushed = entries.length;
+      try {
+        await this.env.AUTOMATION.getByName("primary").rpcAppendLogs(pending);
+      } catch (error) {
+        flushed -= pending.length;
+        log("warn", "Unable to persist Bot notification logs to primary store", { error: alertErrorSummary(error) });
+      }
+    };
+    try {
+      return await captureLog(entries, () => store.publish(
+        config,
+        date,
+        () => this.env.AUTOMATION.getByName("primary").rpcBotReport(date),
+        { onProgress: flushLogs },
+      ));
+    } finally {
+      await flushLogs();
+    }
   }
 }
 

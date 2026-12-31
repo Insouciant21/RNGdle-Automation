@@ -3,6 +3,10 @@ import { AsyncLocalStorage } from "node:async_hooks";
 const sinks = new AsyncLocalStorage();
 export const withLogSink = (sink, operation) => sinks.run(sink, operation);
 
+export async function captureLog(entries, operation) {
+  return withLogSink((entry) => entries.push(entry), operation);
+}
+
 function sanitizedValue(value) {
   if (Array.isArray(value)) return value.map(sanitizedValue);
   if (!value || typeof value !== "object") return value;

@@ -560,7 +560,7 @@ function renderLogs() {
 
   for (const entry of filtered) {
     const row = document.createElement("div");
-    row.className = `log-row ${entry.level === "error" ? "is-error" : ""}`;
+    row.className = `log-row ${entry.level === "error" ? "is-error" : entry.level === "warn" ? "is-warn" : ""}`;
 
     const time = document.createElement("time");
     time.className = "log-time";
@@ -1028,6 +1028,7 @@ function setupBotNotifications() {
     sent: ["Sent", "success"],
     retry: ["Retry pending", "warning"],
     rejected: ["Rejected", "danger"],
+    failed: ["Failed to send", "danger"],
     unknown: ["Unconfirmed", "warning"],
   };
   let bindings = [];
