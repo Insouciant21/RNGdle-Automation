@@ -482,6 +482,19 @@ export class BotNotifications {
     this.kv.put(DELIVERY_KEY, pruneDeliveryMap({ ...map }));
   }
 
+  // Write one recipient's receipt onto the latest persisted state for `date`
+  // rather than overwriting the whole day from a caller-held snapshot (which
+  // may predate earlier recipients in a multi-recipient loop completing).
+  #saveDeliveryEntry(date, recipientId, entry, seed) {
+    const map = normalizeDeliveryMap(this.kv.get(DELIVERY_KEY));
+    const current = map[date];
+    const base = current && current.entries && typeof current.entries === "object"
+      ? current
+      : { ...(seed ?? {}), entries: {} };
+    map[date] = { ...base, date, entries: { ...(base.entries ?? {}), [recipientId]: entry } };
+    this.kv.put(DELIVERY_KEY, pruneDeliveryMap({ ...map }));
+  }
+
   // Read-only snapshot for the Control Overview card. Never exposes credentials
   // or target identifiers. `days[date]` aligns index-for-index with `bindings`.
   overviewSnapshot() {
@@ -564,8 +577,7 @@ export class BotNotifications {
 
     // Claim before fetch and track in-flight per instance so overlapping alarm
     // and manual resend calls never dispatch concurrently to the same chat.
-    daily.entries[recipient.id] = { status: "unknown" };
-    this.#saveDayDelivery(daily);
+    this.#saveDeliveryEntry(date, recipient.id, { status: "unknown" }, daily);
     this.#sending.add(recipient.id);
     try {
       let outcome = await postResult(config, recipient, date, message, keySuffix, this.fetcher, this.now, idempotencySuffix);
@@ -592,11 +604,7 @@ export class BotNotifications {
         outcome = await postResult(config, recipient, date, { type: "text", text: daily.text }, ":plain", this.fetcher, this.now, idempotencySuffix);
       }
 
-      const latest = this.#dayDelivery(date);
-      if (latest) {
-        latest.entries[recipient.id] = persistableOutcome(outcome, finalPlain);
-        this.#saveDayDelivery(latest);
-      }
+      this.#saveDeliveryEntry(date, recipient.id, persistableOutcome(outcome, finalPlain), daily);
       if (outcome.status === "sent") {
         await emit("info", "Bot Gateway daily report sent", {
           date, platform: recipient.platform, format: finalPlain ? "plain" : recipient.platform === "qq" ? "markdown" : "html",
@@ -712,7 +720,7 @@ export class BotNotifications {
       if (this.#sending.has(id)) { skippedBusy++; continue; }
       const recipient = (this.kv.get(BINDINGS_KEY) ?? []).find((b) => b.id === id);
       if (!recipient) continue;
-      const existing = daily.entries[id];
+      const existing = this.#dayDelivery(date)?.entries?.[id];
       const suffix = `:m${this.now().toString(36)}${attempted}${Math.floor(Math.random() * 1e6).toString(36)}`;
       attempted++;
       outcomes.push(await this.#deliverOne(config, date, recipient, daily, report, readReport, existing, emit, suffix));
