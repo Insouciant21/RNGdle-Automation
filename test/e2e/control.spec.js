@@ -529,6 +529,65 @@ test("Bot settings recover from load errors and update a binding on a narrow scr
   await expect(panel.locator("#bot-command")).toBeEmpty();
 });
 
+test("Overview shows Bot delivery status next to Email and sends a manual Bot report after confirmation", async ({ page }) => {
+  await loginBrowser(page);
+  let manualDate = "unset";
+  let botDelivery = {
+    state: "unknown",
+    sentCount: 0,
+    totalCount: 2,
+    nextRetryAt: null,
+    platforms: {
+      qq: { state: "unknown", count: 1, sentCount: 0, nextRetryAt: null },
+      telegram: { state: "sent", count: 1, sentCount: 1, nextRetryAt: null },
+    },
+  };
+
+  await page.route("**/api/overview", async (route) => {
+    const real = await route.fetch();
+    const json = await real.json();
+    json.bot = { enabled: true, configured: true, boundCount: 2, byPlatform: { qq: 1, telegram: 1 } };
+    if (json.result) json.result = { ...json.result, botDelivery };
+    if (json.latest) json.latest = { ...json.latest, botDelivery };
+    return route.fulfill({ response: real, json });
+  });
+  await page.route("**/api/bot/send", async (route) => {
+    const payload = JSON.parse(route.request().postData() || "{}");
+    manualDate = payload.date ?? "latest";
+    botDelivery = {
+      state: "sent", sentCount: 2, totalCount: 2, nextRetryAt: null,
+      platforms: {
+        qq: { state: "sent", count: 1, sentCount: 1, nextRetryAt: null },
+        telegram: { state: "sent", count: 1, sentCount: 1, nextRetryAt: null },
+      },
+    };
+    return route.fulfill({ json: { state: "sent", sent: 2, snapshot: { boundCount: 2 } } });
+  });
+
+  await page.goto("/");
+  const botStat = page.locator("#bot-stat-box");
+  await expect(botStat).toBeVisible();
+  await expect(botStat).toContainText("Check");
+  const botSection = page.locator("#bot-overview-section");
+  await expect(botSection).toBeVisible();
+  await expect(page.locator("#pipe-bot-note")).toContainText("Unconfirmed");
+  await expect(page.locator("#bot-platform-qq")).toContainText("QQ");
+  await expect(page.locator("#bot-platform-telegram")).toContainText("Sent (1/1)");
+
+  await page.locator("#bot-send").click();
+  await expect(page.locator("#bot-confirm")).toBeVisible();
+  await page.locator("#bot-confirm-send").click();
+  await expect(page.locator("#bot-message")).toContainText("Bot reports sent (2 sent)");
+  await expect(page.locator("#bot-stat-box")).toContainText("Sent");
+  await expect(page.locator("#bot-platform-qq")).toContainText("Sent (1/1)");
+  expect(manualDate).toBe("latest");
+  await page.screenshot({ path: "test-results/control-bot-overview-desktop.png", fullPage: true });
+  await page.setViewportSize({ width: 375, height: 812 });
+  await expect(page.locator("#bot-stat-box")).toBeVisible();
+  await page.screenshot({ path: "test-results/control-bot-overview-mobile.png", fullPage: true });
+  await page.setViewportSize({ width: 1280, height: 720 });
+});
+
 test("Workers rejects missing JWT/CSRF/Origin and retired password routes, enforcing Access separation", async ({ request }) => {
   const headers = await browserWriteHeaders();
 

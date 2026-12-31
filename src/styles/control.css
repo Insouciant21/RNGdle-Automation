@@ -500,7 +500,7 @@ a { color: inherit; }
 /* KPI Strip */
 .stats {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 8px;
   padding: 0 14px 14px;
 }
@@ -535,6 +535,7 @@ a { color: inherit; }
 .stat-mail.is-pending .stat-value { color: var(--warning); }
 .stat-mail.is-warning { border-color: var(--danger-outline); background: var(--danger-surface); }
 .stat-mail.is-warning .stat-value { color: var(--danger); }
+.stat-mail.is-pending .stat-value { color: var(--warning); }
 
 /* Poem Plate — crisp vertical accent bar inset inside clean rounded container */
 .poem-block {
@@ -928,6 +929,7 @@ a { color: inherit; }
   grid-template-columns: 1fr 1fr;
   gap: 8px;
 }
+.bot-action-row { grid-template-columns: 1fr; }
 .email-confirm {
   padding: 11px 12px;
   border: 1px solid var(--warning-outline);
@@ -1333,7 +1335,7 @@ a { color: inherit; }
 @media (max-width: 520px) {
   .brand-context { display: none; }
   .header-pill { max-width: 175px; }
-  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stats { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
   .action-row { grid-template-columns: 1fr; }
   .toolbar { align-items: stretch; flex-direction: column; }
   .toolbar-group { justify-content: space-between; }

@@ -15,7 +15,7 @@ import { defaultDayRecord, determineWorkflowStage, runWorkflowStep } from "./wor
 import { createReturnLikeState, isReturnLikeState, processReturnLikes } from "../rngdle-likes.js";
 import { parseInboundAuthEmail } from "../inbound-auth.js";
 import { PitError, parseRestoreRequest } from "./pitr.js";
-import { buildBotReport } from "./bot-notifications.js";
+import { BOT_NOTIFICATIONS_NAME, botGatewayConfig, buildBotReport } from "./bot-notifications.js";
 import { deliverResultEmail, sendDayAlert, withNotificationTimeout } from "./email-notifications.js";
 import {
   SETTINGS_STORAGE_KEY,
@@ -314,9 +314,42 @@ export class AutomationService {
 
   // ---- RPC surface used by the same-Worker entry, SSR, and (in PR 6) Workflows ----
 
+  async overviewData(config = null) {
+    const resolved = config ?? await this.config();
+    let botSnapshot = null;
+    if (botGatewayConfig(this.env)) {
+      try {
+        let timer;
+        try {
+          botSnapshot = await Promise.race([
+            this.dependencies.botOverview
+              ? Promise.resolve(this.dependencies.botOverview())
+              : this.env.AUTOMATION.getByName(BOT_NOTIFICATIONS_NAME).botOverview(),
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("bot overview timeout")), 1_500); }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+        if (botSnapshot) {
+          botSnapshot = {
+            date: botSnapshot.date ?? null,
+            boundCount: botSnapshot.boundCount ?? 0,
+            byPlatform: botSnapshot.byPlatform ?? {},
+            bindings: (botSnapshot.bindings ?? []).map(({ platform, boundAt, inFlight, delivery }) => ({ platform, boundAt, inFlight: Boolean(inFlight), delivery })),
+          };
+        }
+      } catch {
+        botSnapshot = { boundCount: 0, unavailable: true, bindings: [] };
+      }
+    }
+    return overviewPayload(resolved, await this.status(), await this.state(), await this.storage.get("social"), this.now(), {
+      botConfigured: Boolean(botGatewayConfig(this.env)),
+      botSnapshot,
+    });
+  }
+
   async rpcOverview() {
-    const config = await this.config();
-    return overviewPayload(config, await this.status(), await this.state(), await this.storage.get("social"), this.now());
+    return this.overviewData();
   }
 
   async rpcSettings() {
@@ -365,8 +398,14 @@ export class AutomationService {
     this.dependencies.notificationWake?.(date);
   }
 
-  async notificationConfig(date, channel) {
-    if ((await this.guardSnapshot()).blocked || (await this.meta()).paused || utcDate(this.now()) !== date) return null;
+  async notificationConfig(date, channel, { manual = false } = {}) {
+    const guard = await this.guardSnapshot();
+    if (guard.blocked) return null;
+    if (manual) {
+      const config = await this.config();
+      return channel === "email" ? (emailConfigured(config) ? config : null) : config;
+    }
+    if ((await this.meta()).paused || utcDate(this.now()) !== date) return null;
     const config = await this.config();
     if (channel === "email") return config.notifications.emailEnabled && emailConfigured(config) ? config : null;
     return config.notifications.botEnabled ? config : null;
@@ -401,11 +440,12 @@ export class AutomationService {
     }
   }
 
-  async rpcBotReport(date) {
-    const config = await this.notificationConfig(date, "bot");
+  async rpcBotReport(date, options = {}) {
+    const manual = options?.manual === true;
+    const config = await this.notificationConfig(date, "bot", { manual });
     if (!config) return null;
     const day = await this.prepareReport(date, config);
-    if (!day || !await this.notificationConfig(date, "bot")) return null;
+    if (!day || !await this.notificationConfig(date, "bot", { manual })) return null;
     const rolledAt = Date.parse(day.rolledAt);
     if (!Number.isFinite(rolledAt)) return null;
     const baseUrl = config.rngdle.baseUrl;
@@ -594,7 +634,7 @@ export class AutomationService {
     const config = await this.config();
     switch (route) {
       case "GET /api/overview":
-        return json(overviewPayload(config, await this.status(), await this.state(), await this.storage.get("social"), this.now()));
+        return json(await this.overviewData(config));
       case "GET /api/settings":
         return json(await this.settingsPayload());
       case "PATCH /api/settings":

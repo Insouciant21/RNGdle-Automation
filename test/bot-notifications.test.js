@@ -610,3 +610,124 @@ test("Bot notification DO mirrors botPublish logs into primary logs and filters 
     hooks.deregister();
   }
 });
+
+test("manual bot resend sends to unknown recipients with fresh idempotency keys and refreshes Overview bot status", async (t) => {
+  const calls = [];
+  const fetcher = async (_url, request) => {
+    calls.push({ key: request.headers["Idempotency-Key"], body: JSON.parse(request.body) });
+    return Response.json({ ok: true, messageId: "m1" });
+  };
+  const botStorage = new MemoryStorage();
+  const bot = new BotNotifications(botStorage, { now: () => now, fetcher });
+  link(bot); // telegram
+
+  // Pre-seed an `unknown` receipt (simulating morning's unconfirmed auto delivery).
+  botStorage.kv.put("daily-delivery", {
+    date,
+    rolledAt: now - 1000,
+    text: report.text,
+    entries: { [recipient.id]: { status: "unknown" } },
+  });
+
+  // Automatic publish skips `unknown`.
+  await bot.publish(config, date, readReport);
+  assert.equal(calls.length, 0);
+
+  // Manual resend DOES send to `unknown` with a FRESH key (gateway caches unknown results under the original key).
+  const res = await bot.publishManual(config, date, readReport);
+  assert.equal(res.state, "sent");
+  assert.equal(res.sent, 1);
+  assert.equal(calls.length, 1);
+  assert.notEqual(calls[0].key, `rngdle:${date}:${recipient.id}`);
+  assert.match(calls[0].key, /^rngdle:2026-12-30:[a-f0-9]{64}:m[0-9a-z]+$/);
+  assert.equal(bot.bindings()[0].delivery.status, "sent");
+
+  // Second manual resend on `sent` state also gets its own key so it really dispatches.
+  await bot.publishManual(config, date, readReport);
+  assert.equal(calls.length, 2);
+  assert.notEqual(calls[1].key, calls[0].key);
+
+  // A `rejected` receipt uses a fresh manual key on resend so it is not stuck on cached rejection.
+  botStorage.kv.put("daily-delivery", {
+    date, rolledAt: now - 1000, text: report.text,
+    entries: { [recipient.id]: { status: "rejected", httpStatus: 403 } },
+  });
+  await bot.publishManual(config, date, readReport);
+  assert.equal(calls.length, 3);
+  assert.notEqual(calls[2].key, calls[0].key);
+  assert.notEqual(calls[2].key, calls[1].key);
+
+  // Concurrent manual resends never overlap on the same chat.
+  let releaseGate;
+  const gate = new Promise((r) => { releaseGate = r; });
+  let enteredFetch;
+  const fetchStarted = new Promise((r) => { enteredFetch = r; });
+  const busyBot = new BotNotifications(botStorage, {
+    now: () => now,
+    fetcher: async () => { enteredFetch(); await gate; return Response.json({ ok: true }); },
+  });
+  const firstPromise = busyBot.publishManual(config, date, readReport);
+  await fetchStarted;
+  const secondResult = await busyBot.publishManual(config, date, readReport);
+  releaseGate();
+  const firstResult = await firstPromise;
+  const inflightRes = [firstResult, secondResult];
+  assert.ok(inflightRes.some((r) => r.state === "busy"), "overlapping manual resend must report busy");
+
+  // Overview aggregation from control-data.js.
+  const { overviewPayload } = await import("../src/control-data.js");
+  const cfg = {
+    timezone: "UTC", schedule: { time: "01:00", poemEnabled: true },
+    mail: { from: "a@b.test", to: ["c@d.test"] }, notifications: { emailEnabled: false, botEnabled: true },
+    rngdle: { email: "p@example.test", baseUrl: "https://www.rngdle.com" }, likes: {},
+  };
+  const state = {
+    days: {
+      [date]: {
+        status: "success", rolledAt: new Date(now - 2000).toISOString(),
+        result: { number: 12345, earnedEp: 100, totalEp: 500, badges: [] },
+      },
+    },
+  };
+  const snap = bot.overviewSnapshot();
+  const payload = overviewPayload(cfg, { state: "authenticated", label: "Authenticated" }, state, null, new Date(now), {
+    botConfigured: true, botSnapshot: snap,
+  });
+  assert.equal(payload.bot.boundCount, 1);
+  assert.equal(payload.bot.configured, true);
+  assert.equal(payload.bot.byPlatform.telegram, 1);
+  assert.equal(payload.result.botDelivery.state, "sent");
+  assert.equal(payload.result.botDelivery.platforms.telegram.sentCount, 1);
+  // Must not leak targetId hashes or senderIds into overview.
+  assert.ok(!JSON.stringify(payload.bot).includes(recipient.targetId));
+
+  // Unconfigured bot config produces `unconfigured` state.
+  const unconfigured = overviewPayload(cfg, { state: "authenticated", label: "Authenticated" }, state, null, new Date(now), {
+    botConfigured: false, botSnapshot: null,
+  });
+  assert.equal(unconfigured.bot.configured, false);
+  assert.equal(unconfigured.result.botDelivery.state, "unconfigured");
+});
+
+test("rpcBotReport manual mode works for non-today dates and independent of pause/switch, while automatic mode stays gated", async () => {
+  const pastDate = "2026-12-29";
+  const service = new AutomationService(new MemoryStorage(), {
+    CONTROL_PUBLIC_URL: "https://control.example.com",
+    RNGDLE_EMAIL: "player@example.invalid",
+    BOT_GATEWAY_URL: "https://bot.example.test",
+    BOT_GATEWAY_SIGNING_SECRET: "secret",
+    BOT_GATEWAY_API_TOKEN: "token",
+    ...env,
+  }, { now: () => new Date(now), fetchAchievements: async () => null });
+  await service.storage.put("meta", { paused: true });
+  await service.storage.ensureDay(pastDate, {
+    status: "success", rolledAt: "2026-12-29T01:00:05.000Z",
+    result: { number: 4242, earnedEp: 5, totalEp: 50, badges: [] },
+  });
+  // Paused + historical date: automatic report returns null.
+  assert.equal(await service.rpcBotReport(pastDate), null);
+  // Manual report returns structured data (PITR guard is not active in this fixture).
+  const manualReport = await service.rpcBotReport(pastDate, { manual: true });
+  assert.ok(manualReport && manualReport.text.includes(pastDate));
+
+});

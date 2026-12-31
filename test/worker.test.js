@@ -243,6 +243,44 @@ test("Bot Gateway has one signed ingress while code issuance and revocation requ
   assert.deepEqual(await unbound.json(), { ok: true, enabled: true, bindings: [], codeExpiresAt: issued.expiresAt });
 });
 
+test("POST /api/bot/send requires Access + CSRF and delegates to bot-notifications DO", async () => {
+  const fixture = await createJwtFixture();
+  const origin = fixture.env.CONTROL_PUBLIC_URL;
+  const sendUrl = origin + "/api/bot/send";
+  const calls = [];
+  const namespace = {
+    idFromName: (name) => name,
+    getByName(name) {
+      assert.equal(name, "bot-notifications");
+      return { async botSendNow(date) { calls.push(date); return { state: "sent", sent: 2, snapshot: { boundCount: 2 } }; } };
+    },
+  };
+  const env = {
+    ...fixture.env,
+    BOT_GATEWAY_URL: "https://bot.example.test",
+    BOT_GATEWAY_SIGNING_SECRET: "secret",
+    BOT_GATEWAY_API_TOKEN: "token",
+    AUTOMATION: namespace,
+  };
+  const send = (url, init) => worker.fetch(new Request(url, init), env, {});
+  assert.equal((await send(sendUrl, { method: "POST", body: "{}" })).status, 401);
+
+  const token = await fixture.browserJwt();
+  const csrf = await deriveCsrfToken(token, env.ACCESS_AUD, "user-sub-123");
+  const auth = { "cf-access-jwt-assertion": token, origin };
+  assert.equal((await send(sendUrl, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: "{}" })).status, 403);
+
+  const headers = { ...auth, "x-csrf-token": csrf, "content-type": "application/json" };
+  assert.equal((await send(sendUrl, { method: "GET", headers: auth })).status, 404);
+  assert.equal((await send(sendUrl, { method: "POST", headers, body: "{bad json" })).status, 400);
+  assert.equal((await send(sendUrl, { method: "POST", headers, body: JSON.stringify({ date: "12/31" }) })).status, 400);
+
+  const ok = await send(sendUrl, { method: "POST", headers, body: JSON.stringify({ date: "2026-12-31" }) });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(await ok.json(), { state: "sent", sent: 2, snapshot: { boundCount: 2 } });
+  assert.deepEqual(calls, ["2026-12-31"]);
+});
+
 test("fetch() verifies Access JWTs for /api/*, enforces Origin+CSRF on writes, and strips client-spoofed internal headers", async () => {
   const f = await createJwtFixture();
   const received = [];

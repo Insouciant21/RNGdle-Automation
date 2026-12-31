@@ -6,7 +6,7 @@ import { runDailyWorkflowLoop } from "./cloud/workflow-loop.js";
 import { ensureDailyWorkflowForDate, handleScheduledCron, wakeDailyWorkflow, WATCHDOG_CRON } from "./cloud/workflow-scheduler.js";
 import { PITR_GUARD_DO_KEY, PITR_GUARD_NAME, PitCoordinator, createGuardDoBackend } from "./cloud/pitr.js";
 import {
-  BOT_GATEWAY_PATH, BOT_NOTIFICATIONS_NAME, BOT_SETTINGS_PATH, MAX_BOT_EVENT_BYTES,
+  BOT_GATEWAY_PATH, BOT_NOTIFICATIONS_NAME, BOT_SEND_PATH, BOT_SETTINGS_PATH, MAX_BOT_EVENT_BYTES,
   BotNotifications, botGatewayConfig, handleBotGateway,
 } from "./cloud/bot-notifications.js";
 import { EMAIL_NOTIFICATIONS_NAME } from "./cloud/email-notifications.js";
@@ -57,6 +57,20 @@ function wakeNotificationAlarms(env, ctx, date) {
 
 async function botSettings(request, pathname, env) {
   const enabled = Boolean(botGatewayConfig(env));
+  if (pathname === BOT_SEND_PATH) {
+    if (request.method !== "POST") return privateJson({ message: "Not found" }, 404);
+    if (!enabled) return privateJson({ message: "Bot notifications are not configured" }, 503);
+    let payload = {};
+    try { payload = await request.json(); } catch { return privateJson({ message: "Invalid JSON body" }, 400); }
+    const date = payload?.date;
+    if (date !== undefined && (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date))) {
+      return privateJson({ message: "Bot date must use YYYY-MM-DD format" }, 400);
+    }
+    return botStub(env).botSendNow(date ?? utcDate(new Date())).then((result) => {
+      const status = result.state === "busy" ? 409 : result.state === "invalid_date" ? 400 : result.state === "unavailable" ? 409 : 200;
+      return privateJson(result, status);
+    });
+  }
   const atRoot = pathname === BOT_SETTINGS_PATH;
   if (atRoot && request.method === "GET") {
     const settings = enabled ? await botStub(env).botSettings() : { bindings: [], codeExpiresAt: null };
@@ -207,7 +221,7 @@ export class Automation extends DurableObject {
   workflowWatchdogSnapshot(date) { return this.#forPrimary((s) => s.workflowWatchdogSnapshot(date)); }
   ensureLikesAlarm() { return this.#forPrimary((s) => s.ensureLikesAlarm()); }
   pitrGuardActive() { return this.#forPrimary((s) => s.pitrGuardActive()); }
-  rpcBotReport(date) { return this.#forPrimary((s) => s.rpcBotReport(date)); }
+  rpcBotReport(date, options) { return this.#forPrimary((s) => s.rpcBotReport(date, options)); }
   rpcEmailNotifications(date) { return this.#forPrimary((s) => s.rpcEmailNotifications(date)); }
 
   wakeNotifications(date) {
@@ -242,6 +256,37 @@ export class Automation extends DurableObject {
     return store.settings();
   }
   botCommand(message) { return this.#botStore().command(message); }
+  botOverview() { return this.#botStore().overviewSnapshot(); }
+  async botSendNow(date) {
+    const store = this.#botStore();
+    const config = botGatewayConfig(this.env);
+    if (!config) return { state: "unavailable", sent: 0, failed: 0, snapshot: store.overviewSnapshot() };
+    const entries = [];
+    let flushed = 0;
+    const flushLogs = async () => {
+      if (entries.length === flushed) return;
+      const pending = entries.slice(flushed);
+      flushed = entries.length;
+      try {
+        await this.env.AUTOMATION.getByName("primary").rpcAppendLogs(pending);
+      } catch (error) {
+        flushed -= pending.length;
+        log("warn", "Unable to persist Bot notification logs to primary store", { error: alertErrorSummary(error) });
+      }
+    };
+    try {
+      const result = await captureLog(entries, () => store.publishManual(
+        config,
+        date,
+        () => this.env.AUTOMATION.getByName("primary").rpcBotReport(date, { manual: true }),
+        { onProgress: flushLogs },
+      ));
+      return { ...result, snapshot: store.overviewSnapshot() };
+    } finally {
+      await flushLogs();
+    }
+  }
+
   async botPublish(date) {
     const store = this.#botStore();
     const config = botGatewayConfig(this.env);
@@ -301,7 +346,7 @@ export default {
         return authErrorResponse(error);
       }
 
-      if (pathname === BOT_SETTINGS_PATH || pathname.startsWith(BOT_SETTINGS_PATH + "/")) {
+      if (pathname === BOT_SETTINGS_PATH || pathname.startsWith(BOT_SETTINGS_PATH + "/") || pathname === BOT_SEND_PATH) {
         return botSettings(request, pathname, env);
       }
       let body;
